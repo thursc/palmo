@@ -2,7 +2,29 @@ English | [Português (Brasil)](./README.pt-BR.md)
 
 # Palmo
 
-Local CLI, `stdio` MCP server (10 tools), and portable agent skill for controlling, diagnosing, and optimizing Android phones and tablets over USB. MIT-licensed, no root required, no companion Android app, model-agnostic, and harness-agnostic.
+**Safe, fast, reversible Android control for AI agents and terminals — over USB or Wi-Fi, with no root and no companion app.**
+
+Local CLI, `stdio` MCP server (10 tools), and portable agent skill for diagnosing, optimizing, cleaning, and operating Android phones and tablets. MIT-licensed, model-agnostic, and harness-agnostic.
+
+---
+
+## Why Not Just Raw `adb`?
+
+Giving an AI agent unrestricted `adb shell` works for single developer commands (`adb logcat`), but breaks down quickly on real phones:
+
+1. **Safety boundaries live outside the prompt.** Raw `adb shell` lets a mistaken or prompt-injected agent read 2FA codes from notifications, screenshot banking apps, run `rm -rf /sdcard/DCIM`, dial `tel:` intents, or disable critical OEM services into a bootloop. Palmo enforces fail-closed `strict` guards (host-lockable via `PALMO_FORCE_STRICT=1`), anti-bootloop OEM lists, `http(s)`-only URLs, and reversible `/sdcard/.palmo-trash/` quarantine with zero `rm -rf`.
+2. **Lower latency and token cost for UI automation.** Raw `uiautomator dump` returns `100–250 KB` of XML that spills past MCP inline limits and forces follow-up parsing scripts, while `adb shell input` takes `~400–800 ms` per action and breaks non-ASCII text. Palmo returns compact `< 4 KB` `e1..eN` trees inline, caches guard-verified snapshots between consecutive actions, batches multi-step inputs, and injects taps/Unicode text in `< 50 ms` over a warm `scrcpy` channel.
+3. **Reversible mutations and drift checks.** Ad-hoc shell edits leave no rollback trail. Palmo previews changes with `--dry-run`, records pre-mutation history before writing, reverts in exact reverse order with `palmo undo <historyId>`, and verifies post-reboot compliance with `palmo verify`.
+4. **Real Android 11–17 and OEM quirks handled once.** Primary-user `--user 0` scoping (avoiding Secure Folder / work profile `SecurityException`), Android 16/17 activity/window focus parsing, Toybox `du` permission-denied workarounds, and `MediaStore` + `dumpsys diskstats` hybrid storage analysis that finishes in seconds instead of timing out over FUSE on 256–512 GB devices.
+
+| Task | Raw `adb` | `palmo` |
+| :--- | :--- | :--- |
+| **Read UI screen** | `100–250 KB` raw XML + shell parsing scripts | **`< 4 KB`** compact `e1..eN` inline + guard-verified cache |
+| **Tap, type & multi-step input** | `~400–800 ms`/step via `adb input`, ASCII-limited | **`< 50 ms`** warm `scrcpy` channel, Unicode & multi-step batches |
+| **Privacy & destructive safety** | None — depends on the model not making mistakes | **Fail-closed `strict` guard**, `PALMO_FORCE_STRICT=1`, zero `rm -rf` |
+| **Debloat & YAML profiles** | Manual package guesses, no rollback | **UAD-ng + anti-bootloop OEM lists**, `--dry-run`, `undo` & `verify` |
+| **Storage analysis (large devices)** | `du`/`find` over FUSE can time out (`> 60 s`) on `Android/` | **`~3–10 s`** hybrid `MediaStore` + `diskstats` + `du` (`< 8 KB` inline) |
+| **Transport & multi-device** | Manual serial management | **USB & Wi-Fi ADB** with fail-closed multi-device ambiguity guard |
 
 ---
 
@@ -11,7 +33,7 @@ Local CLI, `stdio` MCP server (10 tools), and portable agent skill for controlli
 | Component | Required? | Purpose | How to get it |
 | :--- | :--- | :--- | :--- |
 | **Node.js `>= 24` LTS** | **Required** | Runs the `palmo` CLI and MCP server | [nodejs.org](https://nodejs.org/) or package manager |
-| **`adb` (Android Platform Tools)** | **Required** | Official local ADB bridge (`127.0.0.1:5037`) over USB | `winget` / `brew` / `apt` (Step 1 below) |
+| **`adb` (Android Platform Tools)** | **Required** | Official local ADB bridge (`127.0.0.1:5037`) over USB or Wi-Fi | `winget` / `brew` / `apt` (Step 1 below) |
 | **`scrcpy-server` v3.3.4** *(89 KB)* | Optional *(recommended)* | Enables ~10x faster UI input (`< 50 ms` per action on a warm `scrcpy` binary control channel; requires `palmo scrcpy sync` or `PALMO_SCRCPY_SERVER_PATH`); official Apache-2.0 binary verified by pinned SHA-256 and auto-detected | `palmo scrcpy sync` |
 | **UAD-ng catalog** | Optional *(required for `debloat`)* | Curated community catalog required by `palmo debloat` for safe system package debloating (stored outside Git) | `palmo uad sync` |
 | **`ffmpeg`** | Optional | Faster frame decoding for `scrcpy` screenshots; under `--driver auto`, screenshots fall back automatically to standard Android `screencap` when absent (`--driver scrcpy` requires both `scrcpy-server` and `ffmpeg`) | Install on `PATH` or set `PALMO_FFMPEG_PATH` |
@@ -40,12 +62,13 @@ Core diagnostics, app management, settings-only profiles, and standard ADB UI co
   # Install Node.js >= 24 LTS via NodeSource, nvm, or your distro package
   ```
 
-### 2. Enable USB Debugging on Android
+### 2. Enable USB or Wireless Debugging on Android
 
 1. Open **Settings → About phone → Software information** (or **About device**) and tap **Build number** 7 times (on Xiaomi/POCO/Redmi, tap **OS version / HyperOS / MIUI version**).
-2. Open **Settings → Developer options** and enable **USB debugging**.
-3. Connect the device via USB with the screen unlocked, select **File transfer** if prompted, and confirm **"Always allow from this computer"**.
-4. **OEM notes:**
+2. Open **Settings → Developer options** and enable **USB debugging** (or **Wireless debugging** on Android 11+).
+3. **USB:** connect the cable with the screen unlocked, select **File transfer** if prompted, and confirm **"Always allow from this computer"**.
+4. **Wi-Fi (Android 11+, optional):** open **Developer options → Wireless debugging**, tap **Pair device with pairing code**, run `adb pair <ip>:<pair-port> <code>`, and then `adb connect <ip>:<connect-port>` if not auto-discovered via mDNS.
+5. **OEM notes:**
    - **Samsung (One UI 6+):** disable **Settings → Security and privacy → Auto Blocker** if enabled, or USB commands and APK installs will be blocked.
    - **Xiaomi / POCO / Redmi:** also enable **USB debugging (Security settings)** to allow UI tap and text injection.
    - **OnePlus / OPPO / Realme (OxygenOS / ColorOS):** enable **Disable permission monitoring** in **Developer options** so ADB installs and settings/UI actions succeed.
@@ -222,9 +245,12 @@ npm run build
 npm test
 ```
 
-### Documentation
+## Go Deeper
 
-- [`docs/architecture.md`](./docs/architecture.md) — system layers, ADB/scrcpy transport, privacy guard, debloat, profiles, and MCP contract.
-- [`docs/linux-server-24x7.md`](./docs/linux-server-24x7.md) — optional 24/7 Linux host setup with a dedicated USB Android device and user/network isolation.
-- [`SECURITY.md`](./SECURITY.md) — security model and vulnerability disclosure.
-- [`LICENSE`](./LICENSE) — MIT license.
+- [`docs/architecture.md`](./docs/architecture.md) — System layers, ADB/scrcpy transport, privacy guard, storage sandbox, debloat, profiles, and MCP contract
+- [`SECURITY.md`](./SECURITY.md) — Threat model, `strict` mode, `PALMO_FORCE_STRICT=1`, HTTPS exceptions, and vulnerability reporting
+- [`skills/palmo/SKILL.md`](./skills/palmo/SKILL.md) — Portable 3-tier agent skill ready for any MCP client
+- [`docs/linux-server-24x7.md`](./docs/linux-server-24x7.md) — Optional 24/7 Linux host setup with `systemd` and user/network isolation
+- [`AGENTS.md`](./AGENTS.md) — Contributor & coding-agent guidelines, isolated test sandbox, and MIT hygiene rules
+- [`llms.txt`](./llms.txt) — Compact machine-readable repository index
+- [`LICENSE`](./LICENSE) — MIT license

@@ -1,0 +1,29 @@
+# Palmo
+
+> Safe, fast, reversible local Android control, diagnostics, safe debloat, sandboxed storage cleanup, declarative YAML profiles, and lightweight UI automation over USB or Wi-Fi ADB — via CLI or `stdio`-only MCP server (10 tools), MIT-licensed, with no root and no companion Android app.
+
+## Core Facts
+
+- Runtime: Node.js `>= 24` LTS (Strict ESM TypeScript), `oxlint`, `vitest`.
+- Transport: local ADB (`127.0.0.1:5037`, USB or Wi-Fi) + optional verified `scrcpy-server` v3.3.4 (`palmo scrcpy sync`) for `< 50 ms` warm UI input + optional `ffmpeg` for `scrcpy` screenshot decoding.
+- MCP server: `palmo mcp` (`stdio`-only, 10 tools): `device_list`, `device_info`, `device_diag`, `app_manage`, `debloat`, `profile_apply`, `storage_manage`, `undo`, `ui_snapshot`, `ui_act`.
+- Security defaults: fail-closed `strict` UI guard (blocks sensitive banking/2FA apps, `FLAG_SECURE`, lockscreen, expanded notification shade, `KEYCODE_NOTIFICATION`; host-lockable via `PALMO_FORCE_STRICT=1`), anti-bootloop OEM protection (`policies/oem-protected.yaml`), `--dry-run` default and pre-mutation reversible `undo` history, `/sdcard`-only storage quarantine (`.palmo-trash/<id>/`, zero `rm -rf`), and `http(s)`-only `open-url`.
+- Fast defaults: compact `< 4 KB` MCP UI snapshots (`e1..eN` + `stateHash`), short-TTL guard-verified snapshot cache, parallel read-only ADB queries, and hybrid `MediaStore` + `dumpsys diskstats` + `du` storage analysis (`< 8 KB` MCP cap).
+
+## Documentation
+
+- [README.md](https://github.com/thursc/palmo/blob/main/README.md): Overview, raw `adb` comparison, quick start (USB & Wi-Fi), CLI reference, MCP setup, and environment variables
+- [README.pt-BR.md](https://github.com/thursc/palmo/blob/main/README.pt-BR.md): Portuguese (Brazil) documentation
+- [skills/palmo/SKILL.md](https://github.com/thursc/palmo/blob/main/skills/palmo/SKILL.md): Portable 3-tier agent skill for any MCP-capable harness
+- [SECURITY.md](https://github.com/thursc/palmo/blob/main/SECURITY.md): Threat model, `strict` guard, `PALMO_FORCE_STRICT=1`, HTTPS exceptions, and vulnerability disclosure
+- [docs/architecture.md](https://github.com/thursc/palmo/blob/main/docs/architecture.md): Module boundaries, ADB/scrcpy transport, privacy guard, storage sandbox, and MCP contract
+- [docs/linux-server-24x7.md](https://github.com/thursc/palmo/blob/main/docs/linux-server-24x7.md): Dedicated 24/7 Linux host setup with `systemd` and user/network isolation
+- [AGENTS.md](https://github.com/thursc/palmo/blob/main/AGENTS.md): Contributor guidelines, mock-only test sandbox, and MIT license hygiene
+
+## Policies & Examples
+
+- [policies/sensitive-apps.yaml](https://github.com/thursc/palmo/blob/main/policies/sensitive-apps.yaml): Banking, wallet, 2FA, and password-manager blocklist for `strict` mode
+- [policies/oem-protected.yaml](https://github.com/thursc/palmo/blob/main/policies/oem-protected.yaml): Anti-bootloop critical package list (AOSP, Samsung, Xiaomi, Google, Motorola, OnePlus/OPPO/Realme)
+- [profiles/examples/personal-safe.yaml](https://github.com/thursc/palmo/blob/main/profiles/examples/personal-safe.yaml): Conservative profile for a personal daily phone
+- [profiles/examples/kiosk-display.yaml](https://github.com/thursc/palmo/blob/main/profiles/examples/kiosk-display.yaml): Dedicated kiosk / wall-mounted tablet profile
+- [profiles/examples/automation-device.yaml](https://github.com/thursc/palmo/blob/main/profiles/examples/automation-device.yaml): Dedicated automation/test device profile

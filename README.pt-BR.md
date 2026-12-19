@@ -2,7 +2,29 @@
 
 # Palmo
 
-CLI local, servidor MCP `stdio` (10 ferramentas) e skill portável para controlar, diagnosticar e otimizar celulares e tablets Android via USB. Licença MIT, sem root, sem app companheiro no Android, agnóstico de modelo e agnóstico de harness.
+**Controle de Android rápido, seguro e reversível para agentes de IA e terminal — via USB ou Wi-Fi, sem root e sem app no celular.**
+
+CLI local, servidor MCP `stdio` (10 ferramentas) e skill portável para diagnosticar, otimizar, limpar e operar celulares e tablets Android. Licença MIT, agnóstico de modelo e agnóstico de harness.
+
+---
+
+## Por que não usar apenas `adb` puro?
+
+Dar `adb shell` livre para um agente de IA funciona para comandos pontuais de desenvolvimento (`adb logcat`), mas traz riscos e gargalos reais em aparelhos do dia a dia:
+
+1. **Limites de segurança fora do prompt.** Com `adb shell` solto, um agente confuso ou enganado por texto na tela pode ler códigos 2FA nas notificações, tirar print de apps bancários, rodar `rm -rf /sdcard/DCIM`, abrir links `tel:` ou desativar pacotes críticos de fabricante causando bootloop. O Palmo aplica guarda `strict` *fail-closed* (travável no host via `PALMO_FORCE_STRICT=1`), listas anti-bootloop por OEM, URLs restritas a `http(s)` e quarentena reversível em `/sdcard/.palmo-trash/`, sem `rm -rf`.
+2. **Menor latência e menos tokens na automação de tela.** Um `uiautomator dump` cru devolve `100–250 KB` de XML que estoura o limite de resposta do MCP e obriga scripts extras de parsing, enquanto `adb shell input` leva `~400–800 ms` por ação e quebra acentos. O Palmo devolve árvores compactas `< 4 KB` (`e1..eN`) direto na resposta, reaproveita cache verificado pelo guarda entre ações consecutivas, executa lotes multi-passo e injeta toques/texto Unicode em `< 50 ms` no canal aquecido do `scrcpy`.
+3. **Alterações reversíveis e verificação pós-reboot.** Comandos shell avulsos não deixam rastro para desfazer. O Palmo simula antes com `--dry-run`, grava histórico pré-mutação antes de alterar, reverte na ordem inversa exata com `palmo undo <historyId>` e verifica aderência após reiniciar com `palmo verify`.
+4. **Pegadinhas reais de Android 11–17 e OEMs resolvidas uma única vez.** Escopo `--user 0` (evitando `SecurityException` de Pasta Segura / perfil de trabalho), parser de foco do Android 16/17, contorno do `du` do Toybox sob `Permission denied` e análise híbrida de armazenamento via `MediaStore` + `dumpsys diskstats` que termina em segundos em vez de dar timeout no FUSE em aparelhos de 256–512 GB.
+
+| Tarefa | `adb` puro | `palmo` |
+| :--- | :--- | :--- |
+| **Ler a tela (UI)** | `100–250 KB` de XML cru + scripts de parsing | **`< 4 KB`** compacto (`e1..eN`) inline + cache verificado |
+| **Toques, texto e lotes** | `~400–800 ms`/ação via `adb input`, limitado a ASCII | **`< 50 ms`** no canal `scrcpy`, Unicode completo e lotes multi-passo |
+| **Privacidade e segurança** | Nenhuma — depende de o modelo não errar | **Guarda `strict` *fail-closed***, `PALMO_FORCE_STRICT=1`, zero `rm -rf` |
+| **Debloat e perfis YAML** | Chute manual de pacotes, sem rollback | **UAD-ng + listas anti-bootloop por OEM**, `--dry-run`, `undo` e `verify` |
+| **Análise de espaço (aparelhos grandes)** | `du`/`find` no FUSE pode estourar timeout (`> 60 s`) em `Android/` | **`~3–10 s`** híbrido `MediaStore` + `diskstats` + `du` (`< 8 KB` inline) |
+| **Conexão e multi-dispositivo** | Controle manual de seriais | **ADB USB e Wi-Fi** com trava contra aparelho ambíguo |
 
 ---
 
@@ -11,7 +33,7 @@ CLI local, servidor MCP `stdio` (10 ferramentas) e skill portável para controla
 | Componente | Obrigatório? | Para que serve | Como obter |
 | :--- | :--- | :--- | :--- |
 | **Node.js `>= 24` LTS** | **Obrigatório** | Executa a CLI `palmo` e o servidor MCP | [nodejs.org](https://nodejs.org/) ou gerenciador de pacotes |
-| **`adb` (Android Platform Tools)** | **Obrigatório** | Ponte ADB local oficial (`127.0.0.1:5037`) via USB | `winget` / `brew` / `apt` (Passo 1 abaixo) |
+| **`adb` (Android Platform Tools)** | **Obrigatório** | Ponte ADB local oficial (`127.0.0.1:5037`) via USB ou Wi-Fi | `winget` / `brew` / `apt` (Passo 1 abaixo) |
 | **`scrcpy-server` v3.3.4** *(89 KB)* | Opcional *(recomendado)* | Ativa entrada de UI ~10× mais rápida (`< 50 ms` por ação no canal binário aquecido do `scrcpy`; depende de `palmo scrcpy sync` ou `PALMO_SCRCPY_SERVER_PATH`); binário oficial Apache-2.0 verificado por SHA-256 pinado e auto-detectado | `palmo scrcpy sync` |
 | **Catálogo UAD-ng** | Opcional *(obrigatório para `debloat`)* | Lista comunitária curada exigida por `palmo debloat` para limpeza segura de pacotes de sistema (salva fora do Git) | `palmo uad sync` |
 | **`ffmpeg`** | Opcional | Decodificação mais rápida de screenshots via `scrcpy`; em `--driver auto`, screenshots fazem fallback automático para o `screencap` padrão do Android quando ausente (`--driver scrcpy` exige `scrcpy-server` + `ffmpeg`) | Instalar no `PATH` ou definir `PALMO_FFMPEG_PATH` |
@@ -40,12 +62,13 @@ Diagnóstico, gerenciamento de apps, perfis de configurações e controle de tel
   # Instale Node.js >= 24 LTS via NodeSource, nvm ou pacote da sua distribuição
   ```
 
-### 2. Ative a Depuração USB no Android
+### 2. Ative a Depuração USB ou por Wi-Fi no Android
 
 1. Abra **Configurações → Sobre o telefone → Informações do software** (ou **Sobre o dispositivo**) e toque **7 vezes** em **Número de compilação** (em Xiaomi/POCO/Redmi, toque em **Versão do OS / HyperOS / MIUI**).
-2. Abra **Configurações → Opções do desenvolvedor** e ative **Depuração USB**.
-3. Conecte o aparelho via USB com a tela desbloqueada, selecione **Transferência de arquivos** se solicitado e confirme **"Sempre permitir deste computador"**.
-4. **Notas por fabricante:**
+2. Abra **Configurações → Opções do desenvolvedor** e ative **Depuração USB** (ou **Depuração por Wi-Fi** no Android 11+).
+3. **USB:** conecte o cabo com a tela desbloqueada, selecione **Transferência de arquivos** se solicitado e confirme **"Sempre permitir deste computador"**.
+4. **Wi-Fi (Android 11+, opcional):** abra **Opções do desenvolvedor → Depuração por Wi-Fi**, toque em **Parear dispositivo com código de pareamento**, rode `adb pair <ip>:<porta-pareamento> <código>` e depois `adb connect <ip>:<porta-conexão>` se não conectar automaticamente via mDNS.
+5. **Notas por fabricante:**
    - **Samsung (One UI 6+):** desative **Configurações → Segurança e privacidade → Bloqueador automático** se estiver ligado, ou comandos e instalações via USB serão bloqueados.
    - **Xiaomi / POCO / Redmi:** ative também **Depuração USB (Configurações de segurança)** para permitir injeção de toques e texto.
    - **OnePlus / OPPO / Realme (OxygenOS / ColorOS):** ative **Desativar monitoramento de permissões** (*Disable permission monitoring*) em **Opções do desenvolvedor** para que instalações e comandos de UI/configurações via ADB funcionem.
@@ -222,9 +245,12 @@ npm run build
 npm test
 ```
 
-### Documentação
+## Aprofunde-se
 
-- [`docs/architecture.md`](./docs/architecture.md) — camadas do sistema, transporte ADB/scrcpy, guarda de privacidade, debloat, perfis e contrato MCP.
-- [`docs/linux-server-24x7.md`](./docs/linux-server-24x7.md) — guia opcional para host Linux 24/7 com aparelho Android dedicado na USB e isolamento de usuário/rede.
-- [`SECURITY.md`](./SECURITY.md) — modelo de segurança e divulgação de vulnerabilidades.
-- [`LICENSE`](./LICENSE) — licença MIT.
+- [`docs/architecture.md`](./docs/architecture.md) — Camadas do sistema, transporte ADB/scrcpy, guarda de privacidade, sandbox de armazenamento, debloat, perfis e contrato MCP
+- [`SECURITY.md`](./SECURITY.md) — Modelo de ameaças, modo `strict`, `PALMO_FORCE_STRICT=1`, exceções HTTPS e reporte de vulnerabilidades
+- [`skills/palmo/SKILL.md`](./skills/palmo/SKILL.md) — Skill portável em 3 níveis pronta para qualquer cliente MCP
+- [`docs/linux-server-24x7.md`](./docs/linux-server-24x7.md) — Guia opcional para host Linux 24/7 com `systemd` e isolamento de usuário/rede
+- [`AGENTS.md`](./AGENTS.md) — Guia para contribuidores e agentes de código, sandbox de testes e higiene MIT
+- [`llms.txt`](./llms.txt) — Índice compacto do repositório legível por máquinas
+- [`LICENSE`](./LICENSE) — Licença MIT
