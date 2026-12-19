@@ -52,6 +52,21 @@ import {
   type VerifyProfileOptions,
   type VerifyProfileResult,
 } from "../core/profiles/profiles.js";
+import {
+  analyzeStorage,
+  listStorage,
+  MAX_STORAGE_LIST_LIMIT,
+  moveStorage,
+  trashStorage,
+  type AnalyzeStorageOptions,
+  type ListStorageOptions,
+  type MoveStorageOptions,
+  type MoveStorageResult,
+  type StorageAnalyzeResult,
+  type StorageListResult,
+  type TrashStorageOptions,
+  type TrashStorageResult,
+} from "../core/storage/storage.js";
 import { PalmoError } from "../core/types.js";
 import {
   runUiActions,
@@ -114,15 +129,25 @@ type CliCommand =
   | "debloat"
   | "apply"
   | "verify"
+  | "storage"
   | "snap"
   | "screenshot"
   | "act"
   | "mcp";
 
+type StorageSubcommand = "analyze" | "list" | "trash" | "move";
+
 interface ParsedCliArgs {
   readonly kind: "help" | "version" | "command";
   readonly command?: CliCommand;
   readonly positionalArg?: string;
+  readonly storageSubcommand?: StorageSubcommand;
+  readonly storagePaths?: readonly string[];
+  readonly storagePath?: string;
+  readonly storageLimit?: number;
+  readonly storageMinSizeMb?: number;
+  readonly storageApply?: boolean;
+  readonly storageMode?: GuardMode;
   readonly deviceSerial?: string;
   readonly appFilter?: AppListFilter;
   readonly debloatApply?: boolean;
@@ -157,10 +182,18 @@ const SUPPORTED_COMMANDS: ReadonlySet<string> = new Set<CliCommand>([
   "debloat",
   "apply",
   "verify",
+  "storage",
   "snap",
   "screenshot",
   "act",
   "mcp",
+]);
+
+const STORAGE_SUBCOMMANDS: ReadonlySet<string> = new Set<StorageSubcommand>([
+  "analyze",
+  "list",
+  "trash",
+  "move",
 ]);
 
 const UI_COMMANDS: ReadonlySet<CliCommand> = new Set<CliCommand>([
@@ -224,11 +257,23 @@ export function formatHelpText(version = getCliVersion()): string {
     "  debloat                  Plan or apply safe UAD-ng debloat (dry-run by default)",
     "  apply <file.yaml>        Apply a declarative YAML device profile idempotently (with undo)",
     "  verify <file.yaml>       Check device compliance against a YAML profile (exit 0/1)",
+    "  storage <subcommand>     Analyze, list, quarantine (trash), or move files under /sdcard",
     "  undo <id>                Revert recorded changes from history/<id>.json in reverse order",
     "  snap                     Capture compact UI element tree (e1..eN) and stateHash",
     "  screenshot               Capture an on-demand PNG screenshot ([--out <file.png>])",
     "  act                      Execute a UI action batch (--actions '<json>')",
-    "  mcp                      Start the stdio-only MCP server (9 tools, JSON-RPC on stdio)",
+    "  mcp                      Start the stdio-only MCP server (10 tools, JSON-RPC on stdio)",
+    "",
+    "Storage Subcommands (/sdcard sandbox, dry-run by default for mutations):",
+    "  storage analyze          Show top directories, largest files, Download APK candidates, and trash size",
+    "  storage list             List direct files/folders in a /sdcard directory (metadata only)",
+    "  storage trash <path...>  Move files/folders into /sdcard/.palmo-trash/<id> (reversible)",
+    "  storage move <from> <to> Move/rename a file or folder within /sdcard (reversible)",
+    "  --path <path>            Target /sdcard directory for storage analyze|list (default: /sdcard)",
+    "  --limit <n>              Max entries for storage analyze (default: 20) or list (default: 50, max: 200)",
+    "  --min-size-mb <n>        Min file size in MB for storage analyze largestFiles (default: 10)",
+    "  --dry-run | --apply      Preview (default) or execute storage trash|move with undo history",
+    "  --mode <strict|open>     Storage guard mode for trash|move (default: strict)",
     "",
     "UI Options (snap, screenshot, act):",
     "  --mode <strict|open>     Privacy guard mode (default: strict)",
@@ -295,6 +340,46 @@ function parseUiDriver(raw: string): UiDriver {
   });
 }
 
+function parseStorageLimit(raw: string): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Invalid value "${raw}" for "--limit". Expected an integer between 1 and ${MAX_STORAGE_LIST_LIMIT}.`,
+      retryable: false,
+    });
+  }
+  const value = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_STORAGE_LIST_LIMIT) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Invalid value "${raw}" for "--limit". Expected an integer between 1 and ${MAX_STORAGE_LIST_LIMIT}.`,
+      retryable: false,
+    });
+  }
+  return value;
+}
+
+function parseStorageMinSizeMb(raw: string): number {
+  const trimmed = raw.trim();
+  if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(trimmed)) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Invalid value "${raw}" for "--min-size-mb". Expected a non-negative number.`,
+      retryable: false,
+    });
+  }
+  const value = Number(trimmed);
+  if (!Number.isFinite(value) || value < 0) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Invalid value "${raw}" for "--min-size-mb". Expected a non-negative number.`,
+      retryable: false,
+    });
+  }
+  return value;
+}
+
 function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   if (argv.length === 0) {
     return { kind: "help", json: false };
@@ -310,6 +395,11 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 
   let command: CliCommand | undefined;
   let positionalArg: string | undefined;
+  let storageSubcommand: StorageSubcommand | undefined;
+  const storagePositionals: string[] = [];
+  let storagePath: string | undefined;
+  let storageLimit: number | undefined;
+  let storageMinSizeMb: number | undefined;
   let deviceSerial: string | undefined;
   let appFilter: AppListFilter | undefined;
   let applyFlag = false;
@@ -692,6 +782,113 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       continue;
     }
 
+    if (arg === "--path") {
+      if (storagePath !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--path" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("-") || next.trim().length === 0) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--path" requires a /sdcard path value.',
+          retryable: false,
+        });
+      }
+      storagePath = next;
+      i += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--path=")) {
+      if (storagePath !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--path" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      const value = arg.slice("--path=".length);
+      if (value.trim().length === 0) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--path" requires a non-empty /sdcard path value.',
+          retryable: false,
+        });
+      }
+      storagePath = value;
+      continue;
+    }
+
+    if (arg === "--limit") {
+      if (storageLimit !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--limit" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("-")) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: `Option "--limit" requires an integer value (1-${MAX_STORAGE_LIST_LIMIT}).`,
+          retryable: false,
+        });
+      }
+      storageLimit = parseStorageLimit(next);
+      i += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--limit=")) {
+      if (storageLimit !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--limit" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      storageLimit = parseStorageLimit(arg.slice("--limit=".length));
+      continue;
+    }
+
+    if (arg === "--min-size-mb") {
+      if (storageMinSizeMb !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--min-size-mb" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("-")) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--min-size-mb" requires a non-negative number.',
+          retryable: false,
+        });
+      }
+      storageMinSizeMb = parseStorageMinSizeMb(next);
+      i += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--min-size-mb=")) {
+      if (storageMinSizeMb !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--min-size-mb" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      storageMinSizeMb = parseStorageMinSizeMb(arg.slice("--min-size-mb=".length));
+      continue;
+    }
+
     if (arg.startsWith("-")) {
       throw new PalmoError({
         code: "INVALID_ARGUMENTS",
@@ -702,6 +899,22 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 
     if (command === undefined && SUPPORTED_COMMANDS.has(arg)) {
       command = arg as CliCommand;
+      continue;
+    }
+
+    if (command === "storage") {
+      if (storageSubcommand === undefined) {
+        if (!STORAGE_SUBCOMMANDS.has(arg)) {
+          throw new PalmoError({
+            code: "INVALID_ARGUMENTS",
+            message: `Unknown storage subcommand "${arg}". Expected "analyze", "list", "trash", or "move".`,
+            retryable: false,
+          });
+        }
+        storageSubcommand = arg as StorageSubcommand;
+        continue;
+      }
+      storagePositionals.push(arg);
       continue;
     }
 
@@ -741,25 +954,72 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     });
   }
 
+  if (command === "storage" && storageSubcommand === undefined) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message:
+        'Command "storage" requires a subcommand ("analyze", "list", "trash", or "move"). Run "palmo --help" for usage.',
+      retryable: false,
+    });
+  }
+
+  const isStorageMutation =
+    command === "storage" &&
+    (storageSubcommand === "trash" || storageSubcommand === "move");
+  const isStorageReadOnly =
+    command === "storage" &&
+    (storageSubcommand === "analyze" || storageSubcommand === "list");
+
   const hasDebloatOnlyFlags =
-    applyFlag ||
-    includeAdvanced ||
-    debloatAction !== undefined ||
-    debloatPackages.length > 0;
+    includeAdvanced || debloatAction !== undefined || debloatPackages.length > 0;
 
   if (hasDebloatOnlyFlags && command !== "debloat") {
     throw new PalmoError({
       code: "INVALID_ARGUMENTS",
       message:
-        'Debloat options (--apply, --include-advanced, --action, --pkg) are only valid for "palmo debloat".',
+        'Debloat options (--include-advanced, --action, --pkg) are only valid for "palmo debloat".',
       retryable: false,
     });
   }
 
-  if (dryRunFlag && command !== "debloat" && command !== "apply") {
+  if (applyFlag && command !== "debloat" && !isStorageMutation) {
     throw new PalmoError({
       code: "INVALID_ARGUMENTS",
-      message: 'Option "--dry-run" is only valid for "palmo debloat" and "palmo apply".',
+      message:
+        'Option "--apply" is only valid for "palmo debloat", "palmo storage trash", and "palmo storage move".',
+      retryable: false,
+    });
+  }
+
+  if (dryRunFlag && command !== "debloat" && command !== "apply" && !isStorageMutation) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message:
+        'Option "--dry-run" is only valid for "palmo debloat", "palmo apply", "palmo storage trash", and "palmo storage move".',
+      retryable: false,
+    });
+  }
+
+  if (storagePath !== undefined && !isStorageReadOnly) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Option "--path" is only valid for "palmo storage analyze" and "palmo storage list".',
+      retryable: false,
+    });
+  }
+
+  if (storageLimit !== undefined && !isStorageReadOnly) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Option "--limit" is only valid for "palmo storage analyze" and "palmo storage list".',
+      retryable: false,
+    });
+  }
+
+  if (storageMinSizeMb !== undefined && !(command === "storage" && storageSubcommand === "analyze")) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Option "--min-size-mb" is only valid for "palmo storage analyze".',
       retryable: false,
     });
   }
@@ -780,14 +1040,48 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     });
   }
 
-  const hasUiGuardFlags = uiMode !== undefined || lockUi || allowUi;
-  if (hasUiGuardFlags && !UI_COMMANDS.has(command)) {
+  if (uiMode !== undefined && !UI_COMMANDS.has(command) && !isStorageMutation) {
     throw new PalmoError({
       code: "INVALID_ARGUMENTS",
       message:
-        'UI guard options (--mode, --lock-ui, --allow-ui) are only valid for "palmo snap", "palmo screenshot", and "palmo act".',
+        'Option "--mode" is only valid for "palmo snap", "palmo screenshot", "palmo act", "palmo storage trash", and "palmo storage move".',
       retryable: false,
     });
+  }
+
+  if ((lockUi || allowUi) && !UI_COMMANDS.has(command)) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message:
+        'UI guard options (--lock-ui, --allow-ui) are only valid for "palmo snap", "palmo screenshot", and "palmo act".',
+      retryable: false,
+    });
+  }
+
+  if (command === "storage") {
+    if (isStorageReadOnly && storagePositionals.length > 0) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: `Command "storage ${storageSubcommand}" does not accept positional arguments; use --path <path>.`,
+        retryable: false,
+      });
+    }
+    if (storageSubcommand === "trash" && storagePositionals.length === 0) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message:
+          'Command "storage trash" requires at least one <path> argument. Usage: palmo storage trash <path...> [--dry-run | --apply].',
+        retryable: false,
+      });
+    }
+    if (storageSubcommand === "move" && storagePositionals.length !== 2) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message:
+          'Command "storage move" requires exactly two arguments: <from> <to>. Usage: palmo storage move <from> <to> [--dry-run | --apply].',
+        retryable: false,
+      });
+    }
   }
 
   if (screenshotOut !== undefined && command !== "screenshot") {
@@ -940,6 +1234,13 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     kind: "command";
     command: CliCommand;
     positionalArg?: string;
+    storageSubcommand?: StorageSubcommand;
+    storagePaths?: readonly string[];
+    storagePath?: string;
+    storageLimit?: number;
+    storageMinSizeMb?: number;
+    storageApply?: boolean;
+    storageMode?: GuardMode;
     deviceSerial?: string;
     appFilter?: AppListFilter;
     debloatApply?: boolean;
@@ -961,6 +1262,25 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 
   if (positionalArg !== undefined) {
     parsedResult.positionalArg = positionalArg;
+  }
+  if (command === "storage" && storageSubcommand !== undefined) {
+    parsedResult.storageSubcommand = storageSubcommand;
+    if (storagePositionals.length > 0) {
+      parsedResult.storagePaths = storagePositionals;
+    }
+    if (storagePath !== undefined) {
+      parsedResult.storagePath = storagePath;
+    }
+    if (storageLimit !== undefined) {
+      parsedResult.storageLimit = storageLimit;
+    }
+    if (storageMinSizeMb !== undefined) {
+      parsedResult.storageMinSizeMb = storageMinSizeMb;
+    }
+    if (isStorageMutation) {
+      parsedResult.storageApply = applyFlag;
+      parsedResult.storageMode = uiMode ?? "strict";
+    }
   }
   if (deviceSerial !== undefined) {
     parsedResult.deviceSerial = deviceSerial;
@@ -1327,6 +1647,100 @@ function formatVerifyProfileText(result: VerifyProfileResult): string {
 
   lines.push("");
   return lines.join("\n");
+}
+
+function formatStorageAnalyzeText(result: StorageAnalyzeResult): string {
+  const lines: string[] = [
+    `Storage:   ${result.path} on ${result.serial} (limit=${result.limit}, minSizeMb=${result.minSizeMb})`,
+    `Top dirs:  ${result.topDirectories.length}`,
+  ];
+
+  for (const dir of result.topDirectories) {
+    lines.push(`  - ${dir.sizeMb} MB  ${dir.path}`);
+  }
+
+  lines.push(`Large files (>= ${result.minSizeMb} MB): ${result.largestFiles.length}`);
+  for (const file of result.largestFiles) {
+    lines.push(`  - ${file.sizeMb} MB  ${file.path}`);
+  }
+
+  lines.push(
+    `Cleanup:   downloadApks=${result.cleanupCandidates.staleApks.length}, trash=${result.cleanupCandidates.trashSizeMb} MB (${result.cleanupCandidates.trashPath})`,
+  );
+  for (const apk of result.cleanupCandidates.staleApks) {
+    lines.push(`  - [apk] ${apk.sizeMb} MB  ${apk.path}`);
+  }
+
+  lines.push("");
+  return lines.join("\n");
+}
+
+function formatStorageListText(result: StorageListResult): string {
+  const truncatedNote = result.truncated ? ", truncated" : "";
+  const lines: string[] = [
+    `Listing:   ${result.path} on ${result.serial} (count=${result.count}, limit=${result.limit}${truncatedNote})`,
+  ];
+
+  for (const entry of result.entries) {
+    const mtime = entry.modifiedEpochSec !== null ? `  mtime=${entry.modifiedEpochSec}` : "";
+    lines.push(`  [${entry.kind}] ${entry.name}  (${entry.sizeBytes} bytes${mtime})`);
+  }
+
+  lines.push("");
+  return lines.join("\n");
+}
+
+function formatStorageTrashText(result: TrashStorageResult): string {
+  const modeLabel = result.dryRun
+    ? "DRY-RUN (no files moved; pass --apply to quarantine)"
+    : result.historyId !== null
+      ? `QUARANTINED (historyId=${result.historyId}; run "palmo undo ${result.historyId}" to restore)`
+      : "QUARANTINED (no files moved)";
+
+  const lines: string[] = [
+    `Trash:     ${modeLabel}`,
+    `Device:    ${result.serial} (guardMode=${result.guardMode})`,
+    `Summary:   planned=${result.planned.length}, moved=${result.moved.length}, skipped=${result.skipped.length}`,
+  ];
+
+  if (result.dryRun && result.planned.length > 0) {
+    lines.push("Planned:");
+    for (const item of result.planned) {
+      lines.push(`  - [${item.kind}] ${item.originalPath} -> ${item.trashPath}`);
+    }
+  }
+
+  if (!result.dryRun && result.moved.length > 0) {
+    lines.push("Moved:");
+    for (const item of result.moved) {
+      lines.push(`  - [${item.kind}] ${item.originalPath} -> ${item.trashPath}`);
+    }
+  }
+
+  if (result.skipped.length > 0) {
+    lines.push("Skipped:");
+    for (const item of result.skipped) {
+      lines.push(`  - [${item.reason}] ${item.path}`);
+    }
+  }
+
+  lines.push("");
+  return lines.join("\n");
+}
+
+function formatStorageMoveText(result: MoveStorageResult): string {
+  const modeLabel = result.dryRun
+    ? "DRY-RUN (no files moved; pass --apply to move)"
+    : result.historyId !== null
+      ? `MOVED (historyId=${result.historyId}; run "palmo undo ${result.historyId}" to revert)`
+      : "MOVED";
+
+  return [
+    `Move:      ${modeLabel}`,
+    `Device:    ${result.serial} (guardMode=${result.guardMode})`,
+    `Entry:     [${result.kind}] ${result.from} -> ${result.to}`,
+    "",
+  ].join("\n");
 }
 
 function buildCliUiGuardOptions(
@@ -1848,6 +2262,137 @@ export async function runCli(
         stdout: parsed.json
           ? `${JSON.stringify(result, null, 2)}\n`
           : formatOpenUrlText(result),
+        stderr: "",
+      };
+    }
+
+    if (parsed.command === "storage") {
+      const subcommand = parsed.storageSubcommand;
+      if (subcommand === "analyze") {
+        const analyzeOpts: {
+          serial?: string;
+          path?: string;
+          limit?: number;
+          minSizeMb?: number;
+        } = {};
+        if (parsed.deviceSerial !== undefined) {
+          analyzeOpts.serial = parsed.deviceSerial;
+        }
+        if (parsed.storagePath !== undefined) {
+          analyzeOpts.path = parsed.storagePath;
+        }
+        if (parsed.storageLimit !== undefined) {
+          analyzeOpts.limit = parsed.storageLimit;
+        }
+        if (parsed.storageMinSizeMb !== undefined) {
+          analyzeOpts.minSizeMb = parsed.storageMinSizeMb;
+        }
+        const result = await analyzeStorage(transport, analyzeOpts as AnalyzeStorageOptions);
+        return {
+          exitCode: 0,
+          stdout: parsed.json
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : formatStorageAnalyzeText(result),
+          stderr: "",
+        };
+      }
+
+      if (subcommand === "list") {
+        const listOpts: {
+          serial?: string;
+          path?: string;
+          limit?: number;
+        } = {};
+        if (parsed.deviceSerial !== undefined) {
+          listOpts.serial = parsed.deviceSerial;
+        }
+        if (parsed.storagePath !== undefined) {
+          listOpts.path = parsed.storagePath;
+        }
+        if (parsed.storageLimit !== undefined) {
+          listOpts.limit = parsed.storageLimit;
+        }
+        const result = await listStorage(transport, listOpts as ListStorageOptions);
+        return {
+          exitCode: 0,
+          stdout: parsed.json
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : formatStorageListText(result),
+          stderr: "",
+        };
+      }
+
+      const storeOptions: { dataDir?: string; env?: NodeJS.ProcessEnv } = {};
+      if (deps.dataDir !== undefined) {
+        storeOptions.dataDir = deps.dataDir;
+      }
+      if (deps.env !== undefined) {
+        storeOptions.env = deps.env;
+      }
+      const store = new HistoryStore(storeOptions);
+
+      if (subcommand === "trash") {
+        const trashOpts: {
+          paths: readonly string[];
+          serial?: string;
+          dryRun: boolean;
+          guardMode: GuardMode;
+          env?: NodeJS.ProcessEnv;
+        } = {
+          paths: parsed.storagePaths ?? [],
+          dryRun: parsed.storageApply !== true,
+          guardMode: parsed.storageMode ?? "strict",
+        };
+        if (parsed.deviceSerial !== undefined) {
+          trashOpts.serial = parsed.deviceSerial;
+        }
+        if (deps.env !== undefined) {
+          trashOpts.env = deps.env;
+        }
+        const result = await trashStorage(
+          transport,
+          store,
+          trashOpts as TrashStorageOptions,
+        );
+        return {
+          exitCode: 0,
+          stdout: parsed.json
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : formatStorageTrashText(result),
+          stderr: "",
+        };
+      }
+
+      const [fromPath, toPath] = parsed.storagePaths ?? [];
+      const moveOpts: {
+        from: string;
+        to: string;
+        serial?: string;
+        dryRun: boolean;
+        guardMode: GuardMode;
+        env?: NodeJS.ProcessEnv;
+      } = {
+        from: fromPath ?? "",
+        to: toPath ?? "",
+        dryRun: parsed.storageApply !== true,
+        guardMode: parsed.storageMode ?? "strict",
+      };
+      if (parsed.deviceSerial !== undefined) {
+        moveOpts.serial = parsed.deviceSerial;
+      }
+      if (deps.env !== undefined) {
+        moveOpts.env = deps.env;
+      }
+      const result = await moveStorage(
+        transport,
+        store,
+        moveOpts as MoveStorageOptions,
+      );
+      return {
+        exitCode: 0,
+        stdout: parsed.json
+          ? `${JSON.stringify(result, null, 2)}\n`
+          : formatStorageMoveText(result),
         stderr: "",
       };
     }

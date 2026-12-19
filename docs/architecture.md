@@ -24,6 +24,8 @@ src/
 │   │   └── debloat.ts        # Safe UAD-ng debloat planner/executor with anti-bootloop & undo
 │   ├── profiles/
 │   │   └── profiles.ts       # Strict YAML ProfileSchema, loadProfile, applyProfile, verifyProfile
+│   ├── storage/
+│   │   └── storage.ts        # Sandboxed /sdcard analysis, listing, reversible trash & move
 │   └── ui/
 │       ├── snapshot.ts       # Compact XML UI pruner (e1..eN + stateHash) + TOCTOU guard
 │       ├── scrcpy.ts         # Optional scrcpy v3 fast-path, pinned SHA-256 sync, ffmpeg decoder
@@ -32,7 +34,7 @@ src/
 ├── cli/
 │   └── index.ts              # Thin CLI adapter ("palmo")
 └── mcp/
-    ├── server.ts             # Thin MCP server registering exactly 9 tools
+    ├── server.ts             # Thin MCP server registering exactly 10 tools
     └── index.ts              # stdio-only entrypoint ("palmo mcp")
 ```
 
@@ -80,7 +82,15 @@ Static policy lists live in `policies/` (`sensitive-apps.yaml` and `oem-protecte
 
 - **Schema (`ProfileSchema`):** strict `zod` validation of YAML files specifying `name`, `guardMode`, optional `lockUiByDefault`, `packages` (`disable`, `uninstallSystem`), `settings` (`system`, `secure`, `global`), `appops`, and `standbyBuckets`. `guardMode` and `lockUiByDefault` are declarative metadata only: `applyProfile` does **not** persist guard or UI-lock settings for subsequent invocations — callers must pass `--mode` (`guardMode`) and `--lock-ui` (`lockUiByDefault`) explicitly per CLI or MCP UI call.
 - **Execution:** `verifyProfile` performs read-only compliance checks; `applyProfile` supports `--dry-run` and idempotent delta execution (mutating only drifted items) under the same anti-bootloop and UAD `Unsafe` gates.
-- **`HistoryStore` & `undoHistory`:** before mutating a device, `runDebloat` persists JSON history incrementally in `PALMO_DATA_DIR/history/<id>.json` immediately before each package mutation (`[...confirmedOrUncertain, nextEntry]`, never writing unstarted packages) and preserves uncertain/contradictory outcomes (timeouts, truncated output, or positive `stdout` confirmation paired with a non-zero exit code/`stderr`), reconciling out proven no-effect failures or removing the file when zero entries remain; `applyProfile` persists pre-mutation history before applying profile changes and reconciles on partial/uncertain failures. `undo <id>` reverts recorded operations in exact reverse order: `pm enable`, `cmd package install-existing`, restoring prior `settings` values (or deleting keys that were originally absent), restoring exact prior `appops` modes without running a broad `appops reset`, and restoring standby buckets.
+- **`HistoryStore` & `undoHistory`:** before mutating a device, `runDebloat` and `trashStorage` persist JSON history incrementally in `PALMO_DATA_DIR/history/<id>.json` immediately before each item mutation (`[...confirmedOrUncertain, nextEntry]`, never writing unstarted items) and preserve uncertain/contradictory outcomes (timeouts, truncated output, or positive `stdout` confirmation paired with a non-zero exit code/`stderr`), reconciling out proven no-effect failures or removing the file when zero entries remain; `applyProfile` and `moveStorage` likewise persist pre-mutation history before applying changes and reconcile on partial/uncertain failures. `undo <id>` reverts recorded operations in exact reverse order: `pm enable`, `cmd package install-existing`, restoring prior `settings` values (or deleting keys that were originally absent), restoring exact prior `appops` modes without running a broad `appops reset`, restoring standby buckets, and moving quarantined/moved `/sdcard` entries back without overwriting existing paths (removing empty `/sdcard/.palmo-trash/<historyId>` folders with `rmdir`, never `rm -rf`).
+
+---
+
+## Sandboxed Shared Storage (`src/core/storage/storage.ts`)
+
+- **Strict `/sdcard` sandbox:** `normalizeStoragePath` and `validateStoragePath` restrict every storage operation to shared Android user storage (`/sdcard` or `/storage/emulated/0`, canonicalized to `/sdcard`), rejecting NUL/control characters, backslashes, relative dot segments (`.` / `..`), non-`/sdcard` paths, and mutations targeting `/sdcard` itself or `/sdcard/.palmo-trash`. Every shell path is single-quote escaped via `escapePosixArg` / `buildShellCommand`, and all four operations (`analyzeStorage`, `listStorage`, `trashStorage`, `moveStorage`) serialize per device through `transport.enqueue`.
+- **Portable read-only inspection:** `analyzeStorage` and `listStorage` inspect metadata only (never file contents) using Android toybox-compatible `du -k`, `find`, and `stat -c`, tolerating Android 11–16 permission-denied warnings on restricted subdirectories while refusing symlinks inside `/sdcard`.
+- **Reversible quarantine & protected-path guard:** `trashStorage` and `moveStorage` default to `dryRun: true` and `guardMode: "strict"`, never execute `rm -rf`, verify source/destination non-symlink and non-overwrite invariants, and in `strict` mode block mutations targeting `/sdcard/DCIM` (including `DCIM/Camera`), `/sdcard/Android/data`, `/sdcard/Android/obb`, WhatsApp `Databases`/`Backups`, or any ancestor directory containing them. `PALMO_FORCE_STRICT=1` unconditionally blocks `guardMode: "open"` (`FORCE_STRICT_ENFORCED` / `POLICY_BLOCKED`). `trashStorage` moves items into `/sdcard/.palmo-trash/<historyId>/<index>_<sanitizedBasename>`, and both `trashStorage` and `moveStorage` record `storage_trash` / `storage_move` entries in `HistoryStore` for exact reverse replay via `undo`.
 
 ---
 
@@ -106,7 +116,7 @@ Static policy lists live in `policies/` (`sensitive-apps.yaml` and `oem-protecte
 
 ## MCP Server Contract (`stdio`-only)
 
-`src/mcp/server.ts` registers exactly **9 tools** over JSON-RPC `stdio` (zero HTTP server), returning consistent `{ code, message, retryable }` errors on failure and native `image/png` blocks for `ui_snapshot` in `screenshot` mode:
+`src/mcp/server.ts` registers exactly **10 tools** over JSON-RPC `stdio` (zero HTTP server), returning consistent `{ code, message, retryable }` errors on failure and native `image/png` blocks for `ui_snapshot` in `screenshot` mode:
 
 | Tool | CLI Equivalent | Role |
 | :--- | :--- | :--- |
@@ -116,6 +126,7 @@ Static policy lists live in `policies/` (`sensitive-apps.yaml` and `oem-protecte
 | `app_manage` | `palmo apps` / `install` / `launch` / `stop` / `open-url` | App lifecycle and safe URL opening |
 | `debloat` | `palmo uad sync` / `palmo debloat` | UAD-ng catalog sync, dry-run, and safe debloat |
 | `profile_apply` | `palmo apply` / `palmo verify` | Dry-run, idempotent apply, and compliance check |
+| `storage_manage` | `palmo storage analyze` / `list` / `trash` / `move` | Sandboxed `/sdcard` analysis, listing, quarantine, and move |
 | `undo` | `palmo undo <id>` | Reverse recorded changes by history ID |
 | `ui_snapshot` | `palmo snap` / `palmo screenshot` | Compact UI tree (`e1..eN`) or on-demand PNG |
 | `ui_act` | `palmo act` | Batched UI input with drift and guard checks |

@@ -6,7 +6,7 @@ Guidelines for automated coding agents contributing to this repository.
 
 - **Runtime:** Node.js `>= 24` LTS (Strict ESM), TypeScript (`strict`), `oxlint`, `vitest`.
 - **Core dependencies:** `@yume-chan/adb`, `@yume-chan/adb-server-node-tcp`, `@yume-chan/adb-scrcpy`, `@yume-chan/scrcpy`, `@modelcontextprotocol/sdk`, `zod`, `yaml`.
-- **Thin adapters:** Keep domain logic in `src/core/`; `src/cli/index.ts` and `src/mcp/` (`stdio`-only, 9 tools) are thin adapters. Read `docs/architecture.md` before modifying core modules.
+- **Thin adapters:** Keep domain logic in `src/core/`; `src/cli/index.ts` and `src/mcp/` (`stdio`-only, 10 tools) are thin adapters. Read `docs/architecture.md` before modifying core modules.
 - **License hygiene:** Keep the repository MIT-clean and generic. Never commit third-party binaries, GPLv3 datasets (`uad_lists.json` and `scrcpy-server` belong in `PALMO_DATA_DIR`), or device-specific hardcodes.
 
 ## Hardware & Privacy Sandbox (Inviolable)

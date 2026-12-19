@@ -1579,3 +1579,198 @@ describe("CLI scrcpy sync command", () => {
     expect(createTransport).not.toHaveBeenCalled();
   });
 });
+
+describe("CLI storage subcommands", () => {
+  it("runs storage analyze, list, trash, and move (dry-run default + --apply + --device + PALMO_FORCE_STRICT)", async () => {
+    const dataDir = createTempDataDir();
+    const fsNodes = new Map<string, "dir" | "file">([
+      ["/sdcard", "dir"],
+      ["/sdcard/Download", "dir"],
+      ["/sdcard/Download/old.apk", "file"],
+      ["/sdcard/Documents", "dir"],
+    ]);
+
+    const transport: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "PIX-STO", state: "device" as const }]),
+      getDeviceProps: vi.fn(async () => ({})),
+      enqueue: vi.fn(async (_serial, task) => task()),
+      shell: vi.fn(async (_serial, command) => {
+        const cmd = Array.isArray(command) ? command.join(" ") : command;
+        if (cmd.includes("mv -n -T ")) {
+          const mvMatch = /mv -n -T '([^']+)' '([^']+)'/.exec(cmd);
+          const src = mvMatch?.[1] ?? "";
+          const dst = mvMatch?.[2] ?? "";
+          const srcKind = fsNodes.get(src);
+          if (srcKind === undefined) {
+            return { stdout: "PALMO_ERR_MISSING_SRC\n", stderr: "", exitCode: 3, truncated: false };
+          }
+          if (fsNodes.has(dst)) {
+            return { stdout: "PALMO_ERR_EXISTS_DST\n", stderr: "", exitCode: 4, truncated: false };
+          }
+          fsNodes.delete(src);
+          fsNodes.set(dst, srcKind);
+          return { stdout: "PALMO_MOVED\n", stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.startsWith("if ")) {
+          const m = /\[ -d '([^']+)' \]/.exec(cmd);
+          const p = m?.[1] ?? "";
+          const kind = fsNodes.get(p);
+          return { stdout: `${kind ?? "missing"}\n`, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.startsWith("'du' '-k' '-H' '-d' '1'")) {
+          return {
+            stdout: "20480\t/sdcard/Download\n20484\t/sdcard\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.startsWith("'du' '-k' '-s'")) {
+          return { stdout: "0\t/sdcard/.palmo-trash\n", stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("-maxdepth")) {
+          return {
+            stdout: "regular file|20971520|1734500000|/sdcard/Download/old.apk\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.startsWith("'find'")) {
+          return {
+            stdout: "20971520 /sdcard/Download/old.apk\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.startsWith("'mkdir' '-p' ")) {
+          const p = cmd.slice("'mkdir' '-p' '".length, -1);
+          fsNodes.set(p, "dir");
+          return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.startsWith("'rmdir' ")) {
+          const p = cmd.slice("'rmdir' '".length, -1);
+          fsNodes.delete(p);
+          return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }),
+    };
+
+    const analyzeRes = await runCli(
+      ["storage", "analyze", "-d", "PIX-STO", "--path", "/sdcard", "--limit", "5", "--min-size-mb", "10", "--json"],
+      { createTransport: () => transport, dataDir, env: {} },
+    );
+    expect(analyzeRes.exitCode).toBe(0);
+    expect(JSON.parse(analyzeRes.stdout)).toMatchObject({
+      serial: "PIX-STO",
+      path: "/sdcard",
+      topDirectories: [{ path: "/sdcard/Download", sizeMb: 20 }],
+      largestFiles: [{ path: "/sdcard/Download/old.apk", sizeMb: 20 }],
+    });
+
+    const listRes = await runCli(
+      ["storage", "list", "--device", "PIX-STO", "--path=/sdcard/Download", "--limit=10", "--json"],
+      { createTransport: () => transport, dataDir, env: {} },
+    );
+    expect(listRes.exitCode).toBe(0);
+    expect(JSON.parse(listRes.stdout)).toMatchObject({
+      serial: "PIX-STO",
+      path: "/sdcard/Download",
+      count: 1,
+      entries: [{ name: "old.apk", kind: "file", sizeBytes: 20971520 }],
+    });
+
+    // Trash defaults to dry-run
+    const trashDry = await runCli(
+      ["storage", "trash", "/sdcard/Download/old.apk", "--json"],
+      { createTransport: () => transport, dataDir, env: {} },
+    );
+    expect(trashDry.exitCode).toBe(0);
+    expect(JSON.parse(trashDry.stdout)).toMatchObject({
+      dryRun: true,
+      historyId: null,
+      moved: [],
+    });
+
+    // Move --apply + undo
+    const moveApply = await runCli(
+      ["storage", "move", "/sdcard/Download/old.apk", "/sdcard/Documents/old.apk", "--apply", "--json"],
+      { createTransport: () => transport, dataDir, env: {} },
+    );
+    expect(moveApply.exitCode).toBe(0);
+    const moveJson = JSON.parse(moveApply.stdout) as { dryRun: boolean; moved: boolean; historyId: string };
+    expect(moveJson.dryRun).toBe(false);
+    expect(moveJson.moved).toBe(true);
+    expect(moveJson.historyId).toMatch(/^storage_move_/);
+
+    const undoMove = await runCli(["undo", moveJson.historyId, "--json"], {
+      createTransport: () => transport,
+      dataDir,
+      env: {},
+    });
+    expect(undoMove.exitCode).toBe(0);
+    expect(fsNodes.has("/sdcard/Download/old.apk")).toBe(true);
+
+    // Trash --apply
+    const trashApply = await runCli(
+      ["storage", "trash", "/sdcard/Download/old.apk", "--apply", "--json"],
+      { createTransport: () => transport, dataDir, env: {} },
+    );
+    expect(trashApply.exitCode).toBe(0);
+    const trashJson = JSON.parse(trashApply.stdout) as { dryRun: boolean; historyId: string };
+    expect(trashJson.dryRun).toBe(false);
+    expect(trashJson.historyId).toMatch(/^storage_trash_/);
+
+    // PALMO_FORCE_STRICT blocks --mode open on storage trash/move
+    const forceBlocked = await runCli(
+      ["storage", "trash", "/sdcard/DCIM/Camera/a.jpg", "--mode", "open", "--json"],
+      { createTransport: () => transport, dataDir, env: { PALMO_FORCE_STRICT: "1" } },
+    );
+    expect(forceBlocked.exitCode).toBe(1);
+    expect(JSON.parse(forceBlocked.stderr)).toMatchObject({
+      error: { code: "POLICY_BLOCKED", retryable: false },
+    });
+  });
+
+  it("rejects invalid storage CLI arguments before creating transport and documents storage in --help", async () => {
+    const createTransport = vi.fn(() => {
+      throw new Error("should not create transport");
+    });
+
+    const invalidArgs: readonly (readonly string[])[] = [
+      ["storage", "--json"],
+      ["storage", "delete", "/sdcard/a", "--json"],
+      ["storage", "analyze", "/sdcard/Download", "--json"],
+      ["storage", "list", "/sdcard/Download", "--json"],
+      ["storage", "list", "--min-size-mb", "5", "--json"],
+      ["storage", "analyze", "--apply", "--json"],
+      ["storage", "analyze", "--mode", "open", "--json"],
+      ["storage", "trash", "--json"],
+      ["storage", "trash", "/sdcard/a", "--dry-run", "--apply", "--json"],
+      ["storage", "trash", "/sdcard/a", "--path", "/sdcard", "--json"],
+      ["storage", "move", "/sdcard/a", "--json"],
+      ["storage", "move", "/sdcard/a", "/sdcard/b", "/sdcard/c", "--json"],
+      ["storage", "list", "--limit", "0", "--json"],
+      ["storage", "list", "--limit", "201", "--json"],
+      ["storage", "analyze", "--min-size-mb=-1", "--json"],
+      ["devices", "--path", "/sdcard", "--json"],
+    ];
+
+    for (const args of invalidArgs) {
+      const res = await runCli(args, { createTransport });
+      expect(res.exitCode).toBe(1);
+      expect(JSON.parse(res.stderr)).toMatchObject({
+        error: { code: "INVALID_ARGUMENTS", retryable: false },
+      });
+    }
+
+    const helpRes = await runCli(["--help"], { createTransport });
+    expect(helpRes.exitCode).toBe(0);
+    expect(helpRes.stdout).toContain("storage <subcommand>");
+    expect(helpRes.stdout).toContain("10 tools");
+
+    expect(createTransport).not.toHaveBeenCalled();
+  });
+});

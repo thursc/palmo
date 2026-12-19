@@ -2,7 +2,7 @@
 
 # Palmo
 
-CLI local, servidor MCP `stdio` (9 ferramentas) e skill portável para controlar, diagnosticar e otimizar celulares e tablets Android via USB. Licença MIT, sem root, sem app companheiro no Android, agnóstico de modelo e agnóstico de harness.
+CLI local, servidor MCP `stdio` (10 ferramentas) e skill portável para controlar, diagnosticar e otimizar celulares e tablets Android via USB. Licença MIT, sem root, sem app companheiro no Android, agnóstico de modelo e agnóstico de harness.
 
 ---
 
@@ -116,6 +116,21 @@ palmo undo <historyId>                                       # Reverte pacotes, 
 
 > **Nota:** Aplicar um perfil altera apenas o estado do aparelho (`packages`, `settings`, `appops`, `standbyBuckets`). Os campos `guardMode` e `lockUiByDefault` são metadados declarativos e **não** ficam persistidos para chamadas futuras — informe `--mode` (`guardMode`) e `--lock-ui` (`lockUiByDefault`) explicitamente em cada chamada CLI ou MCP de UI.
 
+### Análise de Armazenamento e Quarentena Reversível (Sandbox `/sdcard`)
+Inspecione metadados do armazenamento compartilhado do usuário (sem ler conteúdo de arquivos) e organize ou coloque itens em quarentena reversível, sem `rm -rf`:
+
+```bash
+palmo storage analyze --path /sdcard --limit 20 --min-size-mb 10   # Maiores pastas, maiores arquivos, APKs candidatos em Download e lixeira
+palmo storage list --path /sdcard/Download --limit 50              # Entradas diretas (apenas metadados)
+palmo storage trash /sdcard/Download/old.apk                       # Simulação (--dry-run padrão)
+palmo storage trash /sdcard/Download/old.apk --apply               # Move para /sdcard/.palmo-trash/<historyId>/
+palmo storage move /sdcard/Download/doc.pdf /sdcard/Documents/doc.pdf --apply  # Move/renomeia de forma reversível
+palmo undo <historyId>                                             # Restaura arquivos movidos ou em quarentena na ordem inversa
+```
+
+- **Sandbox de caminho:** restrito estritamente a `/sdcard` (e `/storage/emulated/0`, canonizado para `/sdcard`); rejeita traversal (`..`/`.`), symlinks, sobrescritas, a raiz `/sdcard` e mutações dentro de `/sdcard/.palmo-trash`.
+- **Proteção `strict` (`--mode strict|open`):** o modo `strict` (padrão) bloqueia `trash` e `move` em `/sdcard/DCIM` (incluindo `DCIM/Camera`), `/sdcard/Android/data`, `/sdcard/Android/obb`, `Databases`/`Backups` do WhatsApp e qualquer ancestral que os contenha (respeitando `PALMO_FORCE_STRICT=1`).
+
 ### Controle de tela (modo `strict` por padrão)
 ```bash
 palmo scrcpy sync                                            # Opcional: baixa e verifica scrcpy-server v3.3.4 (--force para refazer)
@@ -132,9 +147,9 @@ palmo screenshot --out screen.png                            # Screenshot PNG re
 
 ## Servidor MCP (`palmo mcp`) e Skill Portável
 
-`palmo mcp` inicia um servidor MCP **`stdio`-only** (sem porta HTTP aberta) expondo **9 ferramentas**:
+`palmo mcp` inicia um servidor MCP **`stdio`-only** (sem porta HTTP aberta) expondo **10 ferramentas**:
 
-`device_list`, `device_info`, `device_diag`, `app_manage`, `debloat`, `profile_apply`, `undo`, `ui_snapshot`, `ui_act`.
+`device_list`, `device_info`, `device_diag`, `app_manage`, `debloat`, `profile_apply`, `storage_manage`, `undo`, `ui_snapshot`, `ui_act`.
 
 ### Clientes MCP em JSON (`mcpServers`)
 
@@ -171,6 +186,7 @@ Copie [`skills/palmo/SKILL.md`](./skills/palmo/SKILL.md) para a pasta de skills 
 - **Guarda `strict` (*fail-closed*):** bloqueia `snap`, `screenshot` e `act` ao detectar app sensível ([`policies/sensitive-apps.yaml`](./policies/sensitive-apps.yaml)), janela `FLAG_SECURE`, tela de bloqueio (`KEYGUARD_ACTIVE`), gaveta de notificações aberta (`NOTIFICATION_SHADE_ACTIVE`) ou saída malformada do sistema. Também bloqueia `KEYCODE_NOTIFICATION` em `strict`, nunca lê notificações nem área de transferência e suporta `PALMO_FORCE_STRICT=1` para recusar o modo `open` no host.
 - **Proteção contra desvio de tela (`STALE_UI_STATE`):** valida `expectedStateHash` antes do lote, monitora o contexto de janela/atividade entre passos e interrompe no primeiro desvio real ou alvo incompatível.
 - **Anti-bootloop e reversibilidade:** bloqueia pacotes críticos de OEM/AOSP ([`policies/oem-protected.yaml`](./policies/oem-protected.yaml)) e pacotes `Unsafe` do UAD-ng, limita o debloat automático a pacotes de sistema (`-s --user 0`) e grava histórico reversível em `PALMO_DATA_DIR/history/`.
+- **Quarentena de armazenamento em sandbox:** restringe os comandos `storage` a `/sdcard`, nunca usa `rm -rf`, recusa symlinks e sobrescritas, protege `DCIM`, `Android/data`, `Android/obb` e backups/bancos do WhatsApp em modo `strict` (com suporte a `PALMO_FORCE_STRICT=1`) e registra histórico reversível.
 - **Validação estrita de entrada:** escape POSIX seguro nos argumentos ADB, `open-url` restrito a `http://`/`https://` e verificação de SHA-256 pinado no download do `scrcpy-server`.
 
 Veja [`SECURITY.md`](./SECURITY.md) para o modelo de ameaças completo e o canal de reporte de vulnerabilidades.

@@ -9,6 +9,7 @@ import { parse as parseYaml } from "yaml";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { AdbDeviceSummary, AdbTransport } from "../../src/core/adb/transport.js";
+import { HistoryStore } from "../../src/core/history/history.js";
 import { encodePng, parsePngDimensions } from "../../src/core/ui/screenshot.js";
 import {
   ScrcpySessionManager,
@@ -27,6 +28,7 @@ const EXPECTED_SPEC_TOOL_NAMES = [
   "app_manage",
   "debloat",
   "profile_apply",
+  "storage_manage",
   "undo",
   "ui_snapshot",
   "ui_act",
@@ -106,6 +108,7 @@ interface MockDeviceState {
   uiXml: string;
   disabledPackages: Set<string>;
   settingsGlobal: Map<string, string>;
+  storageNodes: Map<string, "dir" | "file">;
   shellCommands: string[];
   failNextShellWith?: Error;
 }
@@ -123,6 +126,12 @@ function createMockTransport(options?: {
     uiXml: SAMPLE_UI_XML,
     disabledPackages: new Set<string>(),
     settingsGlobal: new Map<string, string>([["window_animation_scale", "1"]]),
+    storageNodes: new Map<string, "dir" | "file">([
+      ["/sdcard", "dir"],
+      ["/sdcard/Download", "dir"],
+      ["/sdcard/Download/stale.apk", "file"],
+      ["/sdcard/Documents", "dir"],
+    ]),
     shellCommands: [],
   };
 
@@ -344,6 +353,74 @@ function createMockTransport(options?: {
           truncated: false,
         };
       }
+      if (cmd.includes("mv -n -T ")) {
+        const mvMatch = /mv -n -T (\S+) (\S+) &&/.exec(cmd);
+        const src = mvMatch?.[1] ?? "";
+        const dst = mvMatch?.[2] ?? "";
+        const srcKind = state.storageNodes.get(src);
+        if (srcKind === undefined) {
+          return { stdout: "PALMO_ERR_MISSING_SRC\n", stderr: "", exitCode: 3, truncated: false };
+        }
+        if (state.storageNodes.has(dst)) {
+          return { stdout: "PALMO_ERR_EXISTS_DST\n", stderr: "", exitCode: 4, truncated: false };
+        }
+        state.storageNodes.delete(src);
+        state.storageNodes.set(dst, srcKind);
+        return { stdout: "PALMO_MOVED\n", stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.startsWith("if ")) {
+        const m = /\[ -d ([^\]]+) \]/.exec(cmd);
+        const p = (m?.[1] ?? "").trim();
+        const kind = state.storageNodes.get(p);
+        return {
+          stdout: `${kind ?? "missing"}\n`,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("du -k -H -d 1")) {
+        return {
+          stdout: "15360\t/sdcard/Download\n15364\t/sdcard\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("du -k -s")) {
+        return {
+          stdout: "0\t/sdcard/.palmo-trash\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("find ") && cmd.includes("-maxdepth")) {
+        return {
+          stdout: "regular file|15728640|1734500000|/sdcard/Download/stale.apk\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("find ")) {
+        return {
+          stdout: "15728640 /sdcard/Download/stale.apk\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("mkdir -p ")) {
+        const p = cmd.slice("mkdir -p ".length).trim();
+        state.storageNodes.set(p, "dir");
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.startsWith("rmdir ")) {
+        const p = cmd.slice("rmdir ".length).trim();
+        state.storageNodes.delete(p);
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }
       if (cmd.startsWith("settings list global")) {
         const lines = [...state.settingsGlobal.entries()].map(
           ([key, value]) => `${key}=${value}`,
@@ -437,7 +514,7 @@ function getSingleTextJson(result: Awaited<ReturnType<Client["callTool"]>>): unk
 }
 
 describe("Palmo MCP server (stdio tools contract)", () => {
-  it("exposes exactly the 9 registered tools with strict object inputSchemas and lazy transport", async () => {
+  it("exposes exactly the 10 registered tools with strict object inputSchemas and lazy transport", async () => {
     const createTransportSpy = vi.fn(() => createMockTransport().transport);
     const { client, close } = await connectTestClient({
       createTransport: createTransportSpy,
@@ -447,7 +524,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       const listed = await client.listTools();
       const names = listed.tools.map((tool) => tool.name);
 
-      expect(listed.tools).toHaveLength(9);
+      expect(listed.tools).toHaveLength(10);
       expect(names).toEqual([...EXPECTED_SPEC_TOOL_NAMES]);
 
       for (const tool of listed.tools) {
@@ -1304,7 +1381,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("supports driver='scrcpy' in ui_act & ui_snapshot (keeping exactly 9 tools), reuses persistent session, enforces strict guard, and closes scrcpyManager on shutdown", async () => {
+  it("supports driver='scrcpy' in ui_act & ui_snapshot (keeping exactly 10 tools), reuses persistent session, enforces strict guard, and closes scrcpyManager on shutdown", async () => {
     const { transport, state, closeSpy: transportCloseSpy } = createMockTransport();
     const scrcpyPng = makeSamplePng(48, 24);
     const tapSpy = vi.fn(async () => undefined);
@@ -1347,7 +1424,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
     await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)]);
 
     try {
-      // Tool count invariant: STILL strictly 9 tools!
+      // Tool count invariant: STILL strictly 10 tools!
       const listed = await client.listTools();
       expect(listed.tools.map((t) => t.name)).toEqual([...EXPECTED_SPEC_TOOL_NAMES]);
 
@@ -1522,9 +1599,163 @@ describe("Palmo MCP server (stdio tools contract)", () => {
         arguments: { mode: "snapshot", guardMode: "strict" },
       });
       expect(okStrictSnap.isError).not.toBe(true);
+
+      // storage_manage also enforces PALMO_FORCE_STRICT via deps.env
+      const blockedStorageTrash = await client.callTool({
+        name: "storage_manage",
+        arguments: {
+          action: "trash",
+          paths: ["/sdcard/DCIM/Camera/a.jpg"],
+          guardMode: "open",
+        },
+      });
+      expect(blockedStorageTrash.isError).toBe(true);
+      const blockedStorageErr = getSingleTextJson(blockedStorageTrash) as {
+        error: { code: string; message: string; retryable: boolean };
+      };
+      expect(blockedStorageErr.error).toMatchObject({
+        code: "POLICY_BLOCKED",
+        retryable: false,
+      });
+      expect(blockedStorageErr.error.message).toContain("FORCE_STRICT_ENFORCED");
     } finally {
       await client.close();
       await mcpServer.close();
+    }
+  });
+
+  it("executes storage_manage (analyze, list, trash, move + undo), respects injected historyStore, and validates parameters", async () => {
+    const { transport, state } = createMockTransport();
+    const customHistoryStore = new HistoryStore({ dataDir: createTempDir("palmo-mcp-storage-") });
+    const { client, close } = await connectTestClient({
+      transport,
+      historyStore: customHistoryStore,
+      env: {},
+    });
+
+    try {
+      const analyzeRes = await client.callTool({
+        name: "storage_manage",
+        arguments: { action: "analyze", path: "/sdcard", limit: 10, minSizeMb: 10 },
+      });
+      expect(analyzeRes.isError).not.toBe(true);
+      expect(getSingleTextJson(analyzeRes)).toMatchObject({
+        serial: "EMU-001",
+        path: "/sdcard",
+        topDirectories: [{ path: "/sdcard/Download", sizeMb: 15 }],
+        largestFiles: [{ path: "/sdcard/Download/stale.apk", sizeMb: 15 }],
+      });
+
+      const listRes = await client.callTool({
+        name: "storage_manage",
+        arguments: { action: "list", path: "/sdcard/Download", limit: 20 },
+      });
+      expect(listRes.isError).not.toBe(true);
+      expect(getSingleTextJson(listRes)).toMatchObject({
+        serial: "EMU-001",
+        path: "/sdcard/Download",
+        count: 1,
+        entries: [{ name: "stale.apk", kind: "file" }],
+      });
+
+      // Default dryRun=true on trash
+      const dryTrash = await client.callTool({
+        name: "storage_manage",
+        arguments: { action: "trash", paths: ["/sdcard/Download/stale.apk"] },
+      });
+      expect(dryTrash.isError).not.toBe(true);
+      expect(getSingleTextJson(dryTrash)).toMatchObject({
+        dryRun: true,
+        guardMode: "strict",
+        historyId: null,
+        moved: [],
+      });
+
+      // Strict mode blocks protected path
+      const blockedProtected = await client.callTool({
+        name: "storage_manage",
+        arguments: { action: "trash", paths: ["/sdcard/DCIM/Camera"] },
+      });
+      expect(blockedProtected.isError).toBe(true);
+      expect(getSingleTextJson(blockedProtected)).toMatchObject({
+        error: { code: "POLICY_BLOCKED", retryable: false },
+      });
+
+      // Apply move + undo via injected historyStore
+      const moveRes = await client.callTool({
+        name: "storage_manage",
+        arguments: {
+          action: "move",
+          from: "/sdcard/Download/stale.apk",
+          to: "/sdcard/Documents/stale.apk",
+          dryRun: false,
+        },
+      });
+      expect(moveRes.isError).not.toBe(true);
+      const movePayload = getSingleTextJson(moveRes) as {
+        moved: boolean;
+        historyId: string;
+      };
+      expect(movePayload.moved).toBe(true);
+      expect(state.storageNodes.has("/sdcard/Documents/stale.apk")).toBe(true);
+      expect((await customHistoryStore.load(movePayload.historyId)).source).toBe("storage:move");
+
+      const undoMove = await client.callTool({
+        name: "undo",
+        arguments: { historyId: movePayload.historyId },
+      });
+      expect(undoMove.isError).not.toBe(true);
+      expect(state.storageNodes.has("/sdcard/Download/stale.apk")).toBe(true);
+
+      // Apply trash + undo
+      const trashRes = await client.callTool({
+        name: "storage_manage",
+        arguments: {
+          action: "trash",
+          paths: ["/sdcard/Download/stale.apk"],
+          dryRun: false,
+        },
+      });
+      expect(trashRes.isError).not.toBe(true);
+      const trashPayload = getSingleTextJson(trashRes) as { historyId: string };
+      expect(state.storageNodes.has("/sdcard/Download/stale.apk")).toBe(false);
+
+      const undoTrash = await client.callTool({
+        name: "undo",
+        arguments: { historyId: trashPayload.historyId },
+      });
+      expect(undoTrash.isError).not.toBe(true);
+      expect(state.storageNodes.has("/sdcard/Download/stale.apk")).toBe(true);
+
+      // Disallowed and missing parameter validation
+      const badAnalyze = await client.callTool({
+        name: "storage_manage",
+        arguments: { action: "analyze", dryRun: false },
+      });
+      expect(badAnalyze.isError).toBe(true);
+      expect(getSingleTextJson(badAnalyze)).toMatchObject({
+        error: { code: "INVALID_ARGUMENTS", retryable: false },
+      });
+
+      const missingTrashPaths = await client.callTool({
+        name: "storage_manage",
+        arguments: { action: "trash" },
+      });
+      expect(missingTrashPaths.isError).toBe(true);
+      expect(getSingleTextJson(missingTrashPaths)).toMatchObject({
+        error: { code: "INVALID_ARGUMENTS", retryable: false },
+      });
+
+      const missingMoveTo = await client.callTool({
+        name: "storage_manage",
+        arguments: { action: "move", from: "/sdcard/Download/stale.apk" },
+      });
+      expect(missingMoveTo.isError).toBe(true);
+      expect(getSingleTextJson(missingMoveTo)).toMatchObject({
+        error: { code: "INVALID_ARGUMENTS", retryable: false },
+      });
+    } finally {
+      await close();
     }
   });
 });

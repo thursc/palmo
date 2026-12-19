@@ -50,6 +50,18 @@ import {
   type ApplyProfileOptions,
   type VerifyProfileOptions,
 } from "../core/profiles/profiles.js";
+import {
+  analyzeStorage,
+  listStorage,
+  MAX_STORAGE_LIST_LIMIT,
+  MAX_STORAGE_TRASH_PATHS,
+  moveStorage,
+  trashStorage,
+  type AnalyzeStorageOptions,
+  type ListStorageOptions,
+  type MoveStorageOptions,
+  type TrashStorageOptions,
+} from "../core/storage/storage.js";
 import { PalmoError, type PalmoErrorEnvelope } from "../core/types.js";
 import {
   runUiActions,
@@ -81,6 +93,7 @@ export const PALMO_MCP_TOOL_NAMES = [
   "app_manage",
   "debloat",
   "profile_apply",
+  "storage_manage",
   "undo",
   "ui_snapshot",
   "ui_act",
@@ -93,6 +106,7 @@ export interface PalmoMcpServerDeps {
   readonly createTransport?: () => AdbTransport;
   readonly scrcpyManager?: ScrcpySessionManager;
   readonly createScrcpyManager?: () => ScrcpySessionManager;
+  readonly historyStore?: HistoryStore;
   readonly dataDir?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly fetchImpl?: typeof fetch;
@@ -207,10 +221,68 @@ const ProfileApplyInputSchema = z
   })
   .strict();
 
+const StorageManageInputSchema = z
+  .object({
+    action: z
+      .enum(["analyze", "list", "trash", "move"])
+      .describe(
+        'Sandboxed /sdcard storage operation: "analyze" (read-only breakdown), "list" (direct metadata listing), "trash" (reversible quarantine, dryRun=true by default), or "move" (reversible rename/organize, dryRun=true by default).',
+      ),
+    device: OptionalNonEmptyStringSchema.describe("Optional target device serial."),
+    path: OptionalNonEmptyStringSchema.describe(
+      'Target /sdcard directory path for action="analyze" or "list" (default: "/sdcard").',
+    ),
+    paths: z
+      .array(NonEmptyStringSchema)
+      .min(1, "paths must contain at least one /sdcard path when provided.")
+      .max(
+        MAX_STORAGE_TRASH_PATHS,
+        `paths can contain at most ${MAX_STORAGE_TRASH_PATHS} items.`,
+      )
+      .optional()
+      .describe('One or more /sdcard file or folder paths required for action="trash".'),
+    from: OptionalNonEmptyStringSchema.describe(
+      'Source /sdcard path required for action="move".',
+    ),
+    to: OptionalNonEmptyStringSchema.describe(
+      'Destination /sdcard path required for action="move".',
+    ),
+    dryRun: z
+      .boolean()
+      .optional()
+      .describe(
+        'Preview without modifying the device for action="trash" or "move" (default: true).',
+      ),
+    guardMode: GuardModeSchema.optional().describe(
+      'Storage guard mode for action="trash" or "move": "strict" (default, protects DCIM, Android/data|obb, WhatsApp databases/backups) or "open" (blocked when PALMO_FORCE_STRICT=1).',
+    ),
+    limit: z
+      .number()
+      .int()
+      .min(1, "limit must be an integer >= 1.")
+      .max(
+        MAX_STORAGE_LIST_LIMIT,
+        `limit must be at most ${MAX_STORAGE_LIST_LIMIT}.`,
+      )
+      .optional()
+      .describe(
+        `Maximum entries to return for action="analyze" (default: 20) or "list" (default: 50, max: ${MAX_STORAGE_LIST_LIMIT}).`,
+      ),
+    minSizeMb: z
+      .number()
+      .finite("minSizeMb must be a finite number.")
+      .min(0, "minSizeMb must be >= 0.")
+      .optional()
+      .describe(
+        'Minimum file size in MB for largestFiles when action="analyze" (default: 10).',
+      ),
+  })
+  .strict();
+
 const UndoInputSchema = z
   .object({
     historyId: NonEmptyStringSchema.describe(
-      "History record ID returned by debloat or profile_apply.",
+      "History record ID returned by debloat, profile_apply, or storage_manage.",
     ),
     device: OptionalNonEmptyStringSchema.describe(
       "Optional target device serial (must match the recorded serial when provided).",
@@ -398,6 +470,9 @@ function formatZodIssues(error: z.ZodError): string {
 }
 
 function buildHistoryStore(deps: PalmoMcpServerDeps): HistoryStore {
+  if (deps.historyStore !== undefined) {
+    return deps.historyStore;
+  }
   const options: { dataDir?: string; env?: NodeJS.ProcessEnv } = {};
   if (deps.dataDir !== undefined) {
     options.dataDir = deps.dataDir;
@@ -920,9 +995,169 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   });
 
   registerPalmoTool({
+    name: "storage_manage",
+    description:
+      'Analyze or list Android shared storage under /sdcard (read-only metadata) or quarantine ("trash") and organize ("move") files reversibly with dryRun=true and strict protected-path guard by default (no rm -rf; revert via undo).',
+    schema: StorageManageInputSchema,
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    execute: async (args) => {
+      switch (args.action) {
+        case "analyze": {
+          assertDisallowedFields('storage_manage action="analyze"', {
+            paths: args.paths,
+            from: args.from,
+            to: args.to,
+            dryRun: args.dryRun,
+            guardMode: args.guardMode,
+          });
+          const analyzeOpts: {
+            serial?: string;
+            path?: string;
+            limit?: number;
+            minSizeMb?: number;
+          } = {};
+          if (args.device !== undefined) {
+            analyzeOpts.serial = args.device;
+          }
+          if (args.path !== undefined) {
+            analyzeOpts.path = args.path;
+          }
+          if (args.limit !== undefined) {
+            analyzeOpts.limit = args.limit;
+          }
+          if (args.minSizeMb !== undefined) {
+            analyzeOpts.minSizeMb = args.minSizeMb;
+          }
+          const result = await analyzeStorage(
+            getTransport(),
+            analyzeOpts as AnalyzeStorageOptions,
+          );
+          return formatJsonResult(result);
+        }
+        case "list": {
+          assertDisallowedFields('storage_manage action="list"', {
+            paths: args.paths,
+            from: args.from,
+            to: args.to,
+            dryRun: args.dryRun,
+            guardMode: args.guardMode,
+            minSizeMb: args.minSizeMb,
+          });
+          const listOpts: {
+            serial?: string;
+            path?: string;
+            limit?: number;
+          } = {};
+          if (args.device !== undefined) {
+            listOpts.serial = args.device;
+          }
+          if (args.path !== undefined) {
+            listOpts.path = args.path;
+          }
+          if (args.limit !== undefined) {
+            listOpts.limit = args.limit;
+          }
+          const result = await listStorage(
+            getTransport(),
+            listOpts as ListStorageOptions,
+          );
+          return formatJsonResult(result);
+        }
+        case "trash": {
+          assertDisallowedFields('storage_manage action="trash"', {
+            path: args.path,
+            from: args.from,
+            to: args.to,
+            limit: args.limit,
+            minSizeMb: args.minSizeMb,
+          });
+          if (args.paths === undefined) {
+            throw new PalmoError({
+              code: "INVALID_ARGUMENTS",
+              message: 'Parameter "paths" is required when storage_manage action="trash".',
+              retryable: false,
+            });
+          }
+          const store = buildHistoryStore(deps);
+          const trashOpts: {
+            paths: readonly string[];
+            serial?: string;
+            dryRun: boolean;
+            guardMode: GuardMode;
+            env?: NodeJS.ProcessEnv;
+          } = {
+            paths: args.paths,
+            dryRun: args.dryRun ?? true,
+            guardMode: args.guardMode ?? "strict",
+          };
+          if (args.device !== undefined) {
+            trashOpts.serial = args.device;
+          }
+          if (deps.env !== undefined) {
+            trashOpts.env = deps.env;
+          }
+          const result = await trashStorage(
+            getTransport(),
+            store,
+            trashOpts as TrashStorageOptions,
+          );
+          return formatJsonResult(result);
+        }
+        case "move": {
+          assertDisallowedFields('storage_manage action="move"', {
+            path: args.path,
+            paths: args.paths,
+            limit: args.limit,
+            minSizeMb: args.minSizeMb,
+          });
+          if (args.from === undefined || args.to === undefined) {
+            throw new PalmoError({
+              code: "INVALID_ARGUMENTS",
+              message:
+                'Parameters "from" and "to" are required when storage_manage action="move".',
+              retryable: false,
+            });
+          }
+          const store = buildHistoryStore(deps);
+          const moveOpts: {
+            from: string;
+            to: string;
+            serial?: string;
+            dryRun: boolean;
+            guardMode: GuardMode;
+            env?: NodeJS.ProcessEnv;
+          } = {
+            from: args.from,
+            to: args.to,
+            dryRun: args.dryRun ?? true,
+            guardMode: args.guardMode ?? "strict",
+          };
+          if (args.device !== undefined) {
+            moveOpts.serial = args.device;
+          }
+          if (deps.env !== undefined) {
+            moveOpts.env = deps.env;
+          }
+          const result = await moveStorage(
+            getTransport(),
+            store,
+            moveOpts as MoveStorageOptions,
+          );
+          return formatJsonResult(result);
+        }
+      }
+    },
+  });
+
+  registerPalmoTool({
     name: "undo",
     description:
-      "Revert changes recorded in PALMO_DATA_DIR/history/<historyId>.json in reverse order (packages, settings, appops, standby buckets).",
+      "Revert changes recorded in PALMO_DATA_DIR/history/<historyId>.json in reverse order (packages, settings, appops, standby buckets, storage trash/move).",
     schema: UndoInputSchema,
     annotations: {
       readOnlyHint: false,

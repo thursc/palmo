@@ -582,4 +582,397 @@ describe("undoHistory", () => {
     });
     expect(commands).toEqual([]);
   });
+
+  it("validates storage_trash and storage_move history schemas strictly", async () => {
+    const store = new HistoryStore({ dataDir: createTempDataDir() });
+
+    const invalidRecords: readonly HistoryRecord[] = [
+      {
+        id: "bad_storage_outside",
+        createdAt: "2026-12-19T10:00:00.000Z",
+        serial: "DEV-1",
+        source: "storage:trash",
+        entries: [
+          {
+            type: "storage_trash",
+            originalPath: "/system/app/Foo.apk",
+            trashPath: "/sdcard/.palmo-trash/bad_storage_outside/0_Foo.apk",
+          },
+        ],
+      },
+      {
+        id: "bad_storage_batch_mismatch",
+        createdAt: "2026-12-19T10:00:00.000Z",
+        serial: "DEV-1",
+        source: "storage:trash",
+        entries: [
+          {
+            type: "storage_trash",
+            originalPath: "/sdcard/Download/a.apk",
+            trashPath: "/sdcard/.palmo-trash/other_batch/0_a.apk",
+          },
+        ],
+      },
+      {
+        id: "bad_storage_move_nested",
+        createdAt: "2026-12-19T10:00:00.000Z",
+        serial: "DEV-1",
+        source: "storage:move",
+        entries: [
+          {
+            type: "storage_move",
+            fromPath: "/sdcard/Folder",
+            toPath: "/sdcard/Folder/Nested",
+          },
+        ],
+      },
+    ];
+
+    for (const record of invalidRecords) {
+      await expect(store.save(record)).rejects.toMatchObject({
+        code: "INVALID_HISTORY_RECORD",
+        retryable: false,
+      });
+    }
+  });
+
+  it("undoes storage_trash and storage_move in LIFO order, recreates missing parent dir, refuses overwrites, and uses rmdir (never rm -rf)", async () => {
+    const store = new HistoryStore({ dataDir: createTempDataDir() });
+    const record: HistoryRecord = {
+      id: "undo_storage_mix",
+      createdAt: "2026-12-19T11:00:00.000Z",
+      serial: "DEV-1",
+      source: "storage:trash",
+      entries: [
+        {
+          type: "storage_trash",
+          originalPath: "/sdcard/Download/Sub/first.apk",
+          trashPath: "/sdcard/.palmo-trash/undo_storage_mix/0_first.apk",
+        },
+        {
+          type: "storage_move",
+          fromPath: "/sdcard/Download/moved.pdf",
+          toPath: "/sdcard/Documents/moved.pdf",
+        },
+      ],
+    };
+    await store.save(record);
+
+    // 1. Refuses overwrite when destination already exists
+    const overwriteTransport = makeMockTransport({
+      onShell: (_serial, cmd) => {
+        if (cmd.includes("'/sdcard/Documents/moved.pdf'") && cmd.startsWith("if ")) {
+          return { stdout: "file\n", stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("'/sdcard/Download/moved.pdf'") && cmd.startsWith("if ")) {
+          return { stdout: "file\n", stderr: "", exitCode: 0, truncated: false };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      },
+    });
+    await expect(
+      undoHistory(overwriteTransport.transport, store, record.id),
+    ).rejects.toMatchObject({
+      code: "UNDO_STEP_FAILED",
+      retryable: false,
+    });
+    expect(overwriteTransport.commands.some((c) => c.startsWith("'mv'"))).toBe(false);
+    expect((await store.load(record.id)).undoneAt).toBeUndefined();
+
+    // 2. Clean LIFO restore recreates missing /sdcard/Download/Sub and cleans trash dir via rmdir
+    const existingPaths = new Set<string>([
+      "/sdcard",
+      "/sdcard/Download",
+      "/sdcard/Documents",
+      "/sdcard/Documents/moved.pdf",
+      "/sdcard/.palmo-trash",
+      "/sdcard/.palmo-trash/undo_storage_mix",
+      "/sdcard/.palmo-trash/undo_storage_mix/0_first.apk",
+    ]);
+    const dirPaths = new Set<string>([
+      "/sdcard",
+      "/sdcard/Download",
+      "/sdcard/Documents",
+      "/sdcard/.palmo-trash",
+      "/sdcard/.palmo-trash/undo_storage_mix",
+    ]);
+
+    const okTransport = makeMockTransport({
+      onShell: (_serial, cmd) => {
+        if (cmd.includes("mv -n -T ")) {
+          const mvMatch = /mv -n -T '([^']+)' '([^']+)'/.exec(cmd);
+          const src = mvMatch?.[1] ?? "";
+          const dst = mvMatch?.[2] ?? "";
+          if (!existingPaths.has(src)) {
+            return { stdout: "PALMO_ERR_MISSING_SRC\n", stderr: "", exitCode: 3, truncated: false };
+          }
+          if (existingPaths.has(dst)) {
+            return { stdout: "PALMO_ERR_EXISTS_DST\n", stderr: "", exitCode: 4, truncated: false };
+          }
+          existingPaths.delete(src);
+          existingPaths.add(dst);
+          return { stdout: "PALMO_MOVED\n", stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.startsWith("if ")) {
+          const m = /\[ -d '([^']+)' \]/.exec(cmd);
+          const p = m?.[1] ?? "";
+          if (!existingPaths.has(p)) {
+            return { stdout: "missing\n", stderr: "", exitCode: 0, truncated: false };
+          }
+          return {
+            stdout: dirPaths.has(p) ? "dir\n" : "file\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.startsWith("'mkdir' '-p' ")) {
+          const p = cmd.slice("'mkdir' '-p' '".length, -1);
+          existingPaths.add(p);
+          dirPaths.add(p);
+          return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.startsWith("'rmdir' ")) {
+          const p = cmd.slice("'rmdir' '".length, -1);
+          existingPaths.delete(p);
+          dirPaths.delete(p);
+          return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      },
+    });
+
+    const undone = await undoHistory(okTransport.transport, store, record.id);
+    expect(undone.revertedCount).toBe(2);
+    expect(undone.steps.map((s) => s.entry.type)).toEqual(["storage_move", "storage_trash"]);
+    expect(okTransport.commands).toContain("'mkdir' '-p' '/sdcard/Download/Sub'");
+    expect(
+      okTransport.commands.some((c) =>
+        c.includes("mv -n -T '/sdcard/Documents/moved.pdf' '/sdcard/Download/moved.pdf'"),
+      ),
+    ).toBe(true);
+    expect(
+      okTransport.commands.some((c) =>
+        c.includes(
+          "mv -n -T '/sdcard/.palmo-trash/undo_storage_mix/0_first.apk' '/sdcard/Download/Sub/first.apk'",
+        ),
+      ),
+    ).toBe(true);
+    expect(okTransport.commands).toContain("'rmdir' '/sdcard/.palmo-trash/undo_storage_mix'");
+    expect(okTransport.commands.some((c) => /\brm\b/.test(c))).toBe(false);
+    expect((await store.load(record.id)).undoneAt).toBe(undone.undoneAt);
+  });
+
+  it("persists incremental undo progress for retry after partial failure and reconciles uncertain no-op entries without overwriting", async () => {
+    const store = new HistoryStore({ dataDir: createTempDataDir() });
+
+    // 1. Multi-entry storage_trash where B (index 1) restores, A (index 0) fails on collision,
+    // then user resolves A's collision and retries undo -> skips already-restored B and restores A!
+    const partialRecord: HistoryRecord = {
+      id: "undo_resume_batch",
+      createdAt: "2026-12-19T12:00:00.000Z",
+      serial: "DEV-1",
+      source: "storage:trash",
+      entries: [
+        {
+          type: "storage_trash",
+          originalPath: "/sdcard/Download/a.apk",
+          trashPath: "/sdcard/.palmo-trash/undo_resume_batch/0_a.apk",
+        },
+        {
+          type: "storage_trash",
+          originalPath: "/sdcard/Download/b.apk",
+          trashPath: "/sdcard/.palmo-trash/undo_resume_batch/1_b.apk",
+        },
+      ],
+    };
+    await store.save(partialRecord);
+
+    const files = new Set<string>([
+      "/sdcard",
+      "/sdcard/Download",
+      "/sdcard/Download/a.apk", // Temporary colliding file blocking A
+      "/sdcard/.palmo-trash",
+      "/sdcard/.palmo-trash/undo_resume_batch",
+      "/sdcard/.palmo-trash/undo_resume_batch/0_a.apk",
+      "/sdcard/.palmo-trash/undo_resume_batch/1_b.apk",
+    ]);
+    const dirs = new Set<string>([
+      "/sdcard",
+      "/sdcard/Download",
+      "/sdcard/.palmo-trash",
+      "/sdcard/.palmo-trash/undo_resume_batch",
+    ]);
+
+    const makeFsTransport = () =>
+      makeMockTransport({
+        onShell: (_serial, cmd) => {
+          if (cmd.includes("mv -n -T ")) {
+            const mvMatch = /mv -n -T '([^']+)' '([^']+)'/.exec(cmd);
+            const src = mvMatch?.[1] ?? "";
+            const dst = mvMatch?.[2] ?? "";
+            if (!files.has(src)) {
+              return { stdout: "PALMO_ERR_MISSING_SRC\n", stderr: "", exitCode: 3, truncated: false };
+            }
+            if (files.has(dst)) {
+              return { stdout: "PALMO_ERR_EXISTS_DST\n", stderr: "", exitCode: 4, truncated: false };
+            }
+            files.delete(src);
+            files.add(dst);
+            return { stdout: "PALMO_MOVED\n", stderr: "", exitCode: 0, truncated: false };
+          }
+          if (cmd.startsWith("if ")) {
+            const m = /\[ -d '([^']+)' \]/.exec(cmd);
+            const p = m?.[1] ?? "";
+            if (!files.has(p)) {
+              return { stdout: "missing\n", stderr: "", exitCode: 0, truncated: false };
+            }
+            return {
+              stdout: dirs.has(p) ? "dir\n" : "file\n",
+              stderr: "",
+              exitCode: 0,
+              truncated: false,
+            };
+          }
+          if (cmd.startsWith("'rmdir' ")) {
+            const p = cmd.slice("'rmdir' '".length, -1);
+            files.delete(p);
+            dirs.delete(p);
+            return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+          }
+          return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+        },
+      });
+
+    // Attempt 1: B restores cleanly, A fails on collision; progress [1] persisted on disk
+    await expect(
+      undoHistory(makeFsTransport().transport, store, partialRecord.id),
+    ).rejects.toMatchObject({ code: "UNDO_STEP_FAILED" });
+    expect(files.has("/sdcard/Download/b.apk")).toBe(true);
+    expect(files.has("/sdcard/.palmo-trash/undo_resume_batch/1_b.apk")).toBe(false);
+    const midState = await store.load(partialRecord.id);
+    expect(midState.undoneAt).toBeUndefined();
+    expect(midState.revertedEntryIndices).toEqual([1]);
+
+    // User removes colliding file at A's original path and retries undo
+    files.delete("/sdcard/Download/a.apk");
+    const retryTransport = makeFsTransport();
+    const retryRes = await undoHistory(retryTransport.transport, store, partialRecord.id);
+    expect(retryRes.revertedCount).toBe(1);
+    expect(retryRes.skippedCount).toBe(1);
+    expect(files.has("/sdcard/Download/a.apk")).toBe(true);
+    expect(files.has("/sdcard/.palmo-trash/undo_resume_batch")).toBe(false);
+    const finalState = await store.load(partialRecord.id);
+    expect(finalState.undoneAt).toBe(retryRes.undoneAt);
+    expect(finalState.revertedEntryIndices).toBeUndefined();
+
+    // 2. Uncertain in-flight entry whose move never took effect does NOT block restoring earlier items
+    const uncertainRecord: HistoryRecord = {
+      id: "undo_uncertain_batch",
+      createdAt: "2026-12-19T12:05:00.000Z",
+      serial: "DEV-1",
+      source: "storage:trash",
+      entries: [
+        {
+          type: "storage_trash",
+          originalPath: "/sdcard/Download/confirmed.apk",
+          trashPath: "/sdcard/.palmo-trash/undo_uncertain_batch/0_confirmed.apk",
+        },
+        {
+          type: "storage_trash",
+          originalPath: "/sdcard/Download/never_moved.apk",
+          trashPath: "/sdcard/.palmo-trash/undo_uncertain_batch/1_never_moved.apk",
+          uncertain: true,
+        },
+      ],
+    };
+    await store.save(uncertainRecord);
+
+    files.add("/sdcard/Download/never_moved.apk");
+    files.add("/sdcard/.palmo-trash/undo_uncertain_batch");
+    dirs.add("/sdcard/.palmo-trash/undo_uncertain_batch");
+    files.add("/sdcard/.palmo-trash/undo_uncertain_batch/0_confirmed.apk");
+
+    const uncertainRes = await undoHistory(makeFsTransport().transport, store, uncertainRecord.id);
+    expect(uncertainRes.revertedCount).toBe(1);
+    expect(uncertainRes.skippedCount).toBe(1);
+    expect(files.has("/sdcard/Download/confirmed.apk")).toBe(true);
+    expect(files.has("/sdcard/Download/never_moved.apk")).toBe(true);
+    expect(files.has("/sdcard/.palmo-trash/undo_uncertain_batch")).toBe(false);
+
+    // 3. Empty stdout with exitCode=null during undo mv fails closed
+    const nullMoveRecord: HistoryRecord = {
+      id: "undo_null_mv",
+      createdAt: "2026-12-19T12:10:00.000Z",
+      serial: "DEV-1",
+      source: "storage:move",
+      entries: [
+        {
+          type: "storage_move",
+          fromPath: "/sdcard/Download/x.pdf",
+          toPath: "/sdcard/Documents/x.pdf",
+        },
+      ],
+    };
+    await store.save(nullMoveRecord);
+    const nullMoveTransport = makeMockTransport({
+      onShell: (_serial, cmd) => {
+        if (cmd.includes("mv -n -T ")) {
+          return { stdout: "", stderr: "", exitCode: null, truncated: false };
+        }
+        if (cmd.startsWith("if ")) {
+          if (cmd.includes("'/sdcard/Documents/x.pdf'")) {
+            return { stdout: "file\n", stderr: "", exitCode: 0, truncated: false };
+          }
+          if (cmd.includes("'/sdcard/Download/x.pdf'")) {
+            return { stdout: "missing\n", stderr: "", exitCode: 0, truncated: false };
+          }
+          return { stdout: "dir\n", stderr: "", exitCode: 0, truncated: false };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      },
+    });
+    await expect(
+      undoHistory(nullMoveTransport.transport, store, nullMoveRecord.id),
+    ).rejects.toMatchObject({ code: "UNDO_STEP_FAILED" });
+    expect((await store.load(nullMoveRecord.id)).undoneAt).toBeUndefined();
+
+    // 4. Directory-to-directory race during undo (mv -n -T detects PALMO_ERR_EXISTS_DST without nesting)
+    const dirRaceRecord: HistoryRecord = {
+      id: "undo_dir_race",
+      createdAt: "2026-12-19T12:15:00.000Z",
+      serial: "DEV-1",
+      source: "storage:move",
+      entries: [
+        {
+          type: "storage_move",
+          fromPath: "/sdcard/Projects/Alpha",
+          toPath: "/sdcard/Archive/Alpha",
+        },
+      ],
+    };
+    await store.save(dirRaceRecord);
+    const dirRaceUndoTransport = makeMockTransport({
+      onShell: (_serial, cmd) => {
+        if (cmd.includes("mv -n -T ")) {
+          expect(cmd).toContain("mv -n -T '/sdcard/Archive/Alpha' '/sdcard/Projects/Alpha'");
+          return { stdout: "PALMO_ERR_EXISTS_DST\n", stderr: "", exitCode: 4, truncated: false };
+        }
+        if (cmd.startsWith("if ")) {
+          if (cmd.includes("'/sdcard/Archive/Alpha'")) {
+            return { stdout: "dir\n", stderr: "", exitCode: 0, truncated: false };
+          }
+          if (cmd.includes("'/sdcard/Projects/Alpha'")) {
+            return { stdout: "missing\n", stderr: "", exitCode: 0, truncated: false };
+          }
+          return { stdout: "dir\n", stderr: "", exitCode: 0, truncated: false };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      },
+    });
+    await expect(
+      undoHistory(dirRaceUndoTransport.transport, store, dirRaceRecord.id),
+    ).rejects.toMatchObject({ code: "UNDO_STEP_FAILED" });
+    expect((await store.load(dirRaceRecord.id)).undoneAt).toBeUndefined();
+  });
 });

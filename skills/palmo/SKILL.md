@@ -1,6 +1,6 @@
 ---
 name: palmo
-description: Local control, diagnostics, safe debloat, YAML profiles, and lightweight UI automation for any Android device via stdio MCP (9 tools) or the palmo CLI, with no root and no paid services.
+description: Local control, diagnostics, safe debloat, sandboxed storage cleanup, YAML profiles, and lightweight UI automation for any Android device via stdio MCP (10 tools) or the palmo CLI, with no root and no paid services.
 ---
 
 # Palmo — Android Control & Optimization
@@ -14,6 +14,7 @@ Use **Palmo** whenever you need to diagnose, manage apps, optimize, or operate A
    - `app_manage`: `list`, `install`, `launch`, `stop`, `open-url` (`http://` and `https://` only).
    - `debloat`: `sync` (updates external UAD-ng cache), `dry-run` (default), and `apply`.
    - `profile_apply`: `dry-run` (default), `apply` (idempotent), and `verify` for any declarative YAML profile.
+   - `storage_manage`: read-only `analyze`/`list` under `/sdcard`, plus reversible `trash` (quarantine into `/sdcard/.palmo-trash`, never `rm -rf`) and `move` (`dryRun: true` and `guardMode: "strict"` by default).
    - `undo`: reverts changes recorded in `history/<historyId>.json` in exact reverse order.
 2. **Tier 2 — Structured UI tree (when interacting with an app):**
    - Call `ui_snapshot` (`mode: "snapshot"`, default) to get a compact list of clickable elements (`e1..eN`) and a `stateHash`.
@@ -24,9 +25,9 @@ Use **Palmo** whenever you need to diagnose, manage apps, optimize, or operate A
 
 ## Mandatory Safety Rules
 
-- **Dry-run before mutating:** always run `debloat` (`action: "dry-run"`) or `profile_apply` (`action: "dry-run"`) first and obtain explicit user approval before running `action: "apply"`.
-- **Respect `POLICY_BLOCKED`:** the default UI guard mode is `guardMode: "strict"`. **Never** attempt to bypass blocks on banking/2FA apps, `FLAG_SECURE` windows, the lock screen, an expanded notification shade, or `lockUiByDefault` (do not switch to `guardMode: "open"` on a personal device or ask the user to disable protections); host setups may also lock `strict` mode via `PALMO_FORCE_STRICT=1`.
-- **Reversibility (`undo`):** keep the `historyId` returned by `debloat` or `profile_apply` and call `undo` (`{ "historyId": "<id>" }`) to revert packages, `settings`, `appops`, and `standbyBuckets`.
+- **Dry-run before mutating:** always run `debloat` (`action: "dry-run"`), `profile_apply` (`action: "dry-run"`), or `storage_manage` (`trash`/`move` with `dryRun: true`, default) first and obtain explicit user approval before applying; never delete files permanently (`rm -rf`).
+- **Respect `POLICY_BLOCKED`:** the default guard mode is `guardMode: "strict"`. **Never** attempt to bypass blocks on banking/2FA apps, `FLAG_SECURE` windows, the lock screen, an expanded notification shade, `lockUiByDefault`, or protected `/sdcard` directories (`DCIM`, `Android/data`, `Android/obb`, WhatsApp backups/databases); host setups may also lock `strict` mode via `PALMO_FORCE_STRICT=1`.
+- **Reversibility (`undo`):** keep the `historyId` returned by `debloat`, `profile_apply`, or `storage_manage` and call `undo` (`{ "historyId": "<id>" }`) to revert packages, `settings`, `appops`, `standbyBuckets`, and quarantined/moved `/sdcard` files.
 - **Safe URLs only:** `app_manage` with `action: "open-url"` accepts only `http://` and `https://` (never `tel:`, `sms:`, `ussd:`, or `intent://`).
 - **Multiple devices:** pass `device` (`--device <serial>` in the CLI) whenever more than one Android device is connected.
 
@@ -76,6 +77,7 @@ Without MCP active, the exact same workflows run directly from the CLI with stru
 palmo devices --json
 palmo diag --json
 palmo debloat --dry-run --json
+palmo storage analyze --json
 palmo snap --json
 palmo scrcpy sync --json   # optional: caches verified scrcpy-server v3.3.4 (auto-detected)
 ```

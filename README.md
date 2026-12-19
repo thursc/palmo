@@ -2,7 +2,7 @@ English | [Português (Brasil)](./README.pt-BR.md)
 
 # Palmo
 
-Local CLI, `stdio` MCP server (9 tools), and portable agent skill for controlling, diagnosing, and optimizing Android phones and tablets over USB. MIT-licensed, no root required, no companion Android app, model-agnostic, and harness-agnostic.
+Local CLI, `stdio` MCP server (10 tools), and portable agent skill for controlling, diagnosing, and optimizing Android phones and tablets over USB. MIT-licensed, no root required, no companion Android app, model-agnostic, and harness-agnostic.
 
 ---
 
@@ -116,6 +116,21 @@ palmo undo <historyId>                                       # Revert packages, 
 
 > **Note:** Applying a profile mutates only device state (`packages`, `settings`, `appops`, `standbyBuckets`). Profile fields `guardMode` and `lockUiByDefault` are declarative metadata and are **not** persisted for subsequent commands — pass `--mode` (`guardMode`) and `--lock-ui` (`lockUiByDefault`) explicitly per CLI or MCP UI call.
 
+### Safe Storage Analysis & Reversible Quarantine (`/sdcard` Sandbox)
+Inspect shared user storage metadata (never reading file contents) and organize or quarantine files reversibly with zero `rm -rf`:
+
+```bash
+palmo storage analyze --path /sdcard --limit 20 --min-size-mb 10   # Top dirs, largest files, Download APK candidates, trash size
+palmo storage list --path /sdcard/Download --limit 50              # Direct entries (metadata only)
+palmo storage trash /sdcard/Download/old.apk                       # Dry-run preview (default)
+palmo storage trash /sdcard/Download/old.apk --apply               # Move to /sdcard/.palmo-trash/<historyId>/
+palmo storage move /sdcard/Download/doc.pdf /sdcard/Documents/doc.pdf --apply  # Organize/rename reversibly
+palmo undo <historyId>                                             # Restore quarantined or moved files in reverse order
+```
+
+- **Path sandbox:** strictly limited to `/sdcard` (and `/storage/emulated/0`, canonicalized to `/sdcard`); rejects traversal (`..`/`.`), symlinks, overwrites, `/sdcard` itself, and `/sdcard/.palmo-trash` mutations.
+- **Strict protection (`--mode strict|open`):** `strict` (default) blocks `trash` and `move` on `/sdcard/DCIM` (including `DCIM/Camera`), `/sdcard/Android/data`, `/sdcard/Android/obb`, WhatsApp `Databases`/`Backups`, and any ancestor containing them (respecting `PALMO_FORCE_STRICT=1`).
+
 ### UI Control (`strict` guard mode by default)
 ```bash
 palmo scrcpy sync                                            # Optional: cache verified scrcpy-server v3.3.4 (--force to re-download)
@@ -132,9 +147,9 @@ palmo screenshot --out screen.png                            # On-demand resized
 
 ## MCP Server (`palmo mcp`) & Agent Skill
 
-`palmo mcp` starts a **`stdio`-only** MCP server (no open HTTP port) exposing **9 tools**:
+`palmo mcp` starts a **`stdio`-only** MCP server (no open HTTP port) exposing **10 tools**:
 
-`device_list`, `device_info`, `device_diag`, `app_manage`, `debloat`, `profile_apply`, `undo`, `ui_snapshot`, `ui_act`.
+`device_list`, `device_info`, `device_diag`, `app_manage`, `debloat`, `profile_apply`, `storage_manage`, `undo`, `ui_snapshot`, `ui_act`.
 
 ### JSON MCP Clients (`mcpServers`)
 
@@ -171,6 +186,7 @@ Copy [`skills/palmo/SKILL.md`](./skills/palmo/SKILL.md) into your agent harness 
 - **Fail-closed `strict` UI guard:** blocks `snap`, `screenshot`, and `act` when a sensitive app ([`policies/sensitive-apps.yaml`](./policies/sensitive-apps.yaml)), `FLAG_SECURE` window, lock screen (`KEYGUARD_ACTIVE`), expanded notification shade (`NOTIFICATION_SHADE_ACTIVE`), or unparseable system output is detected. Blocks `KEYCODE_NOTIFICATION` in `strict` mode, never reads notifications or clipboard, and supports `PALMO_FORCE_STRICT=1` to lock out `open` mode on personal hosts.
 - **Anti-drift batch checks (`STALE_UI_STATE`):** validates `expectedStateHash` before execution, tracks window/activity context mid-batch, and aborts on the first real UI drift or target mismatch.
 - **Anti-bootloop & reversibility:** blocks critical OEM/AOSP packages ([`policies/oem-protected.yaml`](./policies/oem-protected.yaml)) and UAD `Unsafe` packages, scopes automatic debloat to system packages (`-s --user 0`), and records reversible history in `PALMO_DATA_DIR/history/`.
+- **Sandboxed storage quarantine:** restricts `storage` commands to `/sdcard`, never runs `rm -rf`, refuses symlinks and overwrites, protects `DCIM`, `Android/data`, `Android/obb`, and WhatsApp backups/databases in `strict` mode (with `PALMO_FORCE_STRICT=1` enforcement), and records reversible undo history.
 - **Strict input validation:** POSIX shell escaping on ADB arguments, `http://`/`https://`-only `open-url`, and pinned SHA-256 verification on `scrcpy-server` downloads.
 
 See [`SECURITY.md`](./SECURITY.md) for the full threat model and vulnerability reporting process.
