@@ -116,6 +116,8 @@ palmo undo <historyId>                                       # Revert packages, 
 ```
 
 > **Note:** Applying a profile mutates only device state (`packages`, `settings`, `appops`, `standbyBuckets`). Profile fields `guardMode` and `lockUiByDefault` are declarative metadata and are **not** persisted for subsequent commands — pass `--mode` (`guardMode`) and `--lock-ui` (`lockUiByDefault`) explicitly per CLI or MCP UI call.
+>
+> **Reboot persistence tip:** After disabling or uninstalling packages with `palmo apply` or `palmo debloat --apply`, wait ~15 seconds before running `adb reboot` (or reboot from the device's power menu) so Android's `PackageManagerService` flushes `package-restrictions.xml` to disk.
 
 ### Safe Storage Analysis & Reversible Quarantine (`/sdcard` Sandbox)
 Inspect shared user storage metadata (never reading file contents) and organize or quarantine files reversibly with zero `rm -rf`:

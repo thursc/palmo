@@ -28,6 +28,7 @@ Use **Palmo** whenever you need to diagnose, manage apps, optimize, or operate A
 - **Dry-run before mutating:** always run `debloat` (`action: "dry-run"`), `profile_apply` (`action: "dry-run"`), or `storage_manage` (`trash`/`move` with `dryRun: true`, default) first and obtain explicit user approval before applying; never delete files permanently (`rm -rf`).
 - **Respect `POLICY_BLOCKED`:** the default guard mode is `guardMode: "strict"`. **Never** attempt to bypass blocks on banking/2FA apps, `FLAG_SECURE` windows, the lock screen, an expanded notification shade, `lockUiByDefault`, or protected `/sdcard` directories (`DCIM`, `Android/data`, `Android/obb`, WhatsApp backups/databases); host setups may also lock `strict` mode via `PALMO_FORCE_STRICT=1`.
 - **Reversibility (`undo`):** keep the `historyId` returned by `debloat`, `profile_apply`, or `storage_manage` and call `undo` (`{ "historyId": "<id>" }`) to revert packages, `settings`, `appops`, `standbyBuckets`, and quarantined/moved `/sdcard` files.
+- **Reboot persistence:** after mutating packages with `debloat` (`apply`) or `profile_apply`, wait ~15 seconds before running `adb reboot` (or reboot from the device UI) so Android's `PackageManagerService` flushes package state to disk.
 - **Safe URLs only:** `app_manage` with `action: "open-url"` accepts only `http://` and `https://` (never `tel:`, `sms:`, `ussd:`, or `intent://`).
 - **Multiple devices:** pass `device` (`--device <serial>` in the CLI) whenever more than one Android device is connected.
 

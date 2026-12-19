@@ -116,6 +116,8 @@ palmo undo <historyId>                                       # Reverte pacotes, 
 ```
 
 > **Nota:** Aplicar um perfil altera apenas o estado do aparelho (`packages`, `settings`, `appops`, `standbyBuckets`). Os campos `guardMode` e `lockUiByDefault` são metadados declarativos e **não** ficam persistidos para chamadas futuras — informe `--mode` (`guardMode`) e `--lock-ui` (`lockUiByDefault`) explicitamente em cada chamada CLI ou MCP de UI.
+>
+> **Dica antes de reiniciar:** Após desativar ou desinstalar pacotes com `palmo apply` ou `palmo debloat --apply`, aguarde ~15 segundos antes de rodar `adb reboot` (ou reinicie pelo menu do próprio aparelho) para o `PackageManagerService` do Android gravar as alterações de pacotes em disco.
 
 ### Análise de Armazenamento e Quarentena Reversível (Sandbox `/sdcard`)
 Inspecione metadados do armazenamento compartilhado do usuário (sem ler conteúdo de arquivos) e organize ou coloque itens em quarentena reversível, sem `rm -rf`:
