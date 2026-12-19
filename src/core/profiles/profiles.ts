@@ -192,7 +192,7 @@ const FORBIDDEN_OBJECT_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 const PROFILE_APPOP_OP_RE = /^[A-Z][A-Z0-9_]{0,127}$/;
-const LIST_SETTING_KEY_RE = /^[A-Za-z0-9_.:/@-]{1,256}$/;
+const LIST_SETTING_KEY_RE = /^[A-Za-z0-9_.:/@#,][A-Za-z0-9_.:/@#,-]{0,511}$/;
 
 const ANDROID_FAILURE_LINE_RE =
   /^(?:Error:|Failure\b|Exception\b|SecurityException\b|Permission Denial|Permission denied|Operation not permitted|Unknown package:|Unknown operation|Unknown bucket|No UID for|Invalid\b|Usage:|Can't find service:|Killed|Aborted|Segmentation fault|sh:)/im;
@@ -666,11 +666,8 @@ export function parseAppopStateOutput(
     });
   }
 
-  if (/^No operations\.?$/i.test(normalized)) {
-    return { effectiveMode: "default", packageMode: "default" };
-  }
-
   const escapedOp = escapeRegExp(op);
+  const noOperationsRe = /^No operations\.?$/i;
   const packageOpRe = new RegExp(
     `^\\s*(?:OP_)?${escapedOp}\\s*:\\s*([A-Za-z]+)(?:\\s*[;,(]|\\s*$)`,
     "i",
@@ -680,9 +677,13 @@ export function parseAppopStateOutput(
     "i",
   );
   const uidBareModeRe = /^\s*Uid\s+mode\s*:\s*([A-Za-z]+)(?:\s*[;,(]|\s*$)/i;
+  const defaultModeRe = /^\s*Default\s+mode\s*:\s*([A-Za-z]+)(?:\s*[;,(]|\s*$)/i;
 
   let packageMode: AppopMode | null = null;
   let uidMode: AppopMode | null = null;
+  let defaultMode: AppopMode | null = null;
+  let hasNoOperations = false;
+  let hasUnrecognizedLine = false;
 
   const lines = normalized.split("\n");
   for (const line of lines) {
@@ -691,11 +692,18 @@ export function parseAppopStateOutput(
       continue;
     }
 
+    if (noOperationsRe.test(trimmed)) {
+      hasNoOperations = true;
+      continue;
+    }
+
     const uidNamedMatch = uidOpWithNameRe.exec(trimmed);
     if (uidNamedMatch?.[1] !== undefined) {
       const parsedMode = normalizeAppopModeToken(uidNamedMatch[1]);
       if (parsedMode !== null) {
         uidMode = parsedMode;
+      } else {
+        hasUnrecognizedLine = true;
       }
       continue;
     }
@@ -705,6 +713,26 @@ export function parseAppopStateOutput(
       const parsedMode = normalizeAppopModeToken(uidBareMatch[1]);
       if (parsedMode !== null) {
         uidMode = parsedMode;
+      } else {
+        hasUnrecognizedLine = true;
+      }
+      continue;
+    }
+
+    const defaultMatch = defaultModeRe.exec(trimmed);
+    if (defaultMatch?.[1] !== undefined) {
+      const parsedMode = normalizeAppopModeToken(defaultMatch[1]);
+      if (parsedMode !== null) {
+        if (defaultMode !== null && defaultMode !== parsedMode) {
+          throw new PalmoError({
+            code: "ADB_COMMAND_FAILED",
+            message: `Conflicting default appop modes for "${packageName}" "${op}": "${defaultMode}" vs "${parsedMode}".`,
+            retryable: false,
+          });
+        }
+        defaultMode = parsedMode;
+      } else {
+        hasUnrecognizedLine = true;
       }
       continue;
     }
@@ -714,19 +742,38 @@ export function parseAppopStateOutput(
       const parsedMode = normalizeAppopModeToken(pkgMatch[1]);
       if (parsedMode !== null) {
         packageMode = parsedMode;
+      } else {
+        hasUnrecognizedLine = true;
       }
+      continue;
     }
+
+    hasUnrecognizedLine = true;
+  }
+
+  if (hasNoOperations && hasUnrecognizedLine) {
+    throw new PalmoError({
+      code: "ADB_COMMAND_FAILED",
+      message: `Unable to parse appop mode for "${packageName}" "${op}": ${firstLine(normalized)}`,
+      retryable: false,
+    });
   }
 
   if (packageMode !== null) {
-    if (packageMode === "default" && uidMode !== null) {
-      return { effectiveMode: uidMode, packageMode: "default" };
+    if (packageMode === "default") {
+      const effective =
+        uidMode !== null && uidMode !== "default" ? uidMode : (defaultMode ?? "default");
+      return { effectiveMode: effective, packageMode: "default" };
     }
     return { effectiveMode: packageMode, packageMode };
   }
   if (uidMode !== null) {
     // Only Uid mode is set; no package-level override exists ("default").
-    return { effectiveMode: uidMode, packageMode: "default" };
+    const effective = uidMode === "default" ? (defaultMode ?? "default") : uidMode;
+    return { effectiveMode: effective, packageMode: "default" };
+  }
+  if (hasNoOperations) {
+    return { effectiveMode: defaultMode ?? "default", packageMode: "default" };
   }
 
   if (lines.length === 1) {

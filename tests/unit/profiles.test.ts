@@ -586,6 +586,51 @@ describe("Live output parsers (settings, appops, standby-bucket)", () => {
     expect(() => parseSettingsListOutput("Error: Unknown namespace\n", "global")).toThrowError(
       PalmoError,
     );
+    expect(() => parseSettingsListOutput("-unexpected_flag=1\n", "global")).toThrowError(
+      PalmoError,
+    );
+  });
+
+  it("parses OEM hash keys, Android 17 comma layoutDescriptor keys, and multiline JSON values in settings list", () => {
+    const oemAndA17Out = [
+      "0#BLUETOOTHHEADSETPLUGIN=-1",
+      "0#com.vendor.bt#Pid=4242",
+      ":leading_colon=1",
+      "/leading/slash=2",
+      "@leading_at=3",
+      "layoutDescriptor:vendor:1,product:1,languageTag:en-US,userId:0,subtypeHandle:com.example.ime/com.example.ime.Ime:subtype:0=qwerty",
+      "json_blob={",
+      '  "{com.example=1}"',
+      "}",
+      "window_animation_scale=1.0",
+      "",
+    ].join("\n");
+
+    const map = parseSettingsListOutput(oemAndA17Out, "global");
+    expect(map.get("0#BLUETOOTHHEADSETPLUGIN")).toBe("-1");
+    expect(map.get("0#com.vendor.bt#Pid")).toBe("4242");
+    expect(map.get(":leading_colon")).toBe("1");
+    expect(map.get("/leading/slash")).toBe("2");
+    expect(map.get("@leading_at")).toBe("3");
+    expect(
+      map.get(
+        "layoutDescriptor:vendor:1,product:1,languageTag:en-US,userId:0,subtypeHandle:com.example.ime/com.example.ime.Ime:subtype:0",
+      ),
+    ).toBe("qwerty");
+    expect(map.get("json_blob")).toBe('{\n  "{com.example=1}"\n}');
+    expect(map.get("window_animation_scale")).toBe("1.0");
+
+    // Preserve previous prefix characters (: / @) even on the very first line
+    expect(parseSettingsListOutput(":first=ok\n", "global").get(":first")).toBe("ok");
+    expect(parseSettingsListOutput("/first=ok\n", "global").get("/first")).toBe("ok");
+    expect(parseSettingsListOutput("@first=ok\n", "global").get("@first")).toBe("ok");
+
+    // Reject unrequested '+' and keys exceeding 512 chars on first line
+    expect(() => parseSettingsListOutput("bad+key=1\n", "global")).toThrowError(PalmoError);
+    const key512 = "k".repeat(512);
+    const key513 = "k".repeat(513);
+    expect(parseSettingsListOutput(`${key512}=ok\n`, "global").get(key512)).toBe("ok");
+    expect(() => parseSettingsListOutput(`${key513}=nope\n`, "global")).toThrowError(PalmoError);
   });
 
   it("separates effectiveMode and packageMode across cmd appops get variants", () => {
@@ -632,6 +677,107 @@ describe("Live output parsers (settings, appops, standby-bucket)", () => {
     expect(
       parseAppopModeOutput("WAKE_LOCK: deny; rejectTime=+3s ago\n", "WAKE_LOCK", "com.a.b"),
     ).toBe("deny");
+
+    // Android 17: "No operations." followed by "Default mode: <mode>"
+    expect(
+      parseAppopStateOutput(
+        "No operations.\nDefault mode: allow\n",
+        "RUN_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toEqual({
+      effectiveMode: "allow",
+      packageMode: "default",
+    });
+    expect(
+      parseAppopStateOutput(
+        "No operations.\nDefault mode: ignore\n",
+        "RUN_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toEqual({
+      effectiveMode: "ignore",
+      packageMode: "default",
+    });
+    expect(
+      parseAppopStateOutput(
+        "Uid mode: RUN_IN_BACKGROUND: default\nDefault mode: allow\n",
+        "RUN_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toEqual({
+      effectiveMode: "allow",
+      packageMode: "default",
+    });
+    expect(
+      parseAppopStateOutput(
+        "Uid mode: ignore\nDefault mode: allow\n",
+        "RUN_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toEqual({
+      effectiveMode: "ignore",
+      packageMode: "default",
+    });
+    expect(
+      parseAppopStateOutput(
+        "RUN_IN_BACKGROUND: default; time=+1m ago\nDefault mode: allow\n",
+        "RUN_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toEqual({
+      effectiveMode: "allow",
+      packageMode: "default",
+    });
+    expect(
+      parseAppopStateOutput(
+        "RUN_IN_BACKGROUND: ignore\nDefault mode: allow\n",
+        "RUN_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toEqual({
+      effectiveMode: "ignore",
+      packageMode: "ignore",
+    });
+
+    expect(() =>
+      parseAppopStateOutput(
+        "No operations.\nDefault mode: bogus\n",
+        "RUN_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toThrowError(PalmoError);
+    expect(() =>
+      parseAppopStateOutput(
+        "No operations.\nUnexpected trailing line\n",
+        "RUN_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toThrowError(PalmoError);
+    expect(() =>
+      parseAppopStateOutput(
+        "No operations.\nUid mode: ignore\nDefault mode: bogus\n",
+        "RUN_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toThrowError(PalmoError);
+    expect(() =>
+      parseAppopStateOutput(
+        "No operations.\nWAKE_LOCK: allow\nUnexpected\n",
+        "WAKE_LOCK",
+        "com.a.b",
+      ),
+    ).toThrowError(PalmoError);
+    expect(() =>
+      parseAppopStateOutput(
+        "No operations.\nDefault mode: allow\nDefault mode: ignore\n",
+        "RUN_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toThrowError(PalmoError);
+    expect(() =>
+      parseAppopStateOutput("Default mode: allow\n", "RUN_IN_BACKGROUND", "com.a.b"),
+    ).toThrowError(PalmoError);
 
     expect(() =>
       parseAppopModeOutput("No UID for com.missing.app in user 0\n", "WAKE_LOCK", "com.missing.app"),
@@ -1460,6 +1606,30 @@ describe("Security invariants, UAD Unsafe, pre-write history, & partial failure"
     ]);
     await undoHistory(transport3c, store3c, apply3c.historyId!);
     expect(state3c.settings.global.has("b")).toBe(false);
+
+    // Case 3d: null disambiguation preceded by an OEM '#' multiline setting key
+    const store3d = new HistoryStore({ dataDir: createTempDir() });
+    const { state: state3d, transport: transport3d } = makeStatefulMockDevice({
+      settings: {
+        global: {
+          "0#BLUETOOTHHEADSETPLUGIN": "-1",
+          "0#oem_multiline": "first\nb=null",
+        },
+      },
+    });
+    const apply3d = await applyProfile(transport3d, profileB, store3d, { dryRun: false });
+    const rec3d = await store3d.load(apply3d.historyId!);
+    expect(rec3d.entries).toEqual([
+      {
+        type: "setting_put",
+        namespace: "global",
+        key: "b",
+        existed: false,
+        previousValue: null,
+      },
+    ]);
+    await undoHistory(transport3d, store3d, apply3d.historyId!);
+    expect(state3d.settings.global.has("b")).toBe(false);
 
     // Case 4: unresolvable / corrupted list fails closed with 0 writes
     const store4 = new HistoryStore({ dataDir: createTempDir() });
