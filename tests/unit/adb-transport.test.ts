@@ -1,0 +1,793 @@
+import { describe, expect, it, vi } from "vitest";
+import type {
+  AdbNoneProtocolProcess,
+  AdbServerClient,
+  AdbShellProtocolProcess,
+} from "@yume-chan/adb";
+
+import {
+  SerialQueue,
+  TangoAdbTransport,
+  parseGetPropOutput,
+  resolveDevice,
+  type AdbDeviceSummary,
+  type AdbServerClientLike,
+  type AdbSessionLike,
+  type AdbTransport,
+} from "../../src/core/adb/transport.js";
+import { PalmoError } from "../../src/core/types.js";
+
+const encoder = new TextEncoder();
+
+function makeChunkStream(
+  chunks: readonly (string | Uint8Array)[],
+  delayMs = 0,
+): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    async start(controller) {
+      for (const chunk of chunks) {
+        if (delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+        controller.enqueue(typeof chunk === "string" ? encoder.encode(chunk) : chunk);
+      }
+      controller.close();
+    },
+  });
+}
+
+function makeHangingStream(onCancel?: () => void): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start() {
+      // Intentionally never emits or closes until cancelled.
+    },
+    cancel() {
+      onCancel?.();
+    },
+  });
+}
+
+function makeShellProcess(options: {
+  stdout?: ReadableStream<Uint8Array>;
+  stderr?: ReadableStream<Uint8Array>;
+  exited?: Promise<number>;
+  kill?: () => void;
+}): AdbShellProtocolProcess {
+  return {
+    stdin: new WritableStream(),
+    stdout: (options.stdout ?? makeChunkStream([])) as unknown as AdbShellProtocolProcess["stdout"],
+    stderr: (options.stderr ?? makeChunkStream([])) as unknown as AdbShellProtocolProcess["stderr"],
+    exited: options.exited ?? Promise.resolve(0),
+    kill: options.kill ?? (() => undefined),
+  };
+}
+
+function makeNoneProcess(options: {
+  output?: ReadableStream<Uint8Array>;
+  exited?: Promise<void>;
+  kill?: () => void;
+}): AdbNoneProtocolProcess {
+  return {
+    stdin: new WritableStream(),
+    output: (options.output ?? makeChunkStream([])) as unknown as AdbNoneProtocolProcess["output"],
+    exited: options.exited ?? Promise.resolve(undefined),
+    kill: options.kill ?? (() => undefined),
+  };
+}
+
+function makeConnectionRefusedError(): Error {
+  const err = new Error("connect ECONNREFUSED 127.0.0.1:5037") as Error & { code: string };
+  err.code = "ECONNREFUSED";
+  return err;
+}
+
+function makeServerDevice(
+  serial: string,
+  state: AdbServerClient.ConnectionState = "device",
+  transportId = 1n,
+): AdbServerClient.Device {
+  return {
+    serial,
+    state,
+    authenticating: state === "unauthorized",
+    model: "TestModel",
+    product: "test_prod",
+    device: "test_dev",
+    transportId,
+  };
+}
+
+function makeStubTransport(devices: readonly AdbDeviceSummary[]): AdbTransport {
+  return {
+    listDevices: async () => devices,
+    shell: async () => ({ stdout: "", stderr: "", exitCode: 0, truncated: false }),
+    getDeviceProps: async () => ({}),
+    enqueue: async (_serial, task) => task(),
+  };
+}
+
+describe("resolveDevice", () => {
+  it("throws NO_DEVICE when no devices are connected", async () => {
+    const transport = makeStubTransport([]);
+    await expect(resolveDevice(transport)).rejects.toMatchObject({
+      name: "PalmoError",
+      code: "NO_DEVICE",
+      retryable: true,
+    });
+  });
+
+  it("resolves the sole ready device when no serial is requested", async () => {
+    const transport = makeStubTransport([{ serial: "SER1", state: "device" }]);
+    const device = await resolveDevice(transport);
+    expect(device.serial).toBe("SER1");
+  });
+
+  it("throws AMBIGUOUS_DEVICE when multiple devices exist and no serial is specified", async () => {
+    const transport = makeStubTransport([
+      { serial: "SER1", state: "device" },
+      { serial: "SER2", state: "offline" },
+    ]);
+    await expect(resolveDevice(transport)).rejects.toMatchObject({
+      code: "AMBIGUOUS_DEVICE",
+      retryable: false,
+    });
+  });
+
+  it("resolves an explicitly requested serial among multiple devices", async () => {
+    const transport = makeStubTransport([
+      { serial: "SER1", state: "device" },
+      { serial: "SER2", state: "device" },
+    ]);
+    const device = await resolveDevice(transport, "SER2");
+    expect(device.serial).toBe("SER2");
+  });
+
+  it("throws DEVICE_NOT_FOUND when requested serial is absent", async () => {
+    const transport = makeStubTransport([{ serial: "SER1", state: "device" }]);
+    await expect(resolveDevice(transport, "MISSING")).rejects.toMatchObject({
+      code: "DEVICE_NOT_FOUND",
+      retryable: false,
+    });
+  });
+
+  it("throws DEVICE_UNAUTHORIZED for unauthorized devices", async () => {
+    const transport = makeStubTransport([{ serial: "SER1", state: "unauthorized" }]);
+    await expect(resolveDevice(transport)).rejects.toMatchObject({
+      code: "DEVICE_UNAUTHORIZED",
+      retryable: true,
+    });
+    await expect(resolveDevice(transport, "SER1")).rejects.toMatchObject({
+      code: "DEVICE_UNAUTHORIZED",
+      retryable: true,
+    });
+  });
+
+  it("throws DEVICE_OFFLINE for offline devices", async () => {
+    const transport = makeStubTransport([{ serial: "SER1", state: "offline" }]);
+    await expect(resolveDevice(transport)).rejects.toMatchObject({
+      code: "DEVICE_OFFLINE",
+      retryable: true,
+    });
+    await expect(resolveDevice(transport, "SER1")).rejects.toMatchObject({
+      code: "DEVICE_OFFLINE",
+      retryable: true,
+    });
+  });
+
+  it("rejects empty requested serial", async () => {
+    const transport = makeStubTransport([{ serial: "SER1", state: "device" }]);
+    await expect(resolveDevice(transport, "   ")).rejects.toMatchObject({
+      code: "INVALID_ARGUMENTS",
+      retryable: false,
+    });
+  });
+});
+
+describe("SerialQueue", () => {
+  it("serializes concurrent tasks on the same serial while allowing different serials in parallel", async () => {
+    const queue = new SerialQueue();
+    const events: string[] = [];
+
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const t1 = queue.enqueue("SER-A", async () => {
+      events.push("A1:start");
+      await firstGate;
+      events.push("A1:end");
+      return "a1";
+    });
+
+    const t2 = queue.enqueue("SER-A", async () => {
+      events.push("A2:start");
+      events.push("A2:end");
+      return "a2";
+    });
+
+    const tB = queue.enqueue("SER-B", async () => {
+      events.push("B1:start");
+      events.push("B1:end");
+      return "b1";
+    });
+
+    expect(await tB).toBe("b1");
+    expect(events).toEqual(["A1:start", "B1:start", "B1:end"]);
+
+    releaseFirst();
+    expect(await Promise.all([t1, t2])).toEqual(["a1", "a2"]);
+    expect(events).toEqual(["A1:start", "B1:start", "B1:end", "A1:end", "A2:start", "A2:end"]);
+  });
+
+  it("supports re-entrant enqueue on the same serial without deadlocking and serializes concurrent inner calls", async () => {
+    const queue = new SerialQueue();
+    let active = 0;
+    let peak = 0;
+    const order: string[] = [];
+
+    const result = await queue.enqueue("SER-A", async () => {
+      const [first, second] = await Promise.all([
+        queue.enqueue("SER-A", async () => {
+          active += 1;
+          peak = Math.max(peak, active);
+          order.push("inner1:start");
+          const leaf = await queue.enqueue("SER-A", async () => {
+            order.push("leaf1");
+            return "leaf-ok";
+          });
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          order.push("inner1:end");
+          active -= 1;
+          return leaf;
+        }),
+        queue.enqueue("SER-A", async () => {
+          active += 1;
+          peak = Math.max(peak, active);
+          order.push("inner2:start");
+          order.push("inner2:end");
+          active -= 1;
+          return "inner2-ok";
+        }),
+      ]);
+      return `${first}+${second}`;
+    });
+
+    expect(result).toBe("leaf-ok+inner2-ok");
+    expect(peak).toBe(1);
+    expect(order).toEqual([
+      "inner1:start",
+      "leaf1",
+      "inner1:end",
+      "inner2:start",
+      "inner2:end",
+    ]);
+  });
+
+  it("routes escaped callbacks from a closed turn to the root queue so they never overlap a later turn", async () => {
+    const queue = new SerialQueue();
+    const events: string[] = [];
+    let active = 0;
+    let peak = 0;
+
+    let triggerLate!: () => void;
+    const lateGate = new Promise<void>((resolve) => {
+      triggerLate = resolve;
+    });
+
+    let latePromise!: Promise<string>;
+    await queue.enqueue("SER-A", async () => {
+      events.push("A:start");
+      // Escaped promise continuation inherits turn A's AsyncLocalStorage context,
+      // but triggers only after turn A has closed and turn B is running.
+      latePromise = lateGate.then(() =>
+        queue.enqueue("SER-A", async () => {
+          active += 1;
+          peak = Math.max(peak, active);
+          events.push("late:start");
+          events.push("late:end");
+          active -= 1;
+          return "late-ok";
+        }),
+      );
+      events.push("A:end");
+    });
+
+    await queue.enqueue("SER-A", async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      events.push("B:start");
+      triggerLate();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      events.push("B:end");
+      active -= 1;
+    });
+
+    expect(await latePromise).toBe("late-ok");
+    expect(peak).toBe(1);
+    expect(events).toEqual([
+      "A:start",
+      "A:end",
+      "B:start",
+      "B:end",
+      "late:start",
+      "late:end",
+    ]);
+  });
+
+  it("continues processing subsequent tasks after an earlier task rejects", async () => {
+    const queue = new SerialQueue();
+    const failing = queue.enqueue("SER-A", async () => {
+      throw new Error("boom");
+    });
+    const succeeding = queue.enqueue("SER-A", async () => "recovered");
+
+    await expect(failing).rejects.toThrow("boom");
+    expect(await succeeding).toBe("recovered");
+  });
+});
+
+describe("TangoAdbTransport", () => {
+  it("requests all device states including offline and maps transportId safely to string", async () => {
+    const getDevices = vi.fn(async () => [
+      makeServerDevice("DEV1", "device", 11n),
+      makeServerDevice("DEV2", "offline", 12n),
+      makeServerDevice("DEV3", "unauthorized", 13n),
+    ]);
+
+    const client: AdbServerClientLike = {
+      getDevices,
+      createAdb: vi.fn(),
+    };
+
+    const transport = new TangoAdbTransport({ client });
+    const devices = await transport.listDevices();
+
+    expect(getDevices).toHaveBeenCalledWith(["device", "unauthorized", "offline"]);
+    expect(devices).toEqual([
+      {
+        serial: "DEV1",
+        state: "device",
+        model: "TestModel",
+        product: "test_prod",
+        device: "test_dev",
+        transportId: "11",
+      },
+      {
+        serial: "DEV2",
+        state: "offline",
+        model: "TestModel",
+        product: "test_prod",
+        device: "test_dev",
+        transportId: "12",
+      },
+      {
+        serial: "DEV3",
+        state: "unauthorized",
+        model: "TestModel",
+        product: "test_prod",
+        device: "test_dev",
+        transportId: "13",
+      },
+    ]);
+  });
+
+  it("bootstraps ADB server once on ECONNREFUSED and retries cleanly", async () => {
+    let attempts = 0;
+    const getDevices = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw makeConnectionRefusedError();
+      }
+      return [makeServerDevice("BOOT1", "device", 7n)];
+    });
+    const startServer = vi.fn(async () => undefined);
+
+    const transport = new TangoAdbTransport({
+      adbPath: "C:\\tools\\adb.exe",
+      bootstrapTimeoutMs: 5_000,
+      client: { getDevices, createAdb: vi.fn() },
+      startServer,
+    });
+
+    const devices = await transport.listDevices();
+    expect(devices).toHaveLength(1);
+    expect(devices[0]?.serial).toBe("BOOT1");
+    expect(startServer).toHaveBeenCalledTimes(1);
+    expect(startServer).toHaveBeenCalledWith("C:\\tools\\adb.exe", 5_000);
+    expect(getDevices).toHaveBeenCalledTimes(2);
+  });
+
+  it("throws retryable ADB_UNAVAILABLE when bootstrap fails or reconnect still refuses", async () => {
+    const startServerFail = vi.fn(async () => {
+      throw new Error("spawn adb ENOENT");
+    });
+
+    const transport1 = new TangoAdbTransport({
+      client: {
+        getDevices: vi.fn(async () => {
+          throw makeConnectionRefusedError();
+        }),
+        createAdb: vi.fn(),
+      },
+      startServer: startServerFail,
+    });
+
+    await expect(transport1.listDevices()).rejects.toMatchObject({
+      code: "ADB_UNAVAILABLE",
+      retryable: true,
+    });
+
+    const startServerOk = vi.fn(async () => undefined);
+    const transport2 = new TangoAdbTransport({
+      client: {
+        getDevices: vi.fn(async () => {
+          throw makeConnectionRefusedError();
+        }),
+        createAdb: vi.fn(),
+      },
+      startServer: startServerOk,
+    });
+
+    await expect(transport2.listDevices()).rejects.toMatchObject({
+      code: "ADB_UNAVAILABLE",
+      retryable: true,
+    });
+    expect(startServerOk).toHaveBeenCalledTimes(1);
+  });
+
+  it("executes shell commands via shellProtocol with verbatim single-element argv and serializes per device", async () => {
+    const observedCommands: (string | readonly string[])[] = [];
+    const timeline: string[] = [];
+    const closeSpy = vi.fn(async () => undefined);
+
+    const session: AdbSessionLike = {
+      disconnected: new Promise<void>(() => undefined),
+      subprocess: {
+        shellProtocol: {
+          isSupported: true,
+          spawn: vi.fn(async (command) => {
+            observedCommands.push(command);
+            const cmdText = Array.isArray(command) ? command.join(" ") : command;
+            timeline.push(`start:${cmdText}`);
+            return makeShellProcess({
+              stdout: makeChunkStream([`out:${cmdText}`], 15),
+              stderr: makeChunkStream(["warn"], 5),
+              exited: new Promise<number>((resolve) => {
+                setTimeout(() => {
+                  timeline.push(`end:${cmdText}`);
+                  resolve(0);
+                }, 20);
+              }),
+            });
+          }),
+        },
+        noneProtocol: { spawn: vi.fn() },
+      },
+      close: closeSpy,
+    };
+
+    const transport = new TangoAdbTransport({
+      client: {
+        getDevices: vi.fn(async () => [makeServerDevice("S1")]),
+        createAdb: vi.fn(async () => session),
+      },
+    });
+
+    const [r1, r2] = await Promise.all([
+      transport.shell("S1", ["echo", "hello 'world'"]),
+      transport.shell("S1", ["echo", "second"]),
+    ]);
+
+    expect(r1).toEqual({
+      stdout: "out:'echo' 'hello '\\''world'\\'''",
+      stderr: "warn",
+      exitCode: 0,
+      truncated: false,
+    });
+    expect(r2.exitCode).toBe(0);
+    expect(observedCommands[0]).toEqual(["'echo' 'hello '\\''world'\\'''"]);
+    expect(timeline).toEqual([
+      "start:'echo' 'hello '\\''world'\\'''",
+      "end:'echo' 'hello '\\''world'\\'''",
+      "start:'echo' 'second'",
+      "end:'echo' 'second'",
+    ]);
+
+    await transport.close();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to noneProtocol when shellProtocol is unavailable", async () => {
+    const session: AdbSessionLike = {
+      disconnected: new Promise<void>(() => undefined),
+      subprocess: {
+        shellProtocol: undefined,
+        noneProtocol: {
+          spawn: vi.fn(async () =>
+            makeNoneProcess({
+              output: makeChunkStream(["legacy-output\n"]),
+            }),
+          ),
+        },
+      },
+      close: async () => undefined,
+    };
+
+    const transport = new TangoAdbTransport({
+      client: {
+        getDevices: vi.fn(async () => [makeServerDevice("LEGACY")]),
+        createAdb: vi.fn(async () => session),
+      },
+    });
+
+    const res = await transport.shell("LEGACY", ["uname", "-a"]);
+    expect(res).toEqual({
+      stdout: "legacy-output\n",
+      stderr: "",
+      exitCode: null,
+      truncated: false,
+    });
+  });
+
+  it("enforces timeoutMs and kills hung shell commands with SHELL_TIMEOUT", async () => {
+    const killSpy = vi.fn();
+    const session: AdbSessionLike = {
+      disconnected: new Promise<void>(() => undefined),
+      subprocess: {
+        shellProtocol: {
+          isSupported: true,
+          spawn: vi.fn(async () =>
+            makeShellProcess({
+              stdout: makeHangingStream(),
+              stderr: makeHangingStream(),
+              exited: new Promise<number>(() => undefined),
+              kill: killSpy,
+            }),
+          ),
+        },
+        noneProtocol: { spawn: vi.fn() },
+      },
+      close: async () => undefined,
+    };
+
+    const transport = new TangoAdbTransport({
+      client: {
+        getDevices: vi.fn(async () => [makeServerDevice("HANG")]),
+        createAdb: vi.fn(async () => session),
+      },
+    });
+
+    await expect(
+      transport.shell("HANG", ["sleep", "60"], { timeoutMs: 40 }),
+    ).rejects.toMatchObject({
+      code: "SHELL_TIMEOUT",
+      retryable: true,
+    });
+    expect(killSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("truncates oversized output safely at maxOutputBytes without false positives at exact boundary", async () => {
+    const killSpy = vi.fn();
+    let call = 0;
+
+    const session: AdbSessionLike = {
+      disconnected: new Promise<void>(() => undefined),
+      subprocess: {
+        shellProtocol: {
+          isSupported: true,
+          spawn: vi.fn(async () => {
+            call += 1;
+            if (call === 1) {
+              return makeShellProcess({
+                stdout: makeChunkStream(["0123456789", "ABCDEFGHIJ"]),
+                stderr: makeChunkStream([]),
+                exited: new Promise<number>(() => undefined),
+                kill: killSpy,
+              });
+            }
+            return makeShellProcess({
+              stdout: makeChunkStream(["0123456789"]),
+              stderr: makeChunkStream([]),
+              exited: Promise.resolve(0),
+            });
+          }),
+        },
+        noneProtocol: { spawn: vi.fn() },
+      },
+      close: async () => undefined,
+    };
+
+    const transport = new TangoAdbTransport({
+      client: {
+        getDevices: vi.fn(async () => [makeServerDevice("CAP")]),
+        createAdb: vi.fn(async () => session),
+      },
+    });
+
+    const truncatedRes = await transport.shell("CAP", ["dumpsys"], { maxOutputBytes: 12 });
+    expect(truncatedRes.truncated).toBe(true);
+    expect(truncatedRes.stdout).toBe("0123456789AB");
+    expect(killSpy).toHaveBeenCalledTimes(1);
+
+    const exactRes = await transport.shell("CAP", ["echo", "exact"], { maxOutputBytes: 10 });
+    expect(exactRes.truncated).toBe(false);
+    expect(exactRes.stdout).toBe("0123456789");
+    expect(exactRes.exitCode).toBe(0);
+  });
+
+  it("enforces timeoutMs during createAdb session open, closes late sessions, and unblocks queue", async () => {
+    const lateCloseSpy = vi.fn(async () => undefined);
+    const fastSession: AdbSessionLike = {
+      disconnected: new Promise<void>(() => undefined),
+      subprocess: {
+        shellProtocol: {
+          isSupported: true,
+          spawn: vi.fn(async () =>
+            makeShellProcess({
+              stdout: makeChunkStream(["recovered\n"]),
+              exited: Promise.resolve(0),
+            }),
+          ),
+        },
+        noneProtocol: { spawn: vi.fn() },
+      },
+      close: async () => undefined,
+    };
+
+    let calls = 0;
+    const createAdb = vi.fn(async (): Promise<AdbSessionLike> => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise<AdbSessionLike>((resolve) => {
+          setTimeout(() => {
+            resolve({
+              disconnected: new Promise<void>(() => undefined),
+              subprocess: {
+                shellProtocol: { isSupported: true, spawn: vi.fn() },
+                noneProtocol: { spawn: vi.fn() },
+              },
+              close: lateCloseSpy,
+            });
+          }, 70);
+        });
+      }
+      return fastSession;
+    });
+
+    const transport = new TangoAdbTransport({
+      client: {
+        getDevices: vi.fn(async () => [makeServerDevice("SLOW_OPEN")]),
+        createAdb,
+      },
+    });
+
+    const startedAt = Date.now();
+    await expect(
+      transport.shell("SLOW_OPEN", ["echo", "hi"], { timeoutMs: 20 }),
+    ).rejects.toMatchObject({
+      code: "SHELL_TIMEOUT",
+      retryable: true,
+    });
+    expect(Date.now() - startedAt).toBeLessThan(65);
+
+    // Queue must not remain blocked and next command should succeed with a fresh session.
+    const nextRes = await transport.shell("SLOW_OPEN", ["echo", "after"]);
+    expect(nextRes.stdout).toBe("recovered\n");
+
+    // Wait past late createAdb resolution and verify abandoned session was closed.
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(lateCloseSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("streams many tiny chunks cleanly with O(1) abort listeners", async () => {
+    const tinyChunks = Array.from({ length: 2_500 }, () => "x");
+    const addListenerSpy = vi.spyOn(AbortSignal.prototype, "addEventListener");
+    const removeListenerSpy = vi.spyOn(AbortSignal.prototype, "removeEventListener");
+
+    try {
+      const session: AdbSessionLike = {
+        disconnected: new Promise<void>(() => undefined),
+        subprocess: {
+          shellProtocol: {
+            isSupported: true,
+            spawn: vi.fn(async () =>
+              makeShellProcess({
+                stdout: makeChunkStream(tinyChunks),
+                stderr: makeChunkStream([]),
+                exited: Promise.resolve(0),
+              }),
+            ),
+          },
+          noneProtocol: { spawn: vi.fn() },
+        },
+        close: async () => undefined,
+      };
+
+      const transport = new TangoAdbTransport({
+        client: {
+          getDevices: vi.fn(async () => [makeServerDevice("MANY_CHUNKS")]),
+          createAdb: vi.fn(async () => session),
+        },
+      });
+
+      const res = await transport.shell("MANY_CHUNKS", ["cat", "/proc/meminfo"], {
+        maxOutputBytes: 4_096,
+      });
+      expect(res.truncated).toBe(false);
+      expect(res.stdout.length).toBe(2_500);
+      expect(res.exitCode).toBe(0);
+      // Constant listeners (createAdb + spawn + kill + stdout + stderr + exited), never O(chunks).
+      expect(addListenerSpy.mock.calls.length).toBeLessThanOrEqual(8);
+      expect(removeListenerSpy.mock.calls.length).toBe(addListenerSpy.mock.calls.length);
+    } finally {
+      addListenerSpy.mockRestore();
+      removeListenerSpy.mockRestore();
+    }
+  });
+
+  it("parses getprop single and multi-key responses including multiline values", async () => {
+    const parsed = parseGetPropOutput(
+      [
+        "[ro.product.model]: [SM-S928B]",
+        "[ro.product.manufacturer]: [samsung]",
+        "[ro.empty.prop]: []",
+        "[ro.multiline]: [line1",
+        "line2]",
+      ].join("\n"),
+    );
+
+    expect(parsed).toEqual({
+      "ro.product.model": "SM-S928B",
+      "ro.product.manufacturer": "samsung",
+      "ro.empty.prop": "",
+      "ro.multiline": "line1\nline2",
+    });
+
+    const spawn = vi.fn(async (command: string | readonly string[]) => {
+      const cmd = Array.isArray(command) ? command.join(" ") : command;
+      if (cmd === "'getprop' 'ro.product.model'") {
+        return makeShellProcess({
+          stdout: makeChunkStream(["Pixel 9\n"]),
+        });
+      }
+      return makeShellProcess({
+        stdout: makeChunkStream([
+          "[ro.product.model]: [Pixel 9]\n[ro.product.manufacturer]: [Google]\n",
+        ]),
+      });
+    });
+
+    const session: AdbSessionLike = {
+      disconnected: new Promise<void>(() => undefined),
+      subprocess: {
+        shellProtocol: { isSupported: true, spawn },
+        noneProtocol: { spawn: vi.fn() },
+      },
+      close: async () => undefined,
+    };
+
+    const transport = new TangoAdbTransport({
+      client: {
+        getDevices: vi.fn(async () => [makeServerDevice("PIX")]),
+        createAdb: vi.fn(async () => session),
+      },
+    });
+
+    expect(await transport.getDeviceProps("PIX", ["ro.product.model"])).toEqual({
+      "ro.product.model": "Pixel 9",
+    });
+    expect(
+      await transport.getDeviceProps("PIX", [
+        "ro.product.model",
+        "ro.product.manufacturer",
+        "ro.missing",
+      ]),
+    ).toEqual({
+      "ro.product.model": "Pixel 9",
+      "ro.product.manufacturer": "Google",
+      "ro.missing": "",
+    });
+    await expect(transport.getDeviceProps("PIX", ["bad;key"])).rejects.toBeInstanceOf(PalmoError);
+  });
+});

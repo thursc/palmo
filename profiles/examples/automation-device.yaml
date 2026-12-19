@@ -1,0 +1,14 @@
+name: automation-device
+description: Generic dedicated automation device profile with open guard mode, screen awake while plugged in, and animations disabled.
+guardMode: open
+packages:
+  disable: []
+  uninstallSystem: []
+settings:
+  global:
+    stay_on_while_plugged_in: "7"
+    window_animation_scale: "0"
+    transition_animation_scale: "0"
+    animator_duration_scale: "0"
+appops: []
+standbyBuckets: []

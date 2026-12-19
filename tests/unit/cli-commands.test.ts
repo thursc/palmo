@@ -1,0 +1,1581 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { runCli } from "../../src/cli/index.js";
+import type { AdbDeviceSummary, AdbTransport } from "../../src/core/adb/transport.js";
+import { HistoryStore } from "../../src/core/history/history.js";
+import { resolveScrcpyServerCachePath } from "../../src/core/paths.js";
+import { PalmoError } from "../../src/core/types.js";
+import { encodePng, parsePngDimensions } from "../../src/core/ui/screenshot.js";
+import {
+  SCRCPY_SERVER_URL,
+  ScrcpySessionManager,
+  type FastUiSession,
+} from "../../src/core/ui/scrcpy.js";
+
+const tempDirs: string[] = [];
+
+function createTempDataDir(): string {
+  const dir = mkdtempSync(path.join(tmpdir(), "palmo-cli-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir !== undefined) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+function makeFixtureTransport(options: {
+  devices?: readonly AdbDeviceSummary[];
+  failListWith?: Error;
+}): { readonly transport: AdbTransport; readonly closeSpy: ReturnType<typeof vi.fn> } {
+  const closeSpy = vi.fn(async () => undefined);
+  const devices = options.devices ?? [{ serial: "PIX-001", state: "device", model: "Pixel_9" }];
+
+  const transport: AdbTransport = {
+    listDevices: vi.fn(async () => {
+      if (options.failListWith !== undefined) {
+        throw options.failListWith;
+      }
+      return devices;
+    }),
+    getDeviceProps: vi.fn(async (serial) => {
+      if (serial === "SAM-002") {
+        return {
+          "ro.product.model": "SM-A556E",
+          "ro.product.manufacturer": "samsung",
+          "ro.product.brand": "samsung",
+          "ro.build.version.release": "15",
+          "ro.build.version.sdk": "35",
+          "ro.miui.ui.version.name": "",
+        };
+      }
+      return {
+        "ro.product.model": "Pixel 9",
+        "ro.product.manufacturer": "Google",
+        "ro.product.brand": "google",
+        "ro.build.version.release": "16",
+        "ro.build.version.sdk": "36",
+        "ro.miui.ui.version.name": "",
+      };
+    }),
+    shell: vi.fn(async (_serial, command) => {
+      const cmd = Array.isArray(command) ? command.join(" ") : command;
+      switch (cmd) {
+        case "dumpsys battery":
+          return {
+            stdout: "  USB powered: true\n  status: 2\n  level: 77\n  scale: 100\n  temperature: 301\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        case "wm size":
+          return {
+            stdout: "Physical size: 1080x2424\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        case "df -k /data":
+          return {
+            stdout:
+              "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/block/dm-1 104857600 41943040 62914560 40% /data\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        case "dumpsys power":
+          return {
+            stdout:
+              "  mWakefulness=Awake\nWake Locks: size=1\n  PARTIAL_WAKE_LOCK 'AudioMix' ACQ=-15s (uid=1041 pid=500)\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        case "cat /proc/meminfo":
+          return {
+            stdout: "MemTotal: 8388608 kB\nMemFree: 1048576 kB\nMemAvailable: 4194304 kB\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        default:
+          return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }
+    }),
+    enqueue: vi.fn(async (_serial, task) => task()),
+    close: closeSpy,
+  };
+
+  return { transport, closeSpy };
+}
+
+describe("CLI commands (devices, info, diag)", () => {
+  it("runs palmo devices in human and JSON modes and closes transport", async () => {
+    const { transport, closeSpy } = makeFixtureTransport({
+      devices: [
+        { serial: "PIX-001", state: "device" },
+        { serial: "OFF-999", state: "offline" },
+      ],
+    });
+
+    const textRes = await runCli(["devices"], { createTransport: () => transport });
+    expect(textRes.exitCode).toBe(0);
+    expect(textRes.stderr).toBe("");
+    expect(textRes.stdout).toContain("PIX-001");
+    expect(textRes.stdout).toContain("oem=google");
+    expect(textRes.stdout).toContain("OFF-999");
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+
+    const jsonRes = await runCli(["devices", "--json"], { createTransport: () => transport });
+    expect(jsonRes.exitCode).toBe(0);
+    expect(jsonRes.stderr).toBe("");
+    const parsed = JSON.parse(jsonRes.stdout) as { devices: Array<{ serial: string; oem: string }> };
+    expect(parsed.devices).toHaveLength(2);
+    expect(parsed.devices[0]?.serial).toBe("PIX-001");
+    expect(parsed.devices[0]?.oem).toBe("google");
+    expect(closeSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("runs palmo info with -d, --device, and --device= forms in text and JSON modes", async () => {
+    const { transport } = makeFixtureTransport({
+      devices: [
+        { serial: "PIX-001", state: "device" },
+        { serial: "SAM-002", state: "device" },
+      ],
+    });
+
+    const resShort = await runCli(["info", "-d", "SAM-002", "--json"], {
+      createTransport: () => transport,
+    });
+    expect(resShort.exitCode).toBe(0);
+    const info = JSON.parse(resShort.stdout) as { serial: string; oem: string; battery: { level: number } };
+    expect(info.serial).toBe("SAM-002");
+    expect(info.oem).toBe("samsung");
+    expect(info.battery.level).toBe(77);
+
+    const resEquals = await runCli(["info", "--device=PIX-001"], {
+      createTransport: () => transport,
+    });
+    expect(resEquals.exitCode).toBe(0);
+    expect(resEquals.stdout).toContain("PIX-001");
+    expect(resEquals.stdout).toContain("1080x2424");
+  });
+
+  it("runs palmo diag in text and JSON modes with clean structured metrics", async () => {
+    const { transport } = makeFixtureTransport({});
+
+    const textRes = await runCli(["diag"], { createTransport: () => transport });
+    expect(textRes.exitCode).toBe(0);
+    expect(textRes.stdout).toContain("AudioMix");
+    expect(textRes.stdout).toContain("4096/8192 MB");
+    expect(textRes.stdout).toContain("/data:");
+
+    const jsonRes = await runCli(["diag", "--json"], { createTransport: () => transport });
+    expect(jsonRes.exitCode).toBe(0);
+    const diag = JSON.parse(jsonRes.stdout) as {
+      serial: string;
+      power: { activeWakelockCount: number };
+      memory: { totalMb: number };
+      storage: { usedPercent: number };
+    };
+    expect(diag.serial).toBe("PIX-001");
+    expect(diag.power.activeWakelockCount).toBe(1);
+    expect(diag.memory.totalMb).toBe(8192);
+    expect(diag.storage.usedPercent).toBe(40);
+  });
+
+  it("emits { error: PalmoErrorEnvelope } valid JSON on stderr when --json is set and always closes transport", async () => {
+    const { transport, closeSpy } = makeFixtureTransport({
+      failListWith: new PalmoError({
+        code: "ADB_UNAVAILABLE",
+        message: "ADB server not reachable on 127.0.0.1:5037.",
+        retryable: true,
+      }),
+    });
+
+    const jsonErr = await runCli(["diag", "--json"], { createTransport: () => transport });
+    expect(jsonErr.exitCode).toBe(1);
+    expect(jsonErr.stdout).toBe("");
+    expect(JSON.parse(jsonErr.stderr)).toEqual({
+      error: {
+        code: "ADB_UNAVAILABLE",
+        message: "ADB server not reachable on 127.0.0.1:5037.",
+        retryable: true,
+      },
+    });
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+
+    const textErr = await runCli(["diag"], { createTransport: () => transport });
+    expect(textErr.exitCode).toBe(1);
+    expect(textErr.stdout).toBe("");
+    expect(textErr.stderr).toContain("Error [ADB_UNAVAILABLE]:");
+    expect(closeSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("supports filtering palmo devices with --device / -d using an injected mock transport", async () => {
+    const { transport, closeSpy } = makeFixtureTransport({
+      devices: [
+        { serial: "PIX-001", state: "device" },
+        { serial: "SAM-002", state: "device" },
+      ],
+    });
+
+    const filtered = await runCli(["devices", "--device", "SAM-002", "--json"], {
+      createTransport: () => transport,
+    });
+    expect(filtered.exitCode).toBe(0);
+    expect(filtered.stderr).toBe("");
+    const parsed = JSON.parse(filtered.stdout) as {
+      devices: Array<{ serial: string; oem: string }>;
+    };
+    expect(parsed.devices).toHaveLength(1);
+    expect(parsed.devices[0]?.serial).toBe("SAM-002");
+    expect(parsed.devices[0]?.oem).toBe("samsung");
+
+    const unmatched = await runCli(["devices", "-d", "MISSING", "--json"], {
+      createTransport: () => transport,
+    });
+    expect(unmatched.exitCode).toBe(0);
+    expect(JSON.parse(unmatched.stdout)).toEqual({ devices: [] });
+    expect(closeSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns structured JSON errors for invalid CLI options when --json is passed", async () => {
+    const missingSerial = await runCli(["info", "-d", "--json"]);
+    expect(missingSerial.exitCode).toBe(1);
+    expect(missingSerial.stdout).toBe("");
+    expect(JSON.parse(missingSerial.stderr)).toMatchObject({
+      error: {
+        code: "INVALID_ARGUMENTS",
+        retryable: false,
+      },
+    });
+
+    const duplicateDevice = await runCli([
+      "info",
+      "--device",
+      "PIX-001",
+      "-d",
+      "SAM-002",
+      "--json",
+    ]);
+    expect(duplicateDevice.exitCode).toBe(1);
+    expect(JSON.parse(duplicateDevice.stderr)).toMatchObject({
+      error: {
+        code: "INVALID_ARGUMENTS",
+        retryable: false,
+      },
+    });
+  });
+
+  it("reports AMBIGUOUS_DEVICE in JSON when multiple devices exist without --device", async () => {
+    const { transport } = makeFixtureTransport({
+      devices: [
+        { serial: "DEV-1", state: "device" },
+        { serial: "DEV-2", state: "device" },
+      ],
+    });
+
+    const res = await runCli(["info", "--json"], { createTransport: () => transport });
+    expect(res.exitCode).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(JSON.parse(res.stderr)).toMatchObject({
+      error: {
+        code: "AMBIGUOUS_DEVICE",
+        retryable: false,
+      },
+    });
+  });
+
+  it("runs palmo apps, install, launch, stop, and open-url via CLI in text and JSON modes", async () => {
+    const dataDir = createTempDataDir();
+    const apkPath = path.join(dataDir, "demo.apk");
+    writeFileSync(apkPath, Buffer.from("PK\x03\x04test-apk"));
+
+    const shellSpy = vi.fn(async (_serial: string, command: string | readonly string[]) => {
+      const cmd = Array.isArray(command) ? command.join(" ") : command;
+      if (cmd === "'pm' 'list' 'packages' '-f' '-3' '--user' '0'") {
+        return {
+          stdout: "package:/data/app/~~a==/com.example.user/base.apk=com.example.user\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("'resolve-activity'")) {
+        return {
+          stdout: "priority=0\ncom.example.user/.MainActivity\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("'am' 'start'")) {
+        return {
+          stdout: "Starting: Intent { }\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+    const installApkSpy = vi.fn(async () => ({
+      stdout: "Success\n",
+      stderr: "",
+      exitCode: 0,
+      truncated: false,
+    }));
+    const closeSpy = vi.fn(async () => undefined);
+    const transport: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "PIX-001", state: "device" as const }]),
+      getDeviceProps: vi.fn(async () => ({})),
+      shell: shellSpy,
+      enqueue: vi.fn(async (_serial, task) => task()),
+      installApk: installApkSpy,
+      close: closeSpy,
+    };
+
+    const appsRes = await runCli(["apps", "--user", "--json"], {
+      createTransport: () => transport,
+    });
+    expect(appsRes.exitCode).toBe(0);
+    expect(JSON.parse(appsRes.stdout)).toMatchObject({
+      serial: "PIX-001",
+      filter: "user",
+      count: 1,
+    });
+
+    const installRes = await runCli(["install", apkPath, "--json"], {
+      createTransport: () => transport,
+    });
+    expect(installRes.exitCode).toBe(0);
+    expect(JSON.parse(installRes.stdout)).toMatchObject({
+      serial: "PIX-001",
+      installed: true,
+    });
+    expect(installApkSpy).toHaveBeenCalledTimes(1);
+
+    const launchRes = await runCli(["launch", "com.example.user"], {
+      createTransport: () => transport,
+    });
+    expect(launchRes.exitCode).toBe(0);
+    expect(launchRes.stdout).toContain("com.example.user/.MainActivity");
+
+    const stopRes = await runCli(["stop", "com.example.user", "--json"], {
+      createTransport: () => transport,
+    });
+    expect(stopRes.exitCode).toBe(0);
+    expect(JSON.parse(stopRes.stdout)).toMatchObject({
+      packageName: "com.example.user",
+      stopped: true,
+    });
+
+    const openOk = await runCli(["open-url", "https://example.com/ok", "--json"], {
+      createTransport: () => transport,
+    });
+    expect(openOk.exitCode).toBe(0);
+    expect(JSON.parse(openOk.stdout)).toMatchObject({
+      url: "https://example.com/ok",
+      opened: true,
+    });
+
+    const openBlocked = await runCli(["open-url", "tel:123456", "--json"], {
+      createTransport: () => transport,
+    });
+    expect(openBlocked.exitCode).toBe(1);
+    expect(JSON.parse(openBlocked.stderr)).toMatchObject({
+      error: { code: "UNSAFE_URL", retryable: false },
+    });
+    expect(closeSpy).toHaveBeenCalledTimes(6);
+  });
+
+  it("runs palmo uad sync and palmo debloat (dry-run default -> apply -> undo) end-to-end", async () => {
+    const dataDir = createTempDataDir();
+    const uadPayload = {
+      "com.oem.bloat": {
+        list: "Oem",
+        description: "Removable OEM bloat",
+        removal: "Recommended",
+      },
+      "com.oem.advanced": {
+        list: "Oem",
+        description: "Advanced OEM app",
+        removal: "Advanced",
+      },
+      "com.samsung.android.lool": {
+        list: "Oem",
+        description: "Device Care misclassified",
+        removal: "Recommended",
+      },
+    };
+    const fetchImpl = vi.fn(
+      async () => new Response(JSON.stringify(uadPayload), { status: 200 }),
+    ) as unknown as typeof fetch;
+
+    const createTransportSpy = vi.fn(() => {
+      throw new Error("uad sync must not create an ADB transport");
+    });
+
+    // Missing catalog fails cleanly before touching ADB
+    const missingCatalog = await runCli(["debloat", "--json"], {
+      dataDir,
+      createTransport: createTransportSpy,
+    });
+    expect(missingCatalog.exitCode).toBe(1);
+    expect(JSON.parse(missingCatalog.stderr)).toMatchObject({
+      error: { code: "UAD_CATALOG_MISSING", retryable: false },
+    });
+
+    // uad sync downloads via injected fetchImpl without creating transport
+    const syncRes = await runCli(["uad", "sync", "--json"], {
+      dataDir,
+      fetchImpl,
+      createTransport: createTransportSpy,
+    });
+    expect(syncRes.exitCode).toBe(0);
+    expect(JSON.parse(syncRes.stdout)).toMatchObject({
+      packageCount: 3,
+      tierCounts: { Recommended: 2, Advanced: 1, Expert: 0, Unsafe: 0 },
+    });
+    expect(createTransportSpy).not.toHaveBeenCalled();
+
+    const executedShellCmds: string[] = [];
+    const closeSpy = vi.fn(async () => undefined);
+    const transport: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "SAM-002", state: "device" as const }]),
+      getDeviceProps: vi.fn(async () => ({
+        "ro.product.manufacturer": "samsung",
+        "ro.product.brand": "samsung",
+        "ro.miui.ui.version.name": "",
+      })),
+      enqueue: vi.fn(async (_serial, task) => task()),
+      shell: vi.fn(async (_serial, command) => {
+        const cmd = Array.isArray(command) ? command.join(" ") : command;
+        executedShellCmds.push(cmd);
+        if (
+          cmd === "'pm' 'list' 'packages' '-f' '-s' '--user' '0'" ||
+          cmd === "'pm' 'list' 'packages' '-f' '--user' '0'"
+        ) {
+          return {
+            stdout: [
+              "package:/system/app/Bloat/Bloat.apk=com.oem.bloat",
+              "package:/product/app/Adv/Adv.apk=com.oem.advanced",
+              "package:/system/priv-app/Lool/Lool.apk=com.samsung.android.lool",
+            ].join("\n") + "\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd === "'pm' 'list' 'packages' '-f' '-d' '--user' '0'") {
+          return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.startsWith("'pm' 'uninstall'")) {
+          return { stdout: "Success\n", stderr: "", exitCode: 0, truncated: false };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }),
+      close: closeSpy,
+    };
+
+    // Default debloat = dry-run (zero write commands)
+    const dryRunRes = await runCli(["debloat", "--json"], {
+      dataDir,
+      createTransport: () => transport,
+    });
+    expect(dryRunRes.exitCode).toBe(0);
+    const dryRunJson = JSON.parse(dryRunRes.stdout) as {
+      dryRun: boolean;
+      historyId: string | null;
+      planned: Array<{ packageName: string }>;
+      blocked: Array<{ packageName: string; reason: string }>;
+    };
+    expect(dryRunJson.dryRun).toBe(true);
+    expect(dryRunJson.historyId).toBeNull();
+    expect(dryRunJson.planned.map((p) => p.packageName)).toEqual(["com.oem.bloat"]);
+    expect(dryRunJson.blocked).toContainEqual(
+      expect.objectContaining({
+        packageName: "com.samsung.android.lool",
+        reason: "OEM_PROTECTED",
+      }),
+    );
+    expect(executedShellCmds.some((c) => c.includes("disable-user") || c.includes("uninstall"))).toBe(
+      false,
+    );
+
+    // Apply with --include-advanced --action uninstall --pkg repeatable
+    executedShellCmds.length = 0;
+    const applyRes = await runCli(
+      [
+        "debloat",
+        "--apply",
+        "--include-advanced",
+        "--action",
+        "uninstall",
+        "--pkg",
+        "com.oem.bloat",
+        "--pkg=com.oem.advanced",
+        "--json",
+      ],
+      {
+        dataDir,
+        createTransport: () => transport,
+      },
+    );
+    expect(applyRes.exitCode).toBe(0);
+    const applyJson = JSON.parse(applyRes.stdout) as {
+      dryRun: boolean;
+      historyId: string;
+      applied: Array<{ packageName: string }>;
+    };
+    expect(applyJson.dryRun).toBe(false);
+    expect(applyJson.historyId).toMatch(/^debloat_/);
+    expect(applyJson.applied.map((a) => a.packageName)).toEqual([
+      "com.oem.bloat",
+      "com.oem.advanced",
+    ]);
+
+    // Revert via palmo undo <historyId>
+    executedShellCmds.length = 0;
+    const undoRes = await runCli(["undo", applyJson.historyId, "--json"], {
+      dataDir,
+      createTransport: () => transport,
+    });
+    expect(undoRes.exitCode).toBe(0);
+    expect(JSON.parse(undoRes.stdout)).toMatchObject({
+      id: applyJson.historyId,
+      revertedCount: 2,
+    });
+    expect(executedShellCmds).toEqual([
+      "'cmd' 'package' 'install-existing' '--user' '0' 'com.oem.advanced'",
+      "'cmd' 'package' 'install-existing' '--user' '0' 'com.oem.bloat'",
+    ]);
+    expect(closeSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("rejects invalid argument combinations for apps, uad, and debloat commands", async () => {
+    const invalidInvocations: readonly (readonly string[])[] = [
+      ["apps", "--user", "--system", "--json"],
+      ["apps", "--apply", "--json"],
+      ["debloat", "--dry-run", "--apply", "--json"],
+      ["debloat", "--action", "purge", "--json"],
+      ["debloat", "--pkg", "--json"],
+      ["uad", "--json"],
+      ["uad", "unknown", "--json"],
+      ["uad", "sync", "-d", "PIX-001", "--json"],
+      ["install", "--json"],
+      ["launch", "--json"],
+      ["stop", "--json"],
+      ["open-url", "--json"],
+    ];
+
+    for (const args of invalidInvocations) {
+      const res = await runCli(args);
+      expect(res.exitCode).toBe(1);
+      expect(JSON.parse(res.stderr)).toMatchObject({
+        error: { code: "INVALID_ARGUMENTS", retryable: false },
+      });
+    }
+  });
+
+  it("runs palmo undo <id> in text and JSON modes against a temp dataDir", async () => {
+    const dataDir = createTempDataDir();
+    const store = new HistoryStore({ dataDir });
+    await store.save({
+      id: "op_cli_text",
+      createdAt: "2026-12-18T14:00:00.000Z",
+      serial: "PIX-001",
+      source: "debloat",
+      entries: [
+        { type: "package_disable", pkg: "com.example.demo", previousState: "enabled" },
+      ],
+    });
+    await store.save({
+      id: "op_cli_json",
+      createdAt: "2026-12-18T14:01:00.000Z",
+      serial: "SAM-002",
+      source: "profile:tablet",
+      entries: [
+        {
+          type: "setting_put",
+          namespace: "global",
+          key: "stay_on_while_plugged_in",
+          existed: false,
+          previousValue: null,
+        },
+      ],
+    });
+
+    const { transport, closeSpy } = makeFixtureTransport({
+      devices: [
+        { serial: "PIX-001", state: "device" },
+        { serial: "SAM-002", state: "device" },
+      ],
+    });
+
+    const textRes = await runCli(["undo", "op_cli_text", "-d", "PIX-001"], {
+      createTransport: () => transport,
+      dataDir,
+    });
+    expect(textRes.exitCode).toBe(0);
+    expect(textRes.stderr).toBe("");
+    expect(textRes.stdout).toContain("op_cli_text");
+    expect(textRes.stdout).toContain("1 reverted, 0 skipped");
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+
+    const jsonRes = await runCli(["undo", "op_cli_json", "--device=SAM-002", "--json"], {
+      createTransport: () => transport,
+      dataDir,
+    });
+    expect(jsonRes.exitCode).toBe(0);
+    expect(jsonRes.stderr).toBe("");
+    const parsed = JSON.parse(jsonRes.stdout) as {
+      id: string;
+      serial: string;
+      revertedCount: number;
+    };
+    expect(parsed.id).toBe("op_cli_json");
+    expect(parsed.serial).toBe("SAM-002");
+    expect(parsed.revertedCount).toBe(1);
+    expect(closeSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects missing undo id, traversal ids, and DEVICE_MISMATCH with structured JSON errors", async () => {
+    const dataDir = createTempDataDir();
+    const store = new HistoryStore({ dataDir });
+    await store.save({
+      id: "op_mismatch",
+      createdAt: "2026-12-18T14:00:00.000Z",
+      serial: "PIX-001",
+      source: "test",
+      entries: [],
+    });
+
+    const { transport, closeSpy } = makeFixtureTransport({
+      devices: [{ serial: "SAM-002", state: "device" }],
+    });
+
+    const missingId = await runCli(["undo", "--json"], {
+      createTransport: () => transport,
+      dataDir,
+    });
+    expect(missingId.exitCode).toBe(1);
+    expect(JSON.parse(missingId.stderr)).toMatchObject({
+      error: { code: "INVALID_ARGUMENTS", retryable: false },
+    });
+
+    const traversal = await runCli(["undo", "../evil", "--json"], {
+      createTransport: () => transport,
+      dataDir,
+    });
+    expect(traversal.exitCode).toBe(1);
+    expect(JSON.parse(traversal.stderr)).toMatchObject({
+      error: { code: "INVALID_HISTORY_ID", retryable: false },
+    });
+
+    const mismatch = await runCli(["undo", "op_mismatch", "--json"], {
+      createTransport: () => transport,
+      dataDir,
+    });
+    expect(mismatch.exitCode).toBe(1);
+    expect(JSON.parse(mismatch.stderr)).toMatchObject({
+      error: { code: "DEVICE_MISMATCH", retryable: false },
+    });
+    expect(closeSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("runs palmo apply [--dry-run], palmo verify (exit 1 drift -> exit 0 compliant), and palmo undo end-to-end", async () => {
+    const dataDir = createTempDataDir();
+    const profilePath = path.join(dataDir, "tablet.yaml");
+    writeFileSync(
+      profilePath,
+      [
+        "name: cli-tablet-test",
+        "guardMode: open",
+        "settings:",
+        "  global:",
+        '    stay_on_while_plugged_in: "7"',
+        '    window_animation_scale: "0"',
+        "  system:",
+        '    screen_off_timeout: "1800000"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const globalSettings = new Map<string, string>([["window_animation_scale", "1.0"]]);
+    const systemSettings = new Map<string, string>([["screen_off_timeout", "60000"]]);
+    const writeCommands: string[] = [];
+    const closeSpy = vi.fn(async () => undefined);
+
+    const transport: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "TAB-001", state: "device" as const }]),
+      getDeviceProps: vi.fn(async () => ({})),
+      enqueue: vi.fn(async (_serial, task) => task()),
+      close: closeSpy,
+      shell: vi.fn(async (_serial, command) => {
+        const cmd = Array.isArray(command) ? command.join(" ") : command;
+        if (cmd === "'settings' 'list' 'global'") {
+          return {
+            stdout: [...globalSettings.entries()].map(([k, v]) => `${k}=${v}`).join("\n") + "\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd === "'settings' 'list' 'system'") {
+          return {
+            stdout: [...systemSettings.entries()].map(([k, v]) => `${k}=${v}`).join("\n") + "\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        const getMatch = /^'settings' 'get' '(global|system)' '([^']+)'$/.exec(cmd);
+        if (getMatch !== null) {
+          const map = getMatch[1] === "global" ? globalSettings : systemSettings;
+          const val = map.get(getMatch[2]!);
+          return {
+            stdout: `${val ?? "null"}\n`,
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        const putMatch = /^'settings' 'put' '(global|system)' '([^']+)' '([^']*)'$/.exec(cmd);
+        if (putMatch !== null) {
+          writeCommands.push(cmd);
+          const map = putMatch[1] === "global" ? globalSettings : systemSettings;
+          map.set(putMatch[2]!, putMatch[3]!);
+          return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+        }
+        const delMatch = /^'settings' 'delete' '(global|system)' '([^']+)'$/.exec(cmd);
+        if (delMatch !== null) {
+          writeCommands.push(cmd);
+          const map = delMatch[1] === "global" ? globalSettings : systemSettings;
+          map.delete(delMatch[2]!);
+          return { stdout: "Deleted 1 rows\n", stderr: "", exitCode: 0, truncated: false };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }),
+    };
+
+    // Help mentions apply and verify
+    const helpRes = await runCli(["--help"]);
+    expect(helpRes.exitCode).toBe(0);
+    expect(helpRes.stdout).toContain("apply <file.yaml>");
+    expect(helpRes.stdout).toContain("verify <file.yaml>");
+
+    // 1. Verify before apply -> exitCode 1 (drift), JSON on stdout, empty stderr
+    const driftJson = await runCli(["verify", profilePath, "-d", "TAB-001", "--json"], {
+      createTransport: () => transport,
+      dataDir,
+    });
+    expect(driftJson.exitCode).toBe(1);
+    expect(driftJson.stderr).toBe("");
+    expect(JSON.parse(driftJson.stdout)).toMatchObject({
+      serial: "TAB-001",
+      profileName: "cli-tablet-test",
+      compliant: false,
+      driftCount: 3,
+    });
+
+    const driftText = await runCli(["verify", profilePath], {
+      createTransport: () => transport,
+      dataDir,
+    });
+    expect(driftText.exitCode).toBe(1);
+    expect(driftText.stderr).toBe("");
+    expect(driftText.stdout).toContain("DRIFT (3 drifts)");
+
+    // 2. Apply with --dry-run -> exitCode 0, zero writes, no historyId
+    const dryRunRes = await runCli(["apply", profilePath, "--dry-run", "--json"], {
+      createTransport: () => transport,
+      dataDir,
+    });
+    expect(dryRunRes.exitCode).toBe(0);
+    expect(dryRunRes.stderr).toBe("");
+    expect(JSON.parse(dryRunRes.stdout)).toMatchObject({
+      serial: "TAB-001",
+      profileName: "cli-tablet-test",
+      dryRun: true,
+      historyId: null,
+      applied: [],
+    });
+    expect(writeCommands).toEqual([]);
+
+    // 3. Apply real -> exitCode 0, applies 3 changes, returns historyId
+    const applyRes = await runCli(["apply", profilePath, "--device=TAB-001", "--json"], {
+      createTransport: () => transport,
+      dataDir,
+    });
+    expect(applyRes.exitCode).toBe(0);
+    expect(applyRes.stderr).toBe("");
+    const appliedJson = JSON.parse(applyRes.stdout) as {
+      dryRun: boolean;
+      historyId: string;
+      applied: unknown[];
+    };
+    expect(appliedJson.dryRun).toBe(false);
+    expect(appliedJson.applied).toHaveLength(3);
+    expect(appliedJson.historyId).toMatch(/^profile_/);
+
+    // 4. Verify after apply -> exitCode 0 (compliant)
+    const compliantRes = await runCli(["verify", profilePath, "--json"], {
+      createTransport: () => transport,
+      dataDir,
+    });
+    expect(compliantRes.exitCode).toBe(0);
+    expect(compliantRes.stderr).toBe("");
+    expect(JSON.parse(compliantRes.stdout)).toMatchObject({
+      compliant: true,
+      driftCount: 0,
+      drifts: [],
+    });
+
+    // 5. Second apply (text mode) -> idempotent, zero writes, already compliant
+    writeCommands.length = 0;
+    const secondApply = await runCli(["apply", profilePath], {
+      createTransport: () => transport,
+      dataDir,
+    });
+    expect(secondApply.exitCode).toBe(0);
+    expect(secondApply.stdout).toContain("already compliant");
+    expect(writeCommands).toEqual([]);
+
+    // 6. Undo via CLI reverts all 3 settings (deletes stay_on_while_plugged_in, restores others)
+    const undoRes = await runCli(["undo", appliedJson.historyId, "--json"], {
+      createTransport: () => transport,
+      dataDir,
+    });
+    expect(undoRes.exitCode).toBe(0);
+    expect(JSON.parse(undoRes.stdout)).toMatchObject({ revertedCount: 3 });
+    expect(globalSettings.has("stay_on_while_plugged_in")).toBe(false);
+    expect(globalSettings.get("window_animation_scale")).toBe("1.0");
+    expect(systemSettings.get("screen_off_timeout")).toBe("60000");
+    expect(closeSpy).toHaveBeenCalledTimes(7);
+  });
+
+  it("validates CLI errors for apply and verify without touching ADB on bad profile files", async () => {
+    const dataDir = createTempDataDir();
+    const invalidFile = path.join(dataDir, "invalid.yaml");
+    writeFileSync(invalidFile, "name: bad\nunknownKey: 1\n", "utf8");
+
+    const createTransportSpy = vi.fn(() => {
+      throw new Error("should not create transport when profile load fails");
+    });
+
+    const missingFile = await runCli(["apply", path.join(dataDir, "missing.yaml"), "--json"], {
+      createTransport: createTransportSpy,
+      dataDir,
+    });
+    expect(missingFile.exitCode).toBe(1);
+    expect(JSON.parse(missingFile.stderr)).toMatchObject({
+      error: { code: "PROFILE_NOT_FOUND", retryable: false },
+    });
+
+    const badSchema = await runCli(["verify", invalidFile, "--json"], {
+      createTransport: createTransportSpy,
+      dataDir,
+    });
+    expect(badSchema.exitCode).toBe(1);
+    expect(JSON.parse(badSchema.stderr)).toMatchObject({
+      error: { code: "INVALID_PROFILE", retryable: false },
+    });
+    expect(createTransportSpy).not.toHaveBeenCalled();
+
+    const invalidArgs: readonly (readonly string[])[] = [
+      ["apply", "--json"],
+      ["verify", "--json"],
+      ["verify", invalidFile, "--dry-run", "--json"],
+      ["apply", invalidFile, "--apply", "--json"],
+      ["apps", "--dry-run", "--json"],
+    ];
+
+    for (const args of invalidArgs) {
+      const res = await runCli(args);
+      expect(res.exitCode).toBe(1);
+      expect(JSON.parse(res.stderr)).toMatchObject({
+        error: { code: "INVALID_ARGUMENTS", retryable: false },
+      });
+    }
+  });
+});
+
+describe("CLI commands (snap, screenshot, act)", () => {
+  const SAFE_ACTIVITIES = `
+ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)
+Display #0 (activities from top to bottom):
+  RootTask #1: type=standard mode=fullscreen
+    * Task{123 #10 type=standard A=10123:com.example.notes}
+      mResumedActivity: ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}
+      * Hist #0: ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}
+        mVisibleRequested=true mVisible=true
+        state=RESUMED
+  KeyguardController:
+    mKeyguardShowing=false
+    mAodShowing=false
+`;
+
+  const SAFE_WINDOWS = `
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #0 Window{222 u0 com.example.notes/com.example.notes.MainActivity}:
+    mOwnerUid=10123 package=com.example.notes
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(fillxfill) fl=0x81810100}
+  mCurrentFocus=Window{222 u0 com.example.notes/com.example.notes.MainActivity}
+  mFocusedApp=ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}
+`;
+
+  const SECURE_WINDOWS = `
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #0 Window{222 u0 com.example.notes/com.example.notes.MainActivity}:
+    mOwnerUid=10123 package=com.example.notes
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(fillxfill) fl=FLAG_SECURE}
+  mCurrentFocus=Window{222 u0 com.example.notes/com.example.notes.MainActivity}
+  mFocusedApp=ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}
+`;
+
+  const SAMPLE_UI_XML = `<hierarchy rotation="0">
+    <node text="Sign in" resource-id="com.example.notes:id/login" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,200][500,320]" />
+    <node text="" resource-id="com.example.notes:id/search" class="android.widget.EditText" content-desc="Search" clickable="true" enabled="true" bounds="[40,40][800,140]" />
+  </hierarchy>`;
+
+  function makePng(width = 1080, height = 2400): Uint8Array {
+    const pixels = new Uint8Array(width * height * 4);
+    pixels.fill(0x80);
+    return encodePng(width, height, 4, pixels);
+  }
+
+  it("advertises snap, screenshot, act, and UI options in --help", async () => {
+    const helpRes = await runCli(["--help"]);
+    expect(helpRes.exitCode).toBe(0);
+    expect(helpRes.stdout).toContain("snap");
+    expect(helpRes.stdout).toContain("screenshot");
+    expect(helpRes.stdout).toContain("act");
+    expect(helpRes.stdout).toContain("--mode <strict|open>");
+    expect(helpRes.stdout).toContain("--driver <auto|adb|scrcpy>");
+    expect(helpRes.stdout).toContain("--lock-ui");
+    expect(helpRes.stdout).toContain("--allow-ui");
+    expect(helpRes.stdout).toContain("--expected-hash");
+    expect(helpRes.stdout).toContain("--then-snapshot");
+  });
+
+  it("runs palmo snap, screenshot (--out and --json base64), and act (--expected-hash --then-snapshot) with strict/open/lock flags", async () => {
+    const dir = createTempDataDir();
+    const outPng = path.join(dir, "capture.png");
+    const pngBytes = makePng();
+    const inputCmds: string[] = [];
+    const closeSpy = vi.fn(async () => undefined);
+
+    const transport: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "UI-001", state: "device" as const }]),
+      getDeviceProps: vi.fn(async () => ({})),
+      shell: vi.fn(async (_serial, command) => {
+        const cmd = Array.isArray(command) ? command.join(" ") : command;
+        if (cmd.includes("dumpsys activity activities")) {
+          return { stdout: SAFE_ACTIVITIES, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("dumpsys window windows")) {
+          return { stdout: SAFE_WINDOWS, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("'cat'")) {
+          return { stdout: SAMPLE_UI_XML, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("'input'")) {
+          inputCmds.push(cmd);
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }),
+      shellBinary: vi.fn(async () => ({
+        stdout: pngBytes,
+        stderr: "",
+        exitCode: 0,
+        truncated: false,
+      })),
+      enqueue: vi.fn(async (_serial, task) => task()),
+      close: closeSpy,
+    };
+
+    // 1. snap --lock-ui blocked in strict mode; --lock-ui --allow-ui succeeds
+    const lockedRes = await runCli(["snap", "--lock-ui", "--json"], {
+      createTransport: () => transport,
+    });
+    expect(lockedRes.exitCode).toBe(1);
+    expect(JSON.parse(lockedRes.stderr)).toMatchObject({
+      error: { code: "POLICY_BLOCKED", retryable: false },
+    });
+
+    const snapJsonRes = await runCli(["snap", "-d", "UI-001", "--lock-ui", "--allow-ui", "--json"], {
+      createTransport: () => transport,
+    });
+    expect(snapJsonRes.exitCode).toBe(0);
+    const snap = JSON.parse(snapJsonRes.stdout) as {
+      serial: string;
+      stateHash: string;
+      elementCount: number;
+      elements: Array<{ ref: string }>;
+    };
+    expect(snap.serial).toBe("UI-001");
+    expect(snap.elementCount).toBe(2);
+    expect(snap.elements.map((e) => e.ref)).toEqual(["e1", "e2"]);
+
+    const snapTextRes = await runCli(["snap", "--mode", "open"], {
+      createTransport: () => transport,
+    });
+    expect(snapTextRes.exitCode).toBe(0);
+    expect(snapTextRes.stdout).toContain(`hash=${snap.stateHash}`);
+    expect(snapTextRes.stdout).toContain("e1");
+
+    // 2. screenshot --out saves resized PNG without base64 in JSON; screenshot --json without --out includes resized base64
+    const shotFileRes = await runCli(["screenshot", "--out", outPng, "--json"], {
+      createTransport: () => transport,
+      dataDir: dir,
+      env: {},
+    });
+    expect(shotFileRes.exitCode).toBe(0);
+    const shotFileJson = JSON.parse(shotFileRes.stdout) as {
+      outputPath: string;
+      width: number;
+      height: number;
+      originalWidth: number;
+      originalHeight: number;
+      resized: boolean;
+      base64?: string;
+    };
+    expect(shotFileJson.outputPath).toBe(path.resolve(outPng));
+    expect(shotFileJson.resized).toBe(true);
+    expect(shotFileJson.originalWidth).toBe(1080);
+    expect(shotFileJson.originalHeight).toBe(2400);
+    expect(shotFileJson.width).toBe(576);
+    expect(shotFileJson.height).toBe(1280);
+    expect(shotFileJson.base64).toBeUndefined();
+    expect(existsSync(outPng)).toBe(true);
+    expect(parsePngDimensions(new Uint8Array(readFileSync(outPng)))).toEqual({
+      width: 576,
+      height: 1280,
+    });
+
+    const shotMemRes = await runCli(["screenshot", "--mode=open", "--json"], {
+      createTransport: () => transport,
+      dataDir: dir,
+      env: {},
+    });
+    expect(shotMemRes.exitCode).toBe(0);
+    const shotMemJson = JSON.parse(shotMemRes.stdout) as {
+      outputPath: string | null;
+      width: number;
+      height: number;
+      resized: boolean;
+      base64: string;
+    };
+    expect(shotMemJson.outputPath).toBeNull();
+    expect(shotMemJson.resized).toBe(true);
+    expect(shotMemJson.width).toBe(576);
+    expect(shotMemJson.height).toBe(1280);
+    expect(
+      parsePngDimensions(new Uint8Array(Buffer.from(shotMemJson.base64, "base64"))),
+    ).toEqual({ width: 576, height: 1280 });
+
+    // 3. act with matching --expected-hash and --then-snapshot succeeds
+    const actionsJson = JSON.stringify([
+      { type: "tap", ref: "e1" },
+      { type: "type", text: "hello world" },
+      { type: "key", key: "ENTER" },
+    ]);
+    const actRes = await runCli(
+      [
+        "act",
+        "--actions",
+        actionsJson,
+        "--expected-hash",
+        snap.stateHash,
+        "--then-snapshot",
+        "--json",
+      ],
+      { createTransport: () => transport, dataDir: dir, env: {} },
+    );
+    expect(actRes.exitCode).toBe(0);
+    const actJson = JSON.parse(actRes.stdout) as {
+      executedCount: number;
+      steps: Array<{ type: string; command?: string }>;
+      snapshot?: { stateHash: string };
+    };
+    expect(actJson.executedCount).toBe(3);
+    expect(actJson.snapshot?.stateHash).toBe(snap.stateHash);
+    expect(actJson.steps[1]?.command).toBe("'input' 'text' <redacted>");
+    expect(actRes.stdout).not.toContain("hello world");
+    expect(inputCmds).toEqual([
+      "'input' 'tap' '300' '260'",
+      "'input' 'text' 'hello%sworld'",
+      "'input' 'keyevent' 'ENTER'",
+    ]);
+
+    // 4. act with stale --expected-hash fails with STALE_UI_STATE
+    const staleRes = await runCli(
+      ["act", `--actions=${actionsJson}`, "--expected-hash=deadbeef00000000", "--json"],
+      { createTransport: () => transport, dataDir: dir, env: {} },
+    );
+    expect(staleRes.exitCode).toBe(1);
+    expect(JSON.parse(staleRes.stderr)).toMatchObject({
+      error: { code: "STALE_UI_STATE", retryable: true },
+    });
+    expect(closeSpy).toHaveBeenCalledTimes(7);
+
+    // 5. PALMO_FORCE_STRICT=1 blocks --mode open on snap, screenshot, and act while allowing strict mode
+    const forceEnv = { PALMO_FORCE_STRICT: "1" };
+    const forcedSnap = await runCli(["snap", "--mode", "open", "--json"], {
+      createTransport: () => transport,
+      dataDir: dir,
+      env: forceEnv,
+    });
+    expect(forcedSnap.exitCode).toBe(1);
+    expect(JSON.parse(forcedSnap.stderr)).toMatchObject({
+      error: { code: "POLICY_BLOCKED", retryable: false },
+    });
+    expect(forcedSnap.stderr).toContain("FORCE_STRICT_ENFORCED");
+
+    const forcedShot = await runCli(["screenshot", "--mode", "open", "--json"], {
+      createTransport: () => transport,
+      dataDir: dir,
+      env: forceEnv,
+    });
+    expect(forcedShot.exitCode).toBe(1);
+    expect(JSON.parse(forcedShot.stderr)).toMatchObject({
+      error: { code: "POLICY_BLOCKED", retryable: false },
+    });
+    expect(forcedShot.stderr).toContain("FORCE_STRICT_ENFORCED");
+
+    const forcedAct = await runCli(
+      ["act", "--mode", "open", "--actions", '[{"type":"key","key":"HOME"}]', "--json"],
+      { createTransport: () => transport, dataDir: dir, env: forceEnv },
+    );
+    expect(forcedAct.exitCode).toBe(1);
+    expect(JSON.parse(forcedAct.stderr)).toMatchObject({
+      error: { code: "POLICY_BLOCKED", retryable: false },
+    });
+    expect(forcedAct.stderr).toContain("FORCE_STRICT_ENFORCED");
+
+    const allowedStrictSnap = await runCli(["snap", "--mode", "strict", "--json"], {
+      createTransport: () => transport,
+      dataDir: dir,
+      env: forceEnv,
+    });
+    expect(allowedStrictSnap.exitCode).toBe(0);
+  });
+
+  it("blocks screenshot post-flight TOCTOU in CLI without creating output file and rejects invalid CLI UI flags before creating transport", async () => {
+    const dir = createTempDataDir();
+    const blockedPng = path.join(dir, "blocked-by-toctou.png");
+    let windowCalls = 0;
+
+    const toctouTransport: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "UI-001", state: "device" as const }]),
+      getDeviceProps: vi.fn(async () => ({})),
+      shell: vi.fn(async (_serial, command) => {
+        const cmd = Array.isArray(command) ? command.join(" ") : command;
+        if (cmd.includes("activities")) {
+          return { stdout: SAFE_ACTIVITIES, stderr: "", exitCode: 0, truncated: false };
+        }
+        windowCalls += 1;
+        return {
+          stdout: windowCalls === 1 ? SAFE_WINDOWS : SECURE_WINDOWS,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }),
+      shellBinary: vi.fn(async () => ({
+        stdout: makePng(),
+        stderr: "",
+        exitCode: 0,
+        truncated: false,
+      })),
+      enqueue: vi.fn(async (_serial, task) => task()),
+    };
+
+    const toctouRes = await runCli(["screenshot", `--out=${blockedPng}`, "--json"], {
+      createTransport: () => toctouTransport,
+      dataDir: dir,
+      env: {},
+    });
+    expect(toctouRes.exitCode).toBe(1);
+    expect(JSON.parse(toctouRes.stderr)).toMatchObject({
+      error: { code: "POLICY_BLOCKED", retryable: false },
+    });
+    expect(existsSync(blockedPng)).toBe(false);
+
+    const createTransportSpy = vi.fn(() => {
+      throw new Error("should not touch transport on invalid UI CLI arguments");
+    });
+
+    const invalidUiArgs: readonly (readonly string[])[] = [
+      ["act", "--json"],
+      ["act", "--actions", "{bad-json", "--json"],
+      ["act", "--actions", "[]", "--json"],
+      ["act", "--actions", '[{"type":"tap"}]', "--json"],
+      ["snap", "--mode", "invalid", "--json"],
+      ["snap", "--out", "a.png", "--json"],
+      ["snap", "--actions", "[]", "--json"],
+      ["info", "--mode", "open", "--json"],
+      ["info", "--lock-ui", "--json"],
+      ["screenshot", "--then-snapshot", "--json"],
+    ];
+
+    for (const args of invalidUiArgs) {
+      const res = await runCli(args, { createTransport: createTransportSpy });
+      expect(res.exitCode).toBe(1);
+      expect(JSON.parse(res.stderr)).toMatchObject({
+        error: { code: "INVALID_ARGUMENTS", retryable: false },
+      });
+    }
+    expect(createTransportSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("CLI mcp subcommand", () => {
+  it("delegates palmo mcp to runMcpServer with injected deps and keeps stdout/stderr silent", async () => {
+    const dir = createTempDataDir();
+    const { transport } = makeFixtureTransport({});
+    const createTransport = vi.fn(() => transport);
+    const fetchImpl = vi.fn<typeof fetch>();
+    const env: NodeJS.ProcessEnv = { PALMO_DATA_DIR: dir };
+    const runMcpServer = vi.fn(async () => undefined);
+
+    const res = await runCli(["mcp"], {
+      createTransport,
+      dataDir: dir,
+      env,
+      fetchImpl,
+      runMcpServer,
+    });
+
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toBe("");
+    expect(runMcpServer).toHaveBeenCalledTimes(1);
+    expect(runMcpServer).toHaveBeenCalledWith({
+      createTransport,
+      dataDir: dir,
+      env,
+      fetchImpl,
+    });
+  });
+
+  it("rejects incompatible flags on palmo mcp and surfaces runner failures on stderr", async () => {
+    const runMcpServer = vi.fn(async () => undefined);
+
+    const withDevice = await runCli(["mcp", "--device", "PIX-001"], { runMcpServer });
+    expect(withDevice.exitCode).toBe(1);
+    expect(withDevice.stdout).toBe("");
+    expect(withDevice.stderr).toContain("INVALID_ARGUMENTS");
+
+    const withJson = await runCli(["mcp", "--json"], { runMcpServer });
+    expect(withJson.exitCode).toBe(1);
+    expect(withJson.stdout).toBe("");
+    expect(JSON.parse(withJson.stderr)).toMatchObject({
+      error: { code: "INVALID_ARGUMENTS", retryable: false },
+    });
+
+    const withExtraArg = await runCli(["mcp", "extra"], { runMcpServer });
+    expect(withExtraArg.exitCode).toBe(1);
+    expect(withExtraArg.stdout).toBe("");
+    expect(withExtraArg.stderr).toContain("INVALID_ARGUMENTS");
+
+    expect(runMcpServer).not.toHaveBeenCalled();
+
+    const failingRunner = vi.fn(async () => {
+      throw new PalmoError({
+        code: "MCP_START_FAILED",
+        message: "Failed to start stdio transport.",
+        retryable: false,
+      });
+    });
+
+    const failed = await runCli(["mcp"], { runMcpServer: failingRunner });
+    expect(failed.exitCode).toBe(1);
+    expect(failed.stdout).toBe("");
+    expect(failed.stderr).toContain("MCP_START_FAILED");
+
+    const help = await runCli(["mcp", "--help"], { runMcpServer });
+    expect(help.exitCode).toBe(0);
+    expect(help.stdout).toContain("mcp");
+    expect(help.stdout).toContain("stdio-only MCP server");
+  });
+});
+
+describe("CLI --driver flag for act and screenshot (scrcpy fast-path & cleanup)", () => {
+  it("routes act and screenshot through scrcpy when --driver scrcpy is set and always closes scrcpyManager", async () => {
+    const pngBytes = encodePng(32, 16, 4, new Uint8Array(32 * 16 * 4).fill(0x77));
+    const tapSpy = vi.fn(async () => undefined);
+    const frameSpy = vi.fn(async () => pngBytes);
+    const sessionCloseSpy = vi.fn(async () => undefined);
+    const transportCloseSpy = vi.fn(async () => undefined);
+
+    const transport: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "FAST-CLI", state: "device" as const }]),
+      getDeviceProps: vi.fn(async () => ({})),
+      shell: vi.fn(async (_serial, command) => {
+        const cmd = Array.isArray(command) ? command.join(" ") : command;
+        if (cmd.includes("dumpsys activity activities")) {
+          return {
+            stdout:
+              "ACTIVITY MANAGER ACTIVITIES\n  mResumedActivity: ActivityRecord{a u0 com.example.app/.Main t1}\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.includes("dumpsys window windows")) {
+          return {
+            stdout:
+              "WINDOW MANAGER WINDOWS\n  Window #0 Window{1 u0 com.example.app/com.example.app.Main}:\n    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true\n    mAttrs={(0,0)(fillxfill) fl=0x1}\n  mCurrentFocus=Window{1 u0 com.example.app/com.example.app.Main}\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }),
+      enqueue: vi.fn(async (_serial, task) => task()),
+      close: transportCloseSpy,
+    };
+
+    const makeManager = () =>
+      new ScrcpySessionManager({
+        dataDir: createTempDataDir(),
+        env: {},
+        sessionFactory: async (opts) =>
+          ({
+            serial: opts.serial,
+            isOpen: true,
+            tap: tapSpy,
+            swipe: async () => undefined,
+            type: async () => undefined,
+            key: async () => undefined,
+            captureFramePng: frameSpy,
+            close: sessionCloseSpy,
+          }) satisfies FastUiSession,
+      });
+
+    const actRes = await runCli(
+      ["act", "--driver", "scrcpy", "--actions", '[{"type":"tap","x":10,"y":20}]', "--json"],
+      {
+        createTransport: () => transport,
+        createScrcpyManager: makeManager,
+      },
+    );
+    expect(actRes.exitCode).toBe(0);
+    expect(JSON.parse(actRes.stdout)).toMatchObject({
+      serial: "FAST-CLI",
+      driver: "scrcpy",
+      executedCount: 1,
+    });
+    expect(tapSpy).toHaveBeenCalledWith(10, 20);
+    expect(sessionCloseSpy).toHaveBeenCalledTimes(1);
+    expect(transportCloseSpy).toHaveBeenCalledTimes(1);
+
+    const shotRes = await runCli(["screenshot", "--driver=scrcpy", "--json"], {
+      createTransport: () => transport,
+      createScrcpyManager: makeManager,
+    });
+    expect(shotRes.exitCode).toBe(0);
+    expect(JSON.parse(shotRes.stdout)).toMatchObject({
+      serial: "FAST-CLI",
+      driver: "scrcpy",
+      width: 32,
+      height: 16,
+    });
+    expect(frameSpy).toHaveBeenCalledTimes(1);
+    expect(sessionCloseSpy).toHaveBeenCalledTimes(2);
+    expect(transportCloseSpy).toHaveBeenCalledTimes(2);
+
+    // Explicit --driver scrcpy fails with SCRCPY_UNAVAILABLE when unconfigured
+    const emptyDataDir = createTempDataDir();
+    const missingServerRes = await runCli(
+      ["act", "--driver", "scrcpy", "--actions", '[{"type":"tap","x":1,"y":2}]', "--json"],
+      {
+        createTransport: () => transport,
+        dataDir: emptyDataDir,
+        env: {},
+      },
+    );
+    expect(missingServerRes.exitCode).toBe(1);
+    expect(JSON.parse(missingServerRes.stderr)).toMatchObject({
+      error: { code: "SCRCPY_UNAVAILABLE", retryable: false },
+    });
+  });
+
+  it("rejects invalid or misplaced --driver options before creating transport or scrcpyManager", async () => {
+    const createTransport = vi.fn(() => {
+      throw new Error("should not create transport");
+    });
+    const createScrcpyManager = vi.fn(() => {
+      throw new Error("should not create scrcpyManager");
+    });
+
+    const badInvocations: readonly (readonly string[])[] = [
+      ["act", "--driver", "bogus", "--actions", '[{"type":"tap","x":1,"y":2}]', "--json"],
+      ["act", "--driver=adb", "--driver=scrcpy", "--actions", '[{"type":"tap","x":1,"y":2}]', "--json"],
+      ["snap", "--driver", "scrcpy", "--json"],
+      ["devices", "--driver", "auto", "--json"],
+      ["mcp", "--driver", "scrcpy"],
+    ];
+
+    for (const args of badInvocations) {
+      const res = await runCli(args, { createTransport, createScrcpyManager });
+      expect(res.exitCode).toBe(1);
+      expect(res.stderr).toContain("INVALID_ARGUMENTS");
+    }
+
+    expect(createTransport).not.toHaveBeenCalled();
+    expect(createScrcpyManager).not.toHaveBeenCalled();
+  });
+});
+
+describe("CLI scrcpy sync command", () => {
+  it("advertises scrcpy sync and --force in --help", async () => {
+    const helpRes = await runCli(["--help"]);
+    expect(helpRes.exitCode).toBe(0);
+    expect(helpRes.stdout).toContain("scrcpy sync");
+    expect(helpRes.stdout).toContain("--force");
+  });
+
+  it("downloads verified scrcpy-server via palmo scrcpy sync --json, skips on repeat, supports --force, and rejects checksum mismatch", async () => {
+    const dataDir = createTempDataDir();
+    const payload = Buffer.from("mock-scrcpy-server-v3.3.4-cli-binary");
+    const expectedSha256 = createHash("sha256").update(payload).digest("hex");
+    const createTransport = vi.fn(() => {
+      throw new Error("scrcpy sync must not touch ADB transport");
+    });
+
+    const fetchImpl = vi.fn<typeof fetch>(async (url) => {
+      expect(String(url)).toBe(SCRCPY_SERVER_URL);
+      return new Response(payload, {
+        status: 200,
+        headers: { "content-length": String(payload.byteLength) },
+      });
+    });
+
+    // 1. First sync via --json downloads and writes to <dataDir>/bin/scrcpy-server-v3.3.4
+    const first = await runCli(["scrcpy", "sync", "--json"], {
+      dataDir,
+      env: {},
+      fetchImpl,
+      scrcpyExpectedSha256: expectedSha256,
+      createTransport,
+    });
+    expect(first.exitCode).toBe(0);
+    expect(first.stderr).toBe("");
+    const firstJson = JSON.parse(first.stdout) as {
+      path: string;
+      url: string;
+      version: string;
+      sha256: string;
+      sizeBytes: number;
+      alreadyUpToDate: boolean;
+    };
+    const expectedPath = resolveScrcpyServerCachePath(dataDir);
+    expect(firstJson).toMatchObject({
+      path: expectedPath,
+      url: SCRCPY_SERVER_URL,
+      version: "3.3.4",
+      sha256: expectedSha256,
+      sizeBytes: payload.byteLength,
+      alreadyUpToDate: false,
+    });
+    expect(existsSync(expectedPath)).toBe(true);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    // 2. Second sync (human text) is idempotent and does not call fetch
+    const second = await runCli(["scrcpy", "sync"], {
+      dataDir,
+      env: {},
+      fetchImpl,
+      scrcpyExpectedSha256: expectedSha256,
+      createTransport,
+    });
+    expect(second.exitCode).toBe(0);
+    expect(second.stdout).toContain("already up to date");
+    expect(second.stdout).toContain(expectedPath);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    // 3. --force re-downloads
+    const forced = await runCli(["scrcpy", "sync", "--force", "--json"], {
+      dataDir,
+      env: {},
+      fetchImpl,
+      scrcpyExpectedSha256: expectedSha256,
+      createTransport,
+    });
+    expect(forced.exitCode).toBe(0);
+    expect(JSON.parse(forced.stdout)).toMatchObject({
+      alreadyUpToDate: false,
+      sha256: expectedSha256,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+
+    // 4. Without test checksum override, default pinned official SHA-256 rejects mock bytes and writes nothing
+    const cleanDir = createTempDataDir();
+    const mismatched = await runCli(["scrcpy", "sync", "--json"], {
+      dataDir: cleanDir,
+      env: {},
+      fetchImpl,
+      createTransport,
+    });
+    expect(mismatched.exitCode).toBe(1);
+    expect(JSON.parse(mismatched.stderr)).toMatchObject({
+      error: { code: "SCRCPY_CHECKSUM_MISMATCH", retryable: false },
+    });
+    expect(existsSync(resolveScrcpyServerCachePath(cleanDir))).toBe(false);
+    expect(createTransport).not.toHaveBeenCalled();
+  });
+
+  it("rejects invalid palmo scrcpy invocations before touching fetch or transport", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => {
+      throw new Error("should not call fetch");
+    });
+    const createTransport = vi.fn(() => {
+      throw new Error("should not create transport");
+    });
+
+    const badArgs: readonly (readonly string[])[] = [
+      ["scrcpy", "--json"],
+      ["scrcpy", "status", "--json"],
+      ["scrcpy", "sync", "--device", "PIX-001", "--json"],
+      ["scrcpy", "sync", "extra", "--json"],
+      ["devices", "--force", "--json"],
+      ["uad", "sync", "--force", "--json"],
+    ];
+
+    for (const args of badArgs) {
+      const res = await runCli(args, { fetchImpl, createTransport });
+      expect(res.exitCode).toBe(1);
+      expect(JSON.parse(res.stderr)).toMatchObject({
+        error: { code: "INVALID_ARGUMENTS", retryable: false },
+      });
+    }
+
+    const helpRes = await runCli(["scrcpy", "sync", "--help"], {
+      fetchImpl,
+      createTransport,
+    });
+    expect(helpRes.exitCode).toBe(0);
+    expect(helpRes.stdout).toContain("scrcpy sync");
+
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(createTransport).not.toHaveBeenCalled();
+  });
+});

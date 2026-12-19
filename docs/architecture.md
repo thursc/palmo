@@ -1,0 +1,123 @@
+# Architecture
+
+Palmo is structured as a thin-adapter TypeScript application (Node.js `>= 24` LTS, Strict ESM) with all domain logic isolated under `src/core/`.
+
+## Layer Overview
+
+```text
+src/
+├── core/
+│   ├── types.ts              # PalmoError ({ code, message, retryable })
+│   ├── paths.ts              # PALMO_DATA_DIR, scrcpy cache path, bundled policy paths
+│   ├── adb/
+│   │   ├── escape.ts         # Package/key/URL validation and POSIX shell escaping
+│   │   └── transport.ts      # AdbTransport, TangoAdbTransport (:5037), SerialQueue
+│   ├── guard/
+│   │   └── guard.ts          # Fail-closed strict/open UI guard, UiWindowContext, OEM protection
+│   ├── history/
+│   │   └── history.ts        # HistoryStore (PALMO_DATA_DIR/history/<id>.json) & reverse undo
+│   ├── diag/
+│   │   └── diagnostics.ts    # Enriched device listing, info, and structured diagnostics
+│   ├── apps/
+│   │   ├── uad.ts            # External UAD-ng catalog sync/load (zod-validated, outside Git)
+│   │   ├── apps.ts           # listApps (--user 0), installApp, launchApp, stopApp, openUrl
+│   │   └── debloat.ts        # Safe UAD-ng debloat planner/executor with anti-bootloop & undo
+│   ├── profiles/
+│   │   └── profiles.ts       # Strict YAML ProfileSchema, loadProfile, applyProfile, verifyProfile
+│   └── ui/
+│       ├── snapshot.ts       # Compact XML UI pruner (e1..eN + stateHash) + TOCTOU guard
+│       ├── scrcpy.ts         # Optional scrcpy v3 fast-path, pinned SHA-256 sync, ffmpeg decoder
+│       ├── screenshot.ts     # On-demand PNG capture (scrcpy+ffmpeg or screencap) + native zlib resize
+│       └── actions.ts        # Batched UI actions, expectedStateHash, UiWindowContext & ref checks
+├── cli/
+│   └── index.ts              # Thin CLI adapter ("palmo")
+└── mcp/
+    ├── server.ts             # Thin MCP server registering exactly 9 tools
+    └── index.ts              # stdio-only entrypoint ("palmo mcp")
+```
+
+Static policy lists live in `policies/` (`sensitive-apps.yaml` and `oem-protected.yaml`). Example device profiles live in `profiles/examples/`, while personal profiles belong in `profiles/local/` (gitignored).
+
+---
+
+## ADB Transport & Command Hygiene
+
+- **Protocol:** `TangoAdbTransport` uses `@yume-chan/adb` and `@yume-chan/adb-server-node-tcp` (MIT) to talk over TCP to the official local Google ADB server (`127.0.0.1:5037`). This eliminates repeated `adb` process spawns and works identically on Windows, Linux, and macOS without native compilation.
+- **Bootstrap:** if `127.0.0.1:5037` is not running, Palmo attempts to start `PALMO_ADB_PATH` (or `adb` on `PATH`) and returns a structured `PalmoError` if unavailable.
+- **Concurrency & Bounds:** mutating operations targeting the same device serial are serialized through an in-process `SerialQueue`. Shell invocations enforce timeouts and bounded output (`maxOutputBytes`). Binary streams (`screencap`) use `shellBinary` to avoid CRLF corruption, and APK installation transfers via ADB sync with temporary file cleanup in `finally`.
+- **Validation & Escaping:** `src/core/adb/escape.ts` enforces strict package name, `settings` namespace/key, and `http://`/`https://` URL validation (rejecting `tel:`, `sms:`, `ussd:`, and `intent://`) and applies POSIX single-quote escaping (`escapePosixArg`, `buildShellCommand`) to all shell arguments.
+
+---
+
+## Privacy Guard (`strict` / `open`) & `UiWindowContext`
+
+- **`strict` mode (default):** fail-closed protection for personal devices. Before and after UI reads/captures, `assertUiAllowed` inspects `dumpsys activity activities` and `dumpsys window windows` to block execution with `POLICY_BLOCKED` whenever:
+  - A foreground or visible app matches `policies/sensitive-apps.yaml` (banking, wallets, 2FA authenticators, password managers).
+  - Any visible window sets `FLAG_SECURE`.
+  - The lock screen is active (`KEYGUARD_ACTIVE`).
+  - The notification shade is expanded (`NOTIFICATION_SHADE_ACTIVE`: `mCurrentFocus` targeting `NotificationShade`/`StatusBarExpanded` or a visible `NotificationShade` / `ty=NOTIFICATION_SHADE` window, while ignoring hidden closed shade entries on Android 12–16).
+  - `lockUiByDefault` is enabled without explicit `--allow-ui` / `allowUi: true`.
+  - System dumpsys output is malformed or cannot be reliably parsed (fail-closed).
+- Reading notifications and clipboard is prohibited in `strict` mode (`assertPrivacySafeCommand`), and `runUiActions` refuses `NOTIFICATION` / `KEYCODE_NOTIFICATION` / `83` key events (including trimmed/case-insensitive notification key variants) in `strict` mode to prevent key-triggered shade expansion (arbitrary swipe gestures are not blocked by key filtering, but `NOTIFICATION_SHADE_ACTIVE` blocks subsequent UI operations as soon as the shade opens).
+- **`open` mode & `PALMO_FORCE_STRICT`:** `open` allows unrestricted UI control on dedicated test, kiosk, or automation devices without personal accounts. When `PALMO_FORCE_STRICT=1` (or `true`) is set in the host process environment or an explicit `env`, `checkUiAccess` unconditionally rejects `mode: "open"` with `FORCE_STRICT_ENFORCED` (`POLICY_BLOCKED`) even if a caller passes an empty `env`.
+- **`UiWindowContext`:** reuses the already-fetched dumpsys state to snapshot visible activities, `mFocusedApp`, `mCurrentFocus` (including window token), and visible non-IME windows. Only legitimate input method windows (`ty=INPUT_METHOD` outside `InsetsFrameProvider`) are excluded from mid-batch drift comparisons—never from security checks.
+
+---
+
+## External UAD-ng Catalog, Anti-Bootloop & Debloat
+
+- **License boundary:** Palmo is MIT-licensed and does not embed GPLv3 datasets. `palmo uad sync` fetches `uad_lists.json` on demand from Universal Android Debloater Next Generation into `PALMO_DATA_DIR/cache/uad_lists.json`, validating structure with `zod` and writing atomically.
+- **Anti-bootloop gates:** packages classified as `Unsafe` in UAD-ng and critical OEM/AOSP packages listed in `policies/oem-protected.yaml` (supporting exact matches and trailing prefix wildcards across `samsung`, `xiaomi`, `google`, `motorola`, and `oplus` for OnePlus/OPPO/Realme) are unconditionally blocked in both `debloat` and `apply`.
+- **Safe default scoping:**
+  - `listApps` defaults to primary user `--user 0` to avoid `SecurityException` on devices with isolated work/Knox profiles.
+  - Automatic `debloat` (when no explicit package list is supplied) evaluates only system packages (`pm list packages -f -s --user 0`), covering factory apps updated via Play Store while never touching user-installed apps.
+  - Only the `Recommended` tier is selected by default (`--include-advanced` opts into `Advanced`), and `--dry-run` is the default action.
+  - `uninstall` (`pm uninstall -k --user 0`) is permitted only for APKs confirmed to reside on a system partition so `cmd package install-existing` can always restore them.
+
+---
+
+## Declarative Profiles & Reversible History
+
+- **Schema (`ProfileSchema`):** strict `zod` validation of YAML files specifying `name`, `guardMode`, optional `lockUiByDefault`, `packages` (`disable`, `uninstallSystem`), `settings` (`system`, `secure`, `global`), `appops`, and `standbyBuckets`. `guardMode` and `lockUiByDefault` are declarative metadata only: `applyProfile` does **not** persist guard or UI-lock settings for subsequent invocations — callers must pass `--mode` (`guardMode`) and `--lock-ui` (`lockUiByDefault`) explicitly per CLI or MCP UI call.
+- **Execution:** `verifyProfile` performs read-only compliance checks; `applyProfile` supports `--dry-run` and idempotent delta execution (mutating only drifted items) under the same anti-bootloop and UAD `Unsafe` gates.
+- **`HistoryStore` & `undoHistory`:** before mutating a device, `runDebloat` persists JSON history incrementally in `PALMO_DATA_DIR/history/<id>.json` immediately before each package mutation (`[...confirmedOrUncertain, nextEntry]`, never writing unstarted packages) and preserves uncertain/contradictory outcomes (timeouts, truncated output, or positive `stdout` confirmation paired with a non-zero exit code/`stderr`), reconciling out proven no-effect failures or removing the file when zero entries remain; `applyProfile` persists pre-mutation history before applying profile changes and reconciles on partial/uncertain failures. `undo <id>` reverts recorded operations in exact reverse order: `pm enable`, `cmd package install-existing`, restoring prior `settings` values (or deleting keys that were originally absent), restoring exact prior `appops` modes without running a broad `appops reset`, and restoring standby buckets.
+
+---
+
+## UI Automation & `scrcpy` v3 Fast-Path
+
+### Snapshot & Action Batching
+- `captureUiSnapshot` parses `uiautomator` XML into a compact list of actionable elements (`e1..eN`) with bounds and a deterministic `stateHash`, guarded by pre- and post-flight `strict` checks against TOCTOU races.
+- `runUiActions` validates `expectedStateHash` before step 1 (aborting with `STALE_UI_STATE` and zero executed steps on mismatch).
+- During multi-step batches, legitimate same-screen updates (such as typing digits or opening the keyboard) do not trigger false positives:
+  - In `strict` mode, `UiWindowContext` catches unexpected app switches, Activity transitions, focus changes, or non-IME popups without running redundant `uiautomator dump` calls between coordinate or key steps.
+  - Subsequent steps targeting a `ref` (`e1..eN`) after a mutation, `wait`, or driver reconnect re-capture the XML tree, check screen rotation, and require a single unambiguous compatible match (`class`, `resourceId`, `editable`, `clickable`, `enabled`, non-editable text/desc, and position/dimension tolerances).
+
+### `scrcpy` v3 Fast-Path & Screenshots
+- `@yume-chan/adb-scrcpy` + `@yume-chan/scrcpy` v3.x provide an optional binary control session (`< 50 ms` per input action on a warm session) managed by `ScrcpySessionManager`.
+- `palmo scrcpy sync [--force]` explicitly downloads official `scrcpy-server-v3.3.4` (`Genymobile/scrcpy`, Apache-2.0) over `https://` with a streaming byte limit, verifies the pinned SHA-256 hash before touching disk, and atomically writes `PALMO_DATA_DIR/bin/scrcpy-server-v3.3.4`. No implicit download ever happens during `act` or `screenshot`.
+- Binary resolution order in `resolveScrcpyServerPath`:
+  1. Explicit `serverPath` option passed via API.
+  2. Non-empty `PALMO_SCRCPY_SERVER_PATH` environment variable.
+  3. Auto-detected regular file at `PALMO_DATA_DIR/bin/scrcpy-server-v3.3.4`.
+- `captureScreenshot` uses `scrcpy` + `ffmpeg` (`PALMO_FFMPEG_PATH` or `ffmpeg` on `PATH`) when configured under `driver: "auto" | "scrcpy"`, or falls back cleanly to ADB `screencap` (`shellBinary`). Pre- and post-flight `strict` guard checks run before decoding or saving, and PNG resizing runs proportionally in-process using native `node:zlib` (never upscaling).
+
+---
+
+## MCP Server Contract (`stdio`-only)
+
+`src/mcp/server.ts` registers exactly **9 tools** over JSON-RPC `stdio` (zero HTTP server), returning consistent `{ code, message, retryable }` errors on failure and native `image/png` blocks for `ui_snapshot` in `screenshot` mode:
+
+| Tool | CLI Equivalent | Role |
+| :--- | :--- | :--- |
+| `device_list` | `palmo devices` | List connected devices |
+| `device_info` | `palmo info` | Device summary |
+| `device_diag` | `palmo diag` | Battery, wakelocks, RAM, and storage diagnostics |
+| `app_manage` | `palmo apps` / `install` / `launch` / `stop` / `open-url` | App lifecycle and safe URL opening |
+| `debloat` | `palmo uad sync` / `palmo debloat` | UAD-ng catalog sync, dry-run, and safe debloat |
+| `profile_apply` | `palmo apply` / `palmo verify` | Dry-run, idempotent apply, and compliance check |
+| `undo` | `palmo undo <id>` | Reverse recorded changes by history ID |
+| `ui_snapshot` | `palmo snap` / `palmo screenshot` | Compact UI tree (`e1..eN`) or on-demand PNG |
+| `ui_act` | `palmo act` | Batched UI input with drift and guard checks |
+
+On shutdown, the MCP server drains and closes active `ScrcpySessionManager` sessions and the ADB transport cleanly.

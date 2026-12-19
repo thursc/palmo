@@ -1,0 +1,1063 @@
+import { z } from "zod";
+
+import { buildShellCommand, escapePosixArg } from "../adb/escape.js";
+import {
+  resolveDevice,
+  type AdbTransport,
+  type ShellExecOptions,
+  type ShellExecResult,
+} from "../adb/transport.js";
+import {
+  areUiWindowContextsEquivalent,
+  assertUiAllowed,
+  type UiWindowContext,
+} from "../guard/guard.js";
+import { PalmoError } from "../types.js";
+import {
+  DEFAULT_SWIPE_DURATION_MS,
+  isUiDriver,
+  type FastUiSession,
+  type ScrcpySessionManager,
+  type UiDriver,
+} from "./scrcpy.js";
+import {
+  captureUiSnapshotInQueue,
+  captureUiSnapshotWithContextInQueue,
+  resolveUiAccessOptions,
+  type CaptureUiSnapshotOptions,
+  type UiElement,
+  type UiGuardOptions,
+  type UiSnapshot,
+} from "./snapshot.js";
+
+const UI_REF_RE = /^e[1-9]\d*$/;
+const ANDROID_KEY_NAME_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
+const ANDROID_KEY_DIGITS_RE = /^\d+$/;
+const MAX_BATCH_ACTIONS = 50;
+const MAX_COORD = 100_000;
+const MAX_WAIT_MS = 10_000;
+const MAX_SWIPE_DURATION_MS = 10_000;
+const MAX_TYPE_LENGTH = 1_000;
+const INPUT_FAILURE_RE =
+  /^(?:Error|Exception|SecurityException|java\.lang\.[A-Za-z0-9_$.]+):/im;
+const BLOCKED_STRICT_KEYS: ReadonlySet<string> = new Set([
+  "NOTIFICATION",
+  "KEYCODE_NOTIFICATION",
+  "83",
+]);
+
+function isBlockedStrictKey(normalizedKey: string): boolean {
+  return BLOCKED_STRICT_KEYS.has(normalizedKey);
+}
+
+function normalizeNotificationKeyVariant(raw: string): string | null {
+  if (/[\r\n\0]/.test(raw)) {
+    return null;
+  }
+  const trimmedUpper = raw.trim().toUpperCase();
+  if (trimmedUpper === "NOTIFICATION") {
+    return "NOTIFICATION";
+  }
+  if (trimmedUpper === "KEYCODE_NOTIFICATION") {
+    return "KEYCODE_NOTIFICATION";
+  }
+  if (ANDROID_KEY_DIGITS_RE.test(trimmedUpper)) {
+    const parsed = Number.parseInt(trimmedUpper, 10);
+    if (parsed === 83) {
+      return "83";
+    }
+  }
+  return null;
+}
+
+function hasDisallowedTypeChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || code === 0x2028 || code === 0x2029) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const AndroidKeySchema = z
+  .union([z.string(), z.number().int().min(0).max(999)])
+  .transform((value, ctx): string => {
+    if (typeof value === "number") {
+      return String(value);
+    }
+    const normalizedNotification = normalizeNotificationKeyVariant(value);
+    if (normalizedNotification !== null) {
+      return normalizedNotification;
+    }
+    if (value.length === 0 || value.trim() !== value) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Keycode must be non-empty without leading or trailing whitespace.",
+      });
+      return z.NEVER;
+    }
+    if (ANDROID_KEY_DIGITS_RE.test(value)) {
+      const parsed = Number.parseInt(value, 10);
+      if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 999) {
+        ctx.addIssue({
+          code: "custom",
+          message: `Numeric keycode "${value}" must be an integer between 0 and 999.`,
+        });
+        return z.NEVER;
+      }
+      return String(parsed);
+    }
+    if (!ANDROID_KEY_NAME_RE.test(value)) {
+      ctx.addIssue({
+        code: "custom",
+        message: `Invalid Android keycode "${value}". Expected uppercase keycode (e.g. KEYCODE_BACK, ENTER) or integer 0..999.`,
+      });
+      return z.NEVER;
+    }
+    return value;
+  });
+
+const TapActionSchema = z
+  .object({
+    type: z.literal("tap"),
+    ref: z.string().regex(UI_REF_RE, 'Element ref must match "e1", "e2", ...').optional(),
+    x: z.number().int().min(0).max(MAX_COORD).optional(),
+    y: z.number().int().min(0).max(MAX_COORD).optional(),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    const hasRef = val.ref !== undefined;
+    const hasX = val.x !== undefined;
+    const hasY = val.y !== undefined;
+
+    if (hasRef && (hasX || hasY)) {
+      ctx.addIssue({
+        code: "custom",
+        message: 'Action "tap" cannot specify both "ref" and coordinates ("x", "y").',
+      });
+      return;
+    }
+
+    if (!hasRef && !(hasX && hasY)) {
+      ctx.addIssue({
+        code: "custom",
+        message:
+          'Action "tap" requires either "ref" or both integer coordinates "x" and "y" (>= 0).',
+      });
+    }
+  });
+
+const TypeActionSchema = z
+  .object({
+    type: z.literal("type"),
+    text: z
+      .string()
+      .min(1, 'Action "type" requires non-empty text.')
+      .max(MAX_TYPE_LENGTH, `Action "type" text must be at most ${MAX_TYPE_LENGTH} characters.`)
+      .refine(
+        (value) => !hasDisallowedTypeChars(value),
+        'Action "type" text cannot contain NUL, CR, LF, or ASCII control characters.',
+      )
+      .refine(
+        (value) => !value.includes("%s"),
+        'Action "type" text cannot contain literal "%s" because Android input text interprets it as a space.',
+      ),
+    ref: z.string().regex(UI_REF_RE, 'Element ref must match "e1", "e2", ...').optional(),
+  })
+  .strict();
+
+const SwipeActionSchema = z
+  .object({
+    type: z.literal("swipe"),
+    x1: z.number().int().min(0).max(MAX_COORD),
+    y1: z.number().int().min(0).max(MAX_COORD),
+    x2: z.number().int().min(0).max(MAX_COORD),
+    y2: z.number().int().min(0).max(MAX_COORD),
+    durationMs: z.number().int().min(1).max(MAX_SWIPE_DURATION_MS).optional(),
+  })
+  .strict();
+
+const KeyActionSchema = z
+  .object({
+    type: z.literal("key"),
+    key: AndroidKeySchema,
+  })
+  .strict();
+
+const WaitActionSchema = z
+  .object({
+    type: z.literal("wait"),
+    ms: z.number().int().min(0).max(MAX_WAIT_MS),
+  })
+  .strict();
+
+export const UiActionSchema = z.discriminatedUnion("type", [
+  TapActionSchema,
+  TypeActionSchema,
+  SwipeActionSchema,
+  KeyActionSchema,
+  WaitActionSchema,
+]);
+
+export const UiActionBatchSchema = z
+  .array(UiActionSchema)
+  .min(1, "At least one UI action is required.")
+  .max(MAX_BATCH_ACTIONS, `At most ${MAX_BATCH_ACTIONS} UI actions are allowed per batch.`);
+
+export type UiActionInput = z.input<typeof UiActionSchema>;
+export type UiAction = z.output<typeof UiActionSchema>;
+
+export interface ExecutedUiActionStep {
+  readonly index: number;
+  readonly type: UiAction["type"];
+  readonly ref?: string;
+  readonly command?: string;
+  readonly waitMs?: number;
+}
+
+export interface RunUiActionsOptions {
+  readonly actions: readonly UiActionInput[];
+  readonly expectedStateHash?: string;
+  readonly thenSnapshot?: boolean;
+  readonly guardOptions?: UiGuardOptions;
+  readonly maxNodes?: number;
+  readonly timeoutMs?: number;
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly driver?: UiDriver;
+  readonly scrcpyManager?: ScrcpySessionManager;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+export interface RunUiActionsResult {
+  readonly serial: string;
+  readonly driver: "adb" | "scrcpy";
+  readonly initialStateHash: string | null;
+  readonly executedCount: number;
+  readonly steps: readonly ExecutedUiActionStep[];
+  readonly snapshot?: UiSnapshot;
+}
+
+function formatZodIssues(error: z.ZodError): string {
+  return error.issues
+    .map((issue) => {
+      const pathLabel = issue.path.length > 0 ? issue.path.join(".") : "actions";
+      return `${pathLabel}: ${issue.message}`;
+    })
+    .join("; ");
+}
+
+export function encodeInputText(text: string): string {
+  if (text.length === 0 || hasDisallowedTypeChars(text)) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: "Input text must be non-empty and cannot contain NUL, CR, LF, or control characters.",
+      retryable: false,
+    });
+  }
+  if (text.includes("%s")) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message:
+        'Input text cannot contain literal "%s" because Android input text interprets "%s" as a space.',
+      retryable: false,
+    });
+  }
+  return text.replaceAll(" ", "%s");
+}
+
+export function buildInputTextCommand(text: string): string {
+  const encoded = encodeInputText(text);
+  return `${escapePosixArg("input")} ${escapePosixArg("text")} ${escapePosixArg(encoded)}`;
+}
+
+function firstErrorLine(res: ShellExecResult): string {
+  const combined = `${res.stderr}\n${res.stdout}`
+    .replaceAll("\r\n", "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  return combined ?? `exit code ${String(res.exitCode)}`;
+}
+
+function assertInputCommandSucceeded(
+  res: ShellExecResult,
+  stepIndex: number,
+  actionType: UiAction["type"],
+  executedCount: number,
+): void {
+  if (
+    (res.exitCode !== null && res.exitCode !== 0) ||
+    res.truncated ||
+    INPUT_FAILURE_RE.test(res.stderr) ||
+    INPUT_FAILURE_RE.test(res.stdout)
+  ) {
+    throw new PalmoError({
+      code: "UI_ACTION_FAILED",
+      message: `UI action step ${stepIndex + 1} (${actionType}) failed after ${executedCount} executed step(s): ${firstErrorLine(res)}`,
+      retryable: false,
+    });
+  }
+}
+
+const MAX_REF_CENTER_DRIFT_PX = 24;
+const MAX_REF_SIZE_DRIFT_RATIO = 0.25;
+
+function isCompatibleRefTarget(
+  original: UiElement,
+  candidate: UiElement,
+): boolean {
+  if (
+    original.class !== candidate.class ||
+    original.resourceId !== candidate.resourceId ||
+    original.editable !== candidate.editable ||
+    original.clickable !== candidate.clickable
+  ) {
+    return false;
+  }
+
+  if (original.enabled && !candidate.enabled) {
+    return false;
+  }
+
+  if (!original.editable) {
+    if (original.text !== candidate.text || original.contentDesc !== candidate.contentDesc) {
+      return false;
+    }
+  }
+
+  if (
+    Math.abs(original.center.x - candidate.center.x) > MAX_REF_CENTER_DRIFT_PX ||
+    Math.abs(original.center.y - candidate.center.y) > MAX_REF_CENTER_DRIFT_PX
+  ) {
+    return false;
+  }
+
+  const origWidth = original.bounds.right - original.bounds.left;
+  const origHeight = original.bounds.bottom - original.bounds.top;
+  const candWidth = candidate.bounds.right - candidate.bounds.left;
+  const candHeight = candidate.bounds.bottom - candidate.bounds.top;
+  const maxWidthDrift = origWidth * MAX_REF_SIZE_DRIFT_RATIO;
+  const maxHeightDrift = origHeight * MAX_REF_SIZE_DRIFT_RATIO;
+
+  if (
+    Math.abs(origWidth - candWidth) > maxWidthDrift ||
+    Math.abs(origHeight - candHeight) > maxHeightDrift
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+async function defaultSleep(ms: number): Promise<void> {
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+export async function runUiActions(
+  transport: AdbTransport,
+  serial: string | undefined,
+  options: RunUiActionsOptions,
+): Promise<RunUiActionsResult> {
+  const validated = UiActionBatchSchema.safeParse(options.actions);
+  if (!validated.success) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Invalid UI actions: ${formatZodIssues(validated.error)}`,
+      retryable: false,
+    });
+  }
+
+  let expectedStateHash: string | undefined;
+  if (options.expectedStateHash !== undefined) {
+    const trimmedHash = options.expectedStateHash.trim();
+    if (trimmedHash.length === 0) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: "expectedStateHash cannot be empty.",
+        retryable: false,
+      });
+    }
+    expectedStateHash = trimmedHash;
+  }
+
+  if (
+    options.timeoutMs !== undefined &&
+    (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)
+  ) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Invalid timeoutMs value: ${String(options.timeoutMs)}.`,
+      retryable: false,
+    });
+  }
+
+  if (
+    options.maxNodes !== undefined &&
+    (!Number.isInteger(options.maxNodes) || options.maxNodes < 1)
+  ) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Invalid maxNodes value: ${String(options.maxNodes)}. Expected an integer >= 1.`,
+      retryable: false,
+    });
+  }
+
+  const requestedDriver: UiDriver = options.driver ?? "auto";
+  if (!isUiDriver(requestedDriver)) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Invalid UI driver "${String(requestedDriver)}". Expected "auto", "adb", or "scrcpy".`,
+      retryable: false,
+    });
+  }
+
+  let useScrcpy = false;
+  if (requestedDriver === "scrcpy") {
+    if (
+      options.scrcpyManager === undefined ||
+      !(await options.scrcpyManager.isAvailable(transport))
+    ) {
+      throw new PalmoError({
+        code: "SCRCPY_UNAVAILABLE",
+        message:
+          'UI driver "scrcpy" was requested, but scrcpy-server is unavailable. Run "palmo scrcpy sync" or set PALMO_SCRCPY_SERVER_PATH to a valid local scrcpy-server v3.x binary.',
+        retryable: false,
+      });
+    }
+    useScrcpy = true;
+  } else if (requestedDriver === "auto") {
+    useScrcpy =
+      options.scrcpyManager !== undefined &&
+      (await options.scrcpyManager.isAvailable(transport));
+  }
+
+  const actions = validated.data;
+  const accessOptions = resolveUiAccessOptions(options.guardOptions, options.env);
+
+  if (accessOptions.mode === "strict") {
+    for (const action of actions) {
+      if (action.type === "key" && isBlockedStrictKey(action.key)) {
+        throw new PalmoError({
+          code: "POLICY_BLOCKED",
+          message: `Key "${action.key}" is blocked in strict mode because it expands the notification shade.`,
+          retryable: false,
+        });
+      }
+    }
+  }
+
+  const sleepImpl = options.sleep ?? defaultSleep;
+  const shellOpts: ShellExecOptions | undefined =
+    options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : undefined;
+
+  const snapshotOpts: {
+    guardOptions?: UiGuardOptions;
+    maxNodes?: number;
+    timeoutMs?: number;
+    env?: NodeJS.ProcessEnv;
+  } = {};
+  if (options.guardOptions !== undefined) {
+    snapshotOpts.guardOptions = options.guardOptions;
+  }
+  if (options.maxNodes !== undefined) {
+    snapshotOpts.maxNodes = options.maxNodes;
+  }
+  if (options.timeoutMs !== undefined) {
+    snapshotOpts.timeoutMs = options.timeoutMs;
+  }
+  if (options.env !== undefined) {
+    snapshotOpts.env = options.env;
+  }
+
+  const device = await resolveDevice(transport, serial);
+
+  return transport.enqueue(device.serial, async () => {
+    const anyActionUsesRef = actions.some(
+      (action) => (action.type === "tap" || action.type === "type") && action.ref !== undefined,
+    );
+    const needsInitialSnapshot = expectedStateHash !== undefined || anyActionUsesRef;
+
+    let initialSnapshot: UiSnapshot | null = null;
+    let baseStateHash: string | null = null;
+    let baseWindowContext: UiWindowContext | null = null;
+    let hasMutated = false;
+    let stateDirty = false;
+    let guardFresh = false;
+    let activeScrcpySession: FastUiSession | null = null;
+    let actualDriver: "adb" | "scrcpy" = useScrcpy ? "scrcpy" : "adb";
+    const executedSteps: ExecutedUiActionStep[] = [];
+
+    const assertWindowContextUnchanged = (
+      currentContext: UiWindowContext | undefined,
+      stepIndex: number,
+      actionType: UiAction["type"],
+      ref?: string,
+    ): void => {
+      if (
+        accessOptions.mode !== "strict" ||
+        baseWindowContext === null ||
+        currentContext === undefined
+      ) {
+        return;
+      }
+      if (!areUiWindowContextsEquivalent(baseWindowContext, currentContext)) {
+        const targetLabel = ref !== undefined ? `${actionType} ref=${ref}` : actionType;
+        throw new PalmoError({
+          code: "STALE_UI_STATE",
+          message: `UI window/activity context changed before step ${stepIndex + 1} (${targetLabel}) after ${executedSteps.length} executed step(s). Re-capture snapshot and retry.`,
+          retryable: true,
+        });
+      }
+    };
+
+    const ensureGuardFresh = async (
+      stepIndex: number,
+      actionType: UiAction["type"],
+      ref?: string,
+    ): Promise<void> => {
+      if (accessOptions.mode === "strict" && !guardFresh) {
+        const access = await assertUiAllowed(transport, device.serial, accessOptions);
+        guardFresh = true;
+        assertWindowContextUnchanged(access.windowContext, stepIndex, actionType, ref);
+      }
+    };
+
+    const ensurePreMutationHashUnchanged = async (
+      stepIndex: number,
+      actionType: UiAction["type"],
+      ref?: string,
+    ): Promise<void> => {
+      // Before any mutation performed by this batch (e.g. after an initial wait or scrcpy connect),
+      // expectedStateHash must still match the full screen hash exactly.
+      if (!hasMutated && stateDirty && expectedStateHash !== undefined) {
+        const refreshed = await captureUiSnapshotWithContextInQueue(
+          transport,
+          device.serial,
+          snapshotOpts as CaptureUiSnapshotOptions,
+        );
+        guardFresh = true;
+
+        if (refreshed.contextChangedDuringCapture) {
+          const targetLabel = ref !== undefined ? `${actionType} ref=${ref}` : actionType;
+          throw new PalmoError({
+            code: "STALE_UI_STATE",
+            message: `UI window/activity context changed while refreshing snapshot before step ${stepIndex + 1} (${targetLabel}) after ${executedSteps.length} executed step(s). Re-capture snapshot and retry.`,
+            retryable: true,
+          });
+        }
+        assertWindowContextUnchanged(refreshed.windowContext, stepIndex, actionType, ref);
+
+        if (
+          initialSnapshot !== null &&
+          refreshed.snapshot.rotation !== initialSnapshot.rotation
+        ) {
+          const targetLabel = ref !== undefined ? `${actionType} ref=${ref}` : actionType;
+          throw new PalmoError({
+            code: "STALE_UI_STATE",
+            message: `UI rotation changed from ${String(initialSnapshot.rotation)} to ${String(refreshed.snapshot.rotation)} before step ${stepIndex + 1} (${targetLabel}) after ${executedSteps.length} executed step(s). Re-capture snapshot and retry.`,
+            retryable: true,
+          });
+        }
+
+        if (refreshed.snapshot.stateHash !== expectedStateHash) {
+          const targetLabel = ref !== undefined ? `${actionType} ref=${ref}` : actionType;
+          throw new PalmoError({
+            code: "STALE_UI_STATE",
+            message: `UI state changed from "${expectedStateHash}" to "${refreshed.snapshot.stateHash}" before step ${stepIndex + 1} (${targetLabel}) after ${executedSteps.length} executed step(s). Re-capture snapshot and retry.`,
+            retryable: true,
+          });
+        }
+
+        stateDirty = false;
+      }
+    };
+
+    const resolveRefElement = async (
+      ref: string,
+      stepIndex: number,
+      actionType: "tap" | "type",
+    ): Promise<UiElement> => {
+      const original = initialSnapshot?.elements.find((element) => element.ref === ref);
+      if (original === undefined) {
+        throw new PalmoError({
+          code: "ELEMENT_NOT_FOUND",
+          message: `UI element "${ref}" was not found in the current snapshot (step ${stepIndex + 1}, after ${executedSteps.length} executed step(s)).`,
+          retryable: false,
+        });
+      }
+
+      if (!stateDirty) {
+        return original;
+      }
+
+      const refreshed = await captureUiSnapshotWithContextInQueue(
+        transport,
+        device.serial,
+        snapshotOpts as CaptureUiSnapshotOptions,
+      );
+      guardFresh = true;
+
+      if (refreshed.contextChangedDuringCapture) {
+        throw new PalmoError({
+          code: "STALE_UI_STATE",
+          message: `UI window/activity context changed while refreshing snapshot before step ${stepIndex + 1} (${actionType} ref=${ref}) after ${executedSteps.length} executed step(s). Re-capture snapshot and retry.`,
+          retryable: true,
+        });
+      }
+      assertWindowContextUnchanged(refreshed.windowContext, stepIndex, actionType, ref);
+
+      if (
+        !hasMutated &&
+        expectedStateHash !== undefined &&
+        refreshed.snapshot.stateHash !== expectedStateHash
+      ) {
+        throw new PalmoError({
+          code: "STALE_UI_STATE",
+          message: `UI state changed from "${expectedStateHash}" to "${refreshed.snapshot.stateHash}" before step ${stepIndex + 1} (${actionType} ref=${ref}) after ${executedSteps.length} executed step(s). Re-capture snapshot and retry.`,
+          retryable: true,
+        });
+      }
+
+      if (
+        initialSnapshot !== null &&
+        refreshed.snapshot.rotation !== initialSnapshot.rotation
+      ) {
+        throw new PalmoError({
+          code: "STALE_UI_STATE",
+          message: `UI rotation changed from ${String(initialSnapshot.rotation)} to ${String(refreshed.snapshot.rotation)} before step ${stepIndex + 1} (${actionType} ref=${ref}) after ${executedSteps.length} executed step(s). Re-capture snapshot and retry.`,
+          retryable: true,
+        });
+      }
+
+      // Always require a single unambiguous compatible candidate (even when the same ref index exists)
+      // so an inserted sibling within center tolerance cannot hijack the original target.
+      const compatible = refreshed.snapshot.elements.filter((element) =>
+        isCompatibleRefTarget(original, element),
+      );
+      const resolved = compatible.length === 1 ? compatible[0] : undefined;
+
+      if (resolved === undefined) {
+        throw new PalmoError({
+          code: "STALE_UI_STATE",
+          message: `UI target "${ref}" is no longer uniquely compatible or present on screen before step ${stepIndex + 1} (${actionType} ref=${ref}) after ${executedSteps.length} executed step(s). Re-capture snapshot and retry.`,
+          retryable: true,
+        });
+      }
+
+      stateDirty = false;
+      return resolved;
+    };
+
+    const acquireScrcpySession = async (
+      stepIndex: number,
+      actionType: UiAction["type"],
+      optionsForStep?: {
+        readonly ref?: string;
+      },
+    ): Promise<{ readonly session: FastUiSession | null; readonly reconnected: boolean }> => {
+      if (!useScrcpy || options.scrcpyManager === undefined) {
+        return { session: null, reconnected: false };
+      }
+      if (activeScrcpySession !== null && activeScrcpySession.isOpen) {
+        return { session: activeScrcpySession, reconnected: false };
+      }
+      const previousWarm = options.scrcpyManager.getActiveSession(device.serial);
+      try {
+        const session = await options.scrcpyManager.getSession(
+          transport,
+          device.serial,
+          options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {},
+        );
+        activeScrcpySession = session;
+        actualDriver = "scrcpy";
+
+        // Opening or reconnecting a scrcpy session can take seconds; re-validate
+        // screen state/context and strict privacy guard after connection before injecting input.
+        const reconnected = previousWarm === undefined || session !== previousWarm;
+        if (reconnected) {
+          guardFresh = false;
+          stateDirty = true;
+          if (optionsForStep?.ref === undefined) {
+            await ensurePreMutationHashUnchanged(stepIndex, actionType);
+            await ensureGuardFresh(stepIndex, actionType);
+          }
+        }
+        return { session, reconnected };
+      } catch (error) {
+        if (
+          requestedDriver === "auto" &&
+          executedSteps.length === 0 &&
+          error instanceof PalmoError &&
+          error.code === "SCRCPY_UNAVAILABLE"
+        ) {
+          useScrcpy = false;
+          actualDriver = "adb";
+          activeScrcpySession = null;
+          guardFresh = false;
+          stateDirty = true;
+          if (optionsForStep?.ref === undefined) {
+            await ensurePreMutationHashUnchanged(stepIndex, actionType);
+            await ensureGuardFresh(stepIndex, actionType);
+          }
+          return { session: null, reconnected: true };
+        }
+        throw error;
+      }
+    };
+
+    const runOnScrcpySession = async (
+      session: FastUiSession,
+      stepIndex: number,
+      actionType: UiAction["type"],
+      operation: (activeSession: FastUiSession) => Promise<void>,
+      redactError = false,
+    ): Promise<void> => {
+      try {
+        await operation(session);
+      } catch (error) {
+        activeScrcpySession = null;
+        if (options.scrcpyManager !== undefined) {
+          await options.scrcpyManager.invalidateSession(device.serial, session);
+        }
+        if (redactError) {
+          if (
+            error instanceof PalmoError &&
+            (error.code === "INVALID_ARGUMENTS" ||
+              error.code === "POLICY_BLOCKED" ||
+              error.code === "STALE_UI_STATE")
+          ) {
+            throw error;
+          }
+          throw new PalmoError({
+            code: "SCRCPY_SESSION_ERROR",
+            message: `scrcpy UI action step ${stepIndex + 1} (${actionType}) failed after ${executedSteps.length} executed step(s) (input text redacted).`,
+            retryable: true,
+          });
+        }
+        if (error instanceof PalmoError) {
+          throw error;
+        }
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new PalmoError({
+          code: "SCRCPY_SESSION_ERROR",
+          message: `scrcpy UI action step ${stepIndex + 1} (${actionType}) failed after ${executedSteps.length} executed step(s): ${detail}`,
+          retryable: true,
+        });
+      }
+    };
+
+    if (needsInitialSnapshot) {
+      // captureUiSnapshotWithContextInQueue performs pre-flight and post-flight assertUiAllowed.
+      const initial = await captureUiSnapshotWithContextInQueue(
+        transport,
+        device.serial,
+        snapshotOpts as CaptureUiSnapshotOptions,
+      );
+      if (initial.contextChangedDuringCapture) {
+        throw new PalmoError({
+          code: "STALE_UI_STATE",
+          message:
+            "UI window/activity context changed during initial snapshot capture. Aborted before executing any action.",
+          retryable: true,
+        });
+      }
+
+      initialSnapshot = initial.snapshot;
+      baseWindowContext = initial.windowContext ?? null;
+      guardFresh = true;
+
+      if (expectedStateHash !== undefined && initialSnapshot.stateHash !== expectedStateHash) {
+        throw new PalmoError({
+          code: "STALE_UI_STATE",
+          message: `UI state hash mismatch: expected "${expectedStateHash}", got "${initialSnapshot.stateHash}". Aborted before executing any action.`,
+          retryable: true,
+        });
+      }
+
+      baseStateHash = initialSnapshot.stateHash;
+    } else {
+      const access = await assertUiAllowed(transport, device.serial, accessOptions);
+      baseWindowContext = access.windowContext ?? null;
+      guardFresh = true;
+    }
+
+    for (let i = 0; i < actions.length; i += 1) {
+      const action = actions[i];
+      if (action === undefined) {
+        continue;
+      }
+
+      if (action.type === "wait") {
+        if (action.ms > 0) {
+          await sleepImpl(action.ms);
+        }
+        // An async screen change or sensitive window may appear during wait.
+        guardFresh = false;
+        stateDirty = true;
+        executedSteps.push({
+          index: i,
+          type: "wait",
+          waitMs: action.ms,
+        });
+        continue;
+      }
+
+      if (action.type === "tap") {
+        let targetX: number;
+        let targetY: number;
+        let scrcpySession: FastUiSession | null;
+
+        if (action.ref !== undefined) {
+          let element = await resolveRefElement(action.ref, i, "tap");
+          await ensureGuardFresh(i, "tap", action.ref);
+          const tapSessionResult = await acquireScrcpySession(i, "tap", { ref: action.ref });
+          if (tapSessionResult.reconnected) {
+            element = await resolveRefElement(action.ref, i, "tap");
+            await ensureGuardFresh(i, "tap", action.ref);
+          }
+          targetX = element.center.x;
+          targetY = element.center.y;
+          scrcpySession = tapSessionResult.session;
+        } else {
+          await ensurePreMutationHashUnchanged(i, "tap");
+          await ensureGuardFresh(i, "tap");
+          const tapSessionResult = await acquireScrcpySession(i, "tap");
+          targetX = action.x as number;
+          targetY = action.y as number;
+          scrcpySession = tapSessionResult.session;
+        }
+
+        let stepCommand: string;
+        if (scrcpySession !== null) {
+          await runOnScrcpySession(scrcpySession, i, "tap", (session) =>
+            session.tap(targetX, targetY),
+          );
+          stepCommand = `scrcpy:tap(${targetX},${targetY})`;
+        } else {
+          const cmd = buildShellCommand(["input", "tap", String(targetX), String(targetY)]);
+          const res = await transport.shell(device.serial, cmd, shellOpts);
+          assertInputCommandSucceeded(res, i, "tap", executedSteps.length);
+          stepCommand = cmd;
+        }
+
+        hasMutated = true;
+        stateDirty = true;
+        guardFresh = false;
+
+        const step: {
+          index: number;
+          type: "tap";
+          ref?: string;
+          command: string;
+        } = {
+          index: i,
+          type: "tap",
+          command: stepCommand,
+        };
+        if (action.ref !== undefined) {
+          step.ref = action.ref;
+        }
+        executedSteps.push(step);
+        continue;
+      }
+
+      if (action.type === "type") {
+        if (action.ref !== undefined) {
+          let element = await resolveRefElement(action.ref, i, "type");
+          await ensureGuardFresh(i, "type", action.ref);
+
+          const focusResult = await acquireScrcpySession(i, "type", { ref: action.ref });
+          if (focusResult.reconnected) {
+            element = await resolveRefElement(action.ref, i, "type");
+            await ensureGuardFresh(i, "type", action.ref);
+          }
+
+          if (focusResult.session !== null) {
+            await runOnScrcpySession(focusResult.session, i, "type", (session) =>
+              session.tap(element.center.x, element.center.y),
+            );
+          } else {
+            const focusCmd = buildShellCommand([
+              "input",
+              "tap",
+              String(element.center.x),
+              String(element.center.y),
+            ]);
+            const focusRes = await transport.shell(device.serial, focusCmd, shellOpts);
+            assertInputCommandSucceeded(focusRes, i, "type", executedSteps.length);
+          }
+
+          hasMutated = true;
+          stateDirty = true;
+          guardFresh = false;
+        } else {
+          await ensurePreMutationHashUnchanged(i, "type");
+        }
+
+        // In strict mode, re-verify guard & window context before injecting text (also protects after focus tap).
+        await ensureGuardFresh(i, "type", action.ref);
+        let stepCommand: string;
+        const textResult = await acquireScrcpySession(
+          i,
+          "type",
+          action.ref !== undefined ? { ref: action.ref } : undefined,
+        );
+        if (action.ref !== undefined && textResult.reconnected) {
+          const revalidatedTarget = await resolveRefElement(action.ref, i, "type");
+          if (!revalidatedTarget.focused) {
+            throw new PalmoError({
+              code: "STALE_UI_STATE",
+              message: `UI target "${action.ref}" lost focus after scrcpy reconnect/fallback before injecting text in step ${i + 1} (type ref=${action.ref}) after ${executedSteps.length} executed step(s). Re-capture snapshot and retry.`,
+              retryable: true,
+            });
+          }
+          await ensureGuardFresh(i, "type", action.ref);
+        }
+        if (textResult.session !== null) {
+          await runOnScrcpySession(
+            textResult.session,
+            i,
+            "type",
+            (session) => session.type(action.text),
+            true,
+          );
+          stepCommand = "scrcpy:type(<redacted>)";
+        } else {
+          const textCmd = buildInputTextCommand(action.text);
+          const textRes = await transport.shell(device.serial, textCmd, shellOpts);
+          assertInputCommandSucceeded(textRes, i, "type", executedSteps.length);
+          stepCommand = "'input' 'text' <redacted>";
+        }
+
+        hasMutated = true;
+        stateDirty = true;
+        guardFresh = false;
+
+        const step: {
+          index: number;
+          type: "type";
+          ref?: string;
+          command: string;
+        } = {
+          index: i,
+          type: "type",
+          command: stepCommand,
+        };
+        if (action.ref !== undefined) {
+          step.ref = action.ref;
+        }
+        executedSteps.push(step);
+        continue;
+      }
+
+      if (action.type === "swipe") {
+        await ensurePreMutationHashUnchanged(i, "swipe");
+        await ensureGuardFresh(i, "swipe");
+        let stepCommand: string;
+        const swipeResult = await acquireScrcpySession(i, "swipe");
+        if (swipeResult.session !== null) {
+          const swipeDuration = action.durationMs ?? DEFAULT_SWIPE_DURATION_MS;
+          await runOnScrcpySession(swipeResult.session, i, "swipe", (session) =>
+            session.swipe(action.x1, action.y1, action.x2, action.y2, action.durationMs),
+          );
+          stepCommand = `scrcpy:swipe(${action.x1},${action.y1}->${action.x2},${action.y2},${swipeDuration}ms)`;
+        } else {
+          const argv =
+            action.durationMs !== undefined
+              ? [
+                  "input",
+                  "swipe",
+                  String(action.x1),
+                  String(action.y1),
+                  String(action.x2),
+                  String(action.y2),
+                  String(action.durationMs),
+                ]
+              : [
+                  "input",
+                  "swipe",
+                  String(action.x1),
+                  String(action.y1),
+                  String(action.x2),
+                  String(action.y2),
+                ];
+          const cmd = buildShellCommand(argv);
+          const res = await transport.shell(device.serial, cmd, shellOpts);
+          assertInputCommandSucceeded(res, i, "swipe", executedSteps.length);
+          stepCommand = cmd;
+        }
+
+        hasMutated = true;
+        stateDirty = true;
+        guardFresh = false;
+
+        executedSteps.push({
+          index: i,
+          type: "swipe",
+          command: stepCommand,
+        });
+        continue;
+      }
+
+      // action.type === "key"
+      await ensurePreMutationHashUnchanged(i, "key");
+      await ensureGuardFresh(i, "key");
+      let stepCommand: string;
+      const keyResult = await acquireScrcpySession(i, "key");
+      if (keyResult.session !== null) {
+        await runOnScrcpySession(keyResult.session, i, "key", (session) =>
+          session.key(action.key),
+        );
+        stepCommand = `scrcpy:key(${action.key})`;
+      } else {
+        const cmd = buildShellCommand(["input", "keyevent", action.key]);
+        const res = await transport.shell(device.serial, cmd, shellOpts);
+        assertInputCommandSucceeded(res, i, "key", executedSteps.length);
+        stepCommand = cmd;
+      }
+
+      hasMutated = true;
+      stateDirty = true;
+      guardFresh = false;
+
+      executedSteps.push({
+        index: i,
+        type: "key",
+        command: stepCommand,
+      });
+    }
+
+    let finalSnapshot: UiSnapshot | undefined;
+    if (options.thenSnapshot === true) {
+      finalSnapshot = await captureUiSnapshotInQueue(
+        transport,
+        device.serial,
+        snapshotOpts as CaptureUiSnapshotOptions,
+      );
+    }
+
+    const result: {
+      serial: string;
+      driver: "adb" | "scrcpy";
+      initialStateHash: string | null;
+      executedCount: number;
+      steps: readonly ExecutedUiActionStep[];
+      snapshot?: UiSnapshot;
+    } = {
+      serial: device.serial,
+      driver: actualDriver,
+      initialStateHash: baseStateHash,
+      executedCount: executedSteps.length,
+      steps: executedSteps,
+    };
+
+    if (finalSnapshot !== undefined) {
+      result.snapshot = finalSnapshot;
+    }
+
+    return result;
+  });
+}

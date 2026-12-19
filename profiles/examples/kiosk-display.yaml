@@ -1,0 +1,17 @@
+name: kiosk-display
+description: Generic dedicated tablet or kiosk display profile keeping the screen awake while plugged in, disabling animations, and suppressing heads-up notifications.
+guardMode: open
+packages:
+  disable: []
+  uninstallSystem: []
+settings:
+  global:
+    stay_on_while_plugged_in: "7"
+    window_animation_scale: "0"
+    transition_animation_scale: "0"
+    animator_duration_scale: "0"
+    heads_up_notifications_enabled: "0"
+  system:
+    screen_off_timeout: "1800000"
+appops: []
+standbyBuckets: []

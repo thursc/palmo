@@ -1,0 +1,72 @@
+version: 1
+
+# Critical system packages protected against disabling or uninstalling (anti-bootloop).
+# Supports exact package names and simple trailing prefix wildcards (e.g. com.android.networkstack*).
+common:
+  - android
+  - com.android.systemui
+  - com.android.settings
+  - com.android.phone
+  - com.android.server.telecom
+  - com.android.shell
+  - com.android.keychain
+  - com.android.packageinstaller
+  - com.google.android.packageinstaller
+  - com.android.permissioncontroller
+  - com.google.android.permissioncontroller
+  - com.android.webview
+  - com.google.android.webview
+  - com.android.chrome
+  - com.android.networkstack*
+  - com.google.android.networkstack*
+  - com.android.media*
+  - com.android.providers.settings
+  - com.android.providers.telephony
+  - com.android.providers.media*
+  - com.android.providers.downloads
+  - com.android.externalstorage
+  - com.android.documentsui
+  - com.google.android.documentsui
+  - com.android.captiveportallogin
+  - com.google.android.captiveportallogin
+  - com.android.ext.services
+  - com.google.android.ext.services
+  - com.android.bluetooth
+  - com.android.wifi.resources
+  - com.google.android.wifi.resources
+  - com.android.inputmethod.latin
+  - com.google.android.inputmethod.latin
+
+oems:
+  samsung:
+    - com.samsung.android.lool
+    - com.samsung.android.honeyboard
+    - com.sec.android.app.launcher
+    - com.samsung.android.incallui
+    - com.samsung.android.dialer
+    - com.samsung.android.messaging
+    - com.samsung.android.providers.media
+    - com.samsung.android.knox.containercore
+    - com.sec.android.emergencylauncher
+  xiaomi:
+    - com.miui.securitycenter
+    - com.xiaomi.finddevice
+    - com.miui.powerkeeper
+    - com.xiaomi.joyose
+    - com.miui.home
+    - com.miui.daemon
+    - com.miui.rom
+    - com.miui.core
+    - com.lbe.security.miui
+  google:
+    - com.google.android.apps.nexuslauncher
+    - com.google.android.dialer
+    - com.google.android.settings.intelligence
+  motorola:
+    - com.motorola.launcher3
+  oplus:
+    - com.oplus.exsystemservice
+    - com.coloros.safecenter
+    - com.oplus.safecenter
+    - com.oplus.battery
+    - com.oneplus.security

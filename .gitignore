@@ -1,0 +1,25 @@
+# Dependencies and build output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Local state, personal profiles, backups, and caches
+.env
+.env.*
+!.env.example
+/data/
+/history/
+/cache/
+/captures/
+profiles/local/
+*.png
+*.jpg
+*.webp
+*.apk
+*.log
+
+# Editor and OS files
+.vscode/
+.DS_Store
+Thumbs.db

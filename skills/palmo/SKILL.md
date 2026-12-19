@@ -1,0 +1,81 @@
+---
+name: palmo
+description: Local control, diagnostics, safe debloat, YAML profiles, and lightweight UI automation for any Android device via stdio MCP (9 tools) or the palmo CLI, with no root and no paid services.
+---
+
+# Palmo — Android Control & Optimization
+
+Use **Palmo** whenever you need to diagnose, manage apps, optimize, or operate Android phones and tablets over local ADB (`palmo mcp` over `stdio` or the `palmo` CLI).
+
+## 3-Tier Control Rule (Speed & Token Efficiency)
+
+1. **Tier 1 — Direct system commands over ADB (preferred, instant):**
+   - `device_list`, `device_info`, `device_diag`: list devices, battery, wakelocks, RAM, display size, and `/data` usage.
+   - `app_manage`: `list`, `install`, `launch`, `stop`, `open-url` (`http://` and `https://` only).
+   - `debloat`: `sync` (updates external UAD-ng cache), `dry-run` (default), and `apply`.
+   - `profile_apply`: `dry-run` (default), `apply` (idempotent), and `verify` for any declarative YAML profile.
+   - `undo`: reverts changes recorded in `history/<historyId>.json` in exact reverse order.
+2. **Tier 2 — Structured UI tree (when interacting with an app):**
+   - Call `ui_snapshot` (`mode: "snapshot"`, default) to get a compact list of clickable elements (`e1..eN`) and a `stateHash`.
+   - Execute batched actions with `ui_act` (`tap`, `type`, `swipe`, `key`, `wait`) passing `expectedStateHash` (and `thenSnapshot: true` when you need the updated UI state).
+   - If `STALE_UI_STATE` is returned, call `ui_snapshot` again before issuing further actions.
+3. **Tier 3 — On-demand screenshot (last resort):**
+   - Use `ui_snapshot` with `mode: "screenshot"` only when the screen exposes no usable accessibility nodes or for final visual confirmation.
+
+## Mandatory Safety Rules
+
+- **Dry-run before mutating:** always run `debloat` (`action: "dry-run"`) or `profile_apply` (`action: "dry-run"`) first and obtain explicit user approval before running `action: "apply"`.
+- **Respect `POLICY_BLOCKED`:** the default UI guard mode is `guardMode: "strict"`. **Never** attempt to bypass blocks on banking/2FA apps, `FLAG_SECURE` windows, the lock screen, an expanded notification shade, or `lockUiByDefault` (do not switch to `guardMode: "open"` on a personal device or ask the user to disable protections); host setups may also lock `strict` mode via `PALMO_FORCE_STRICT=1`.
+- **Reversibility (`undo`):** keep the `historyId` returned by `debloat` or `profile_apply` and call `undo` (`{ "historyId": "<id>" }`) to revert packages, `settings`, `appops`, and `standbyBuckets`.
+- **Safe URLs only:** `app_manage` with `action: "open-url"` accepts only `http://` and `https://` (never `tel:`, `sms:`, `ussd:`, or `intent://`).
+- **Multiple devices:** pass `device` (`--device <serial>` in the CLI) whenever more than one Android device is connected.
+
+## MCP Wiring (`stdio`-only)
+
+Prerequisite: run `npm run build` inside the Palmo repository (or install `palmo` globally via `npm link`).
+
+### JSON MCP Clients (`mcpServers`)
+
+```json
+{
+  "mcpServers": {
+    "palmo": {
+      "command": "node",
+      "args": ["/path/to/palmo/dist/cli/index.js", "mcp"]
+    }
+  }
+}
+```
+
+### YAML MCP Clients (`mcp_servers`)
+
+```yaml
+mcp_servers:
+  palmo:
+    command: "palmo"
+    args: ["mcp"]
+```
+
+### Explicit `stdio` Transport (JSON)
+
+```json
+{
+  "mcp": {
+    "palmo": {
+      "transport": "stdio",
+      "command": "palmo",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Without MCP active, the exact same workflows run directly from the CLI with structured JSON output:
+
+```bash
+palmo devices --json
+palmo diag --json
+palmo debloat --dry-run --json
+palmo snap --json
+palmo scrcpy sync --json   # optional: caches verified scrcpy-server v3.3.4 (auto-detected)
+```

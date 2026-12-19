@@ -1,0 +1,1163 @@
+import { readFileSync } from "node:fs";
+
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import {
+  CallToolRequestSchema,
+  type CallToolResult,
+  type ToolAnnotations,
+} from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
+
+import {
+  TangoAdbTransport,
+  type AdbTransport,
+} from "../core/adb/transport.js";
+import {
+  APP_LIST_FILTERS,
+  installApp,
+  launchApp,
+  listApps,
+  openUrl,
+  stopApp,
+  type AppListFilter,
+} from "../core/apps/apps.js";
+import {
+  DEBLOAT_ACTIONS,
+  runDebloat,
+  type DebloatAction,
+  type RunDebloatOptions,
+} from "../core/apps/debloat.js";
+import {
+  loadUadCatalog,
+  syncUadCatalog,
+  type SyncUadCatalogOptions,
+} from "../core/apps/uad.js";
+import {
+  getDeviceDiag,
+  getDeviceInfo,
+  listEnrichedDevices,
+} from "../core/diag/diagnostics.js";
+import type { GuardMode } from "../core/guard/guard.js";
+import {
+  HistoryStore,
+  undoHistory,
+  type HistoryStoreOptions,
+} from "../core/history/history.js";
+import {
+  applyProfile,
+  loadProfile,
+  verifyProfile,
+  type ApplyProfileOptions,
+  type VerifyProfileOptions,
+} from "../core/profiles/profiles.js";
+import { PalmoError, type PalmoErrorEnvelope } from "../core/types.js";
+import {
+  runUiActions,
+  UiActionBatchSchema,
+  type RunUiActionsOptions,
+  type UiActionInput,
+} from "../core/ui/actions.js";
+import {
+  captureScreenshot,
+  type CaptureScreenshotOptions,
+} from "../core/ui/screenshot.js";
+import {
+  ScrcpySessionManager,
+  UI_DRIVERS,
+  type UiDriver,
+} from "../core/ui/scrcpy.js";
+import {
+  captureUiSnapshot,
+  type CaptureUiSnapshotOptions,
+  type UiGuardOptions,
+} from "../core/ui/snapshot.js";
+
+export const PALMO_MCP_SERVER_NAME = "palmo";
+
+export const PALMO_MCP_TOOL_NAMES = [
+  "device_list",
+  "device_info",
+  "device_diag",
+  "app_manage",
+  "debloat",
+  "profile_apply",
+  "undo",
+  "ui_snapshot",
+  "ui_act",
+] as const;
+
+export type PalmoMcpToolName = (typeof PALMO_MCP_TOOL_NAMES)[number];
+
+export interface PalmoMcpServerDeps {
+  readonly transport?: AdbTransport;
+  readonly createTransport?: () => AdbTransport;
+  readonly scrcpyManager?: ScrcpySessionManager;
+  readonly createScrcpyManager?: () => ScrcpySessionManager;
+  readonly dataDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly fetchImpl?: typeof fetch;
+  readonly version?: string;
+}
+
+const MAX_ERROR_MESSAGE_LENGTH = 500;
+const MAX_DEBLOAT_PACKAGES = 500;
+const MAX_SCREENSHOT_DIMENSION = 16_384;
+const SHUTDOWN_DRAIN_TIMEOUT_MS = 5_000;
+const UNEXPECTED_INTERNAL_ERROR_MESSAGE = "Unexpected internal error.";
+const STACK_LINE_RE = /^\s*at\s+/;
+
+const NonEmptyStringSchema = z
+  .string()
+  .min(1, "Value must be a non-empty string.")
+  .refine((value) => value.trim().length > 0, "Value cannot be blank whitespace.");
+
+const OptionalNonEmptyStringSchema = NonEmptyStringSchema.optional();
+
+const GuardModeSchema = z.enum(["strict", "open"]);
+const UiDriverSchema = z.enum(UI_DRIVERS);
+
+const DeviceListInputSchema = z
+  .object({
+    device: OptionalNonEmptyStringSchema.describe(
+      "Optional target device serial to filter the list.",
+    ),
+  })
+  .strict();
+
+const DeviceInfoInputSchema = z
+  .object({
+    device: OptionalNonEmptyStringSchema.describe(
+      "Optional target device serial (auto-selected when 1 device is connected).",
+    ),
+  })
+  .strict();
+
+const DeviceDiagInputSchema = z
+  .object({
+    device: OptionalNonEmptyStringSchema.describe(
+      "Optional target device serial (auto-selected when 1 device is connected).",
+    ),
+  })
+  .strict();
+
+const AppManageInputSchema = z
+  .object({
+    action: z
+      .enum(["list", "install", "launch", "stop", "open-url"])
+      .describe("App management operation to execute."),
+    device: OptionalNonEmptyStringSchema.describe("Optional target device serial."),
+    filter: z
+      .enum(APP_LIST_FILTERS)
+      .optional()
+      .describe('Filter for action="list": "all", "user", "system", or "disabled".'),
+    apkPath: OptionalNonEmptyStringSchema.describe(
+      'Local .apk file path required when action="install".',
+    ),
+    packageName: OptionalNonEmptyStringSchema.describe(
+      'Android package name required when action="launch" or "stop".',
+    ),
+    url: OptionalNonEmptyStringSchema.describe(
+      'Safe http:// or https:// URL required when action="open-url".',
+    ),
+  })
+  .strict();
+
+const DebloatInputSchema = z
+  .object({
+    action: z
+      .enum(["sync", "dry-run", "apply"])
+      .default("dry-run")
+      .describe(
+        'Debloat action: "sync" updates local UAD-ng catalog, "dry-run" (default) previews safe removals, "apply" executes with undo history.',
+      ),
+    device: OptionalNonEmptyStringSchema.describe(
+      'Optional target device serial (not applicable to action="sync").',
+    ),
+    includeAdvanced: z
+      .boolean()
+      .optional()
+      .describe("Include UAD-ng Advanced tier in addition to Recommended (default: false)."),
+    mode: z
+      .enum(DEBLOAT_ACTIONS)
+      .optional()
+      .describe(
+        'Removal mode for dry-run/apply: "disable" (default) or "uninstall" (system APKs only, -k --user 0).',
+      ),
+    packages: z
+      .array(NonEmptyStringSchema)
+      .min(1, "packages must contain at least one package name when provided.")
+      .max(MAX_DEBLOAT_PACKAGES, `packages can contain at most ${MAX_DEBLOAT_PACKAGES} items.`)
+      .optional()
+      .describe("Optional list of specific package names to evaluate."),
+  })
+  .strict();
+
+const ProfileApplyInputSchema = z
+  .object({
+    action: z
+      .enum(["dry-run", "apply", "verify"])
+      .default("dry-run")
+      .describe(
+        'Profile action: "dry-run" (default) previews diff, "apply" applies idempotently with undo history, "verify" checks compliance.',
+      ),
+    profilePath: NonEmptyStringSchema.describe(
+      "Path to the declarative YAML device profile file.",
+    ),
+    device: OptionalNonEmptyStringSchema.describe("Optional target device serial."),
+  })
+  .strict();
+
+const UndoInputSchema = z
+  .object({
+    historyId: NonEmptyStringSchema.describe(
+      "History record ID returned by debloat or profile_apply.",
+    ),
+    device: OptionalNonEmptyStringSchema.describe(
+      "Optional target device serial (must match the recorded serial when provided).",
+    ),
+  })
+  .strict();
+
+const UiSnapshotInputSchema = z
+  .object({
+    mode: z
+      .enum(["snapshot", "screenshot"])
+      .default("snapshot")
+      .describe(
+        '"snapshot" (default) returns compact clickable elements e1..eN + stateHash; "screenshot" returns a resized PNG image.',
+      ),
+    device: OptionalNonEmptyStringSchema.describe("Optional target device serial."),
+    guardMode: GuardModeSchema.default("strict").describe(
+      'Privacy guard mode: "strict" (default, blocks sensitive apps/FLAG_SECURE/keyguard) or "open".',
+    ),
+    lockUiByDefault: z
+      .boolean()
+      .optional()
+      .describe("In strict mode, block UI access unless allowUi is also true."),
+    allowUi: z
+      .boolean()
+      .optional()
+      .describe("Explicitly unlock UI access when lockUiByDefault is true."),
+    maxNodes: z
+      .number()
+      .int()
+      .min(1, "maxNodes must be an integer >= 1.")
+      .optional()
+      .describe('Maximum UI nodes to include when mode="snapshot" (default: 200).'),
+    maxDimension: z
+      .number()
+      .int()
+      .min(1, "maxDimension must be an integer >= 1.")
+      .max(
+        MAX_SCREENSHOT_DIMENSION,
+        `maxDimension must be at most ${MAX_SCREENSHOT_DIMENSION}.`,
+      )
+      .optional()
+      .describe(
+        'Maximum image edge in pixels when mode="screenshot" (default: 1280, never upscales).',
+      ),
+    driver: UiDriverSchema.optional().describe(
+      'Capture driver when mode="screenshot": "auto" (default, uses scrcpy+ffmpeg when configured), "adb", or "scrcpy".',
+    ),
+  })
+  .strict();
+
+const UiActInputSchema = z
+  .object({
+    actions: UiActionBatchSchema.describe(
+      "Ordered batch of UI actions (tap, type, swipe, key, wait), between 1 and 50 items.",
+    ),
+    expectedStateHash: OptionalNonEmptyStringSchema.describe(
+      "Expected stateHash from ui_snapshot; aborts with STALE_UI_STATE if the screen changed.",
+    ),
+    thenSnapshot: z
+      .boolean()
+      .optional()
+      .describe("Capture and include a fresh UI snapshot after the action batch succeeds."),
+    device: OptionalNonEmptyStringSchema.describe("Optional target device serial."),
+    guardMode: GuardModeSchema.default("strict").describe(
+      'Privacy guard mode: "strict" (default) or "open".',
+    ),
+    lockUiByDefault: z
+      .boolean()
+      .optional()
+      .describe("In strict mode, block UI access unless allowUi is also true."),
+    allowUi: z
+      .boolean()
+      .optional()
+      .describe("Explicitly unlock UI access when lockUiByDefault is true."),
+    maxNodes: z
+      .number()
+      .int()
+      .min(1, "maxNodes must be an integer >= 1.")
+      .optional()
+      .describe(
+        "Maximum UI nodes to include when validating expectedStateHash, resolving refs, or capturing thenSnapshot (default: 200; must match ui_snapshot maxNodes when set).",
+      ),
+    driver: UiDriverSchema.optional().describe(
+      'Input driver: "auto" (default, uses scrcpy when configured), "adb", or "scrcpy".',
+    ),
+  })
+  .strict();
+
+let cachedPackageVersion: string | undefined;
+
+export function getPackageVersion(): string {
+  if (cachedPackageVersion !== undefined) {
+    return cachedPackageVersion;
+  }
+
+  const raw = readFileSync(new URL("../../package.json", import.meta.url), "utf8");
+  const parsed: unknown = JSON.parse(raw);
+
+  if (
+    typeof parsed !== "object" ||
+    parsed === null ||
+    !("version" in parsed) ||
+    typeof parsed.version !== "string" ||
+    parsed.version.length === 0
+  ) {
+    throw new PalmoError({
+      code: "INVALID_PACKAGE_METADATA",
+      message: "Could not read a valid version from package.json.",
+      retryable: false,
+    });
+  }
+
+  cachedPackageVersion = parsed.version;
+  return cachedPackageVersion;
+}
+
+function sanitizeErrorMessage(raw: string): string {
+  const firstSafeLine = raw
+    .replaceAll("\r\n", "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line.length > 0 && !STACK_LINE_RE.test(line));
+
+  if (firstSafeLine === undefined || firstSafeLine.length === 0) {
+    return UNEXPECTED_INTERNAL_ERROR_MESSAGE;
+  }
+
+  if (firstSafeLine.length > MAX_ERROR_MESSAGE_LENGTH) {
+    return `${firstSafeLine.slice(0, MAX_ERROR_MESSAGE_LENGTH - 3)}...`;
+  }
+
+  return firstSafeLine;
+}
+
+export function toPalmoErrorEnvelope(error: unknown): PalmoErrorEnvelope {
+  if (error instanceof PalmoError) {
+    return {
+      code: error.code,
+      message: sanitizeErrorMessage(error.message),
+      retryable: error.retryable,
+    };
+  }
+
+  return {
+    code: "INTERNAL_ERROR",
+    message: UNEXPECTED_INTERNAL_ERROR_MESSAGE,
+    retryable: false,
+  };
+}
+
+export function formatMcpErrorResult(error: unknown): CallToolResult {
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({ error: toPalmoErrorEnvelope(error) }),
+      },
+    ],
+  };
+}
+
+function formatJsonResult(payload: unknown): CallToolResult {
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify(payload),
+      },
+    ],
+  };
+}
+
+function formatZodIssues(error: z.ZodError): string {
+  const formatted = error.issues
+    .slice(0, 5)
+    .map((issue) => {
+      const pathLabel = issue.path.length > 0 ? issue.path.join(".") : "arguments";
+      return `${pathLabel}: ${issue.message}`;
+    })
+    .join("; ");
+
+  return formatted.length > 0 ? formatted : "Invalid tool arguments.";
+}
+
+function buildHistoryStore(deps: PalmoMcpServerDeps): HistoryStore {
+  const options: { dataDir?: string; env?: NodeJS.ProcessEnv } = {};
+  if (deps.dataDir !== undefined) {
+    options.dataDir = deps.dataDir;
+  }
+  if (deps.env !== undefined) {
+    options.env = deps.env;
+  }
+  return new HistoryStore(options as HistoryStoreOptions);
+}
+
+function buildUiGuardOptions(
+  args: {
+    readonly guardMode: GuardMode;
+    readonly lockUiByDefault?: boolean | undefined;
+    readonly allowUi?: boolean | undefined;
+  },
+  env?: NodeJS.ProcessEnv,
+): UiGuardOptions {
+  const guardOptions: {
+    mode: GuardMode;
+    lockUiByDefault?: boolean;
+    allowUi?: boolean;
+    env?: NodeJS.ProcessEnv;
+  } = {
+    mode: args.guardMode,
+  };
+  if (args.lockUiByDefault !== undefined) {
+    guardOptions.lockUiByDefault = args.lockUiByDefault;
+  }
+  if (args.allowUi !== undefined) {
+    guardOptions.allowUi = args.allowUi;
+  }
+  if (env !== undefined) {
+    guardOptions.env = env;
+  }
+  return guardOptions;
+}
+
+function assertDisallowedFields(
+  context: string,
+  fields: Readonly<Record<string, unknown>>,
+): void {
+  const provided = Object.entries(fields)
+    .filter(([, value]) => value !== undefined)
+    .map(([name]) => name);
+
+  if (provided.length > 0) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Parameter(s) ${provided.map((name) => `"${name}"`).join(", ")} are not valid for ${context}.`,
+      retryable: false,
+    });
+  }
+}
+
+interface RegisteredPalmoTool<TArgs> {
+  readonly name: PalmoMcpToolName;
+  readonly description: string;
+  readonly schema: z.ZodType<TArgs>;
+  readonly annotations: ToolAnnotations;
+  readonly execute: (args: TArgs) => Promise<CallToolResult>;
+}
+
+export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
+  const version = deps.version ?? getPackageVersion();
+  const mcpServer = new McpServer(
+    {
+      name: PALMO_MCP_SERVER_NAME,
+      version,
+    },
+    {
+      capabilities: {
+        tools: {},
+      },
+    },
+  );
+
+  let activeTransport: AdbTransport | undefined = deps.transport;
+  let activeScrcpyManager: ScrcpySessionManager | undefined = deps.scrcpyManager;
+  let closed = false;
+  const inFlightCalls = new Set<Promise<unknown>>();
+  let drainPromise: Promise<boolean> | undefined;
+  let transportClosePromise: Promise<void> | undefined;
+
+  const getTransport = (): AdbTransport => {
+    if (closed) {
+      throw new PalmoError({
+        code: "SERVER_CLOSED",
+        message: "Palmo MCP server has been closed.",
+        retryable: false,
+      });
+    }
+    if (activeTransport === undefined) {
+      activeTransport =
+        deps.createTransport !== undefined
+          ? deps.createTransport()
+          : new TangoAdbTransport();
+    }
+    return activeTransport;
+  };
+
+  const getScrcpyManager = (): ScrcpySessionManager => {
+    if (closed) {
+      throw new PalmoError({
+        code: "SERVER_CLOSED",
+        message: "Palmo MCP server has been closed.",
+        retryable: false,
+      });
+    }
+    if (activeScrcpyManager === undefined) {
+      const managerOpts: { dataDir?: string; env?: NodeJS.ProcessEnv } = {};
+      if (deps.dataDir !== undefined) {
+        managerOpts.dataDir = deps.dataDir;
+      }
+      if (deps.env !== undefined) {
+        managerOpts.env = deps.env;
+      }
+      activeScrcpyManager =
+        deps.createScrcpyManager !== undefined
+          ? deps.createScrcpyManager()
+          : new ScrcpySessionManager(managerOpts);
+    }
+    return activeScrcpyManager;
+  };
+
+  const reportTransportCloseFailure = (error: unknown): void => {
+    const envelope = toPalmoErrorEnvelope(error);
+    process.stderr.write(
+      `Warning [TRANSPORT_CLOSE_FAILED]: ${envelope.message}\n`,
+    );
+  };
+
+  // Returns true if shutdown drain timed out while calls were still pending.
+  const waitForInFlightCalls = (): Promise<boolean> => {
+    if (drainPromise !== undefined) {
+      return drainPromise;
+    }
+    if (inFlightCalls.size === 0) {
+      drainPromise = Promise.resolve(false);
+      return drainPromise;
+    }
+    const pending = [...inFlightCalls];
+    drainPromise = new Promise<boolean>((resolveDrain) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolveDrain(true);
+        }
+      }, SHUTDOWN_DRAIN_TIMEOUT_MS);
+      timer.unref();
+
+      void Promise.allSettled(pending).then(() => {
+        clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          resolveDrain(false);
+        }
+      });
+    });
+    return drainPromise;
+  };
+
+  const closeTransport = (): Promise<void> => {
+    if (transportClosePromise !== undefined) {
+      return transportClosePromise;
+    }
+    transportClosePromise = (async () => {
+      const pendingBeforeDrain = [...inFlightCalls];
+      const timedOut = await waitForInFlightCalls();
+
+      const scrcpyToClose = activeScrcpyManager;
+      activeScrcpyManager = undefined;
+      if (scrcpyToClose !== undefined) {
+        await Promise.resolve()
+          .then(() => scrcpyToClose.closeAll())
+          .catch(reportTransportCloseFailure);
+      }
+
+      const toClose = activeTransport;
+      activeTransport = undefined;
+      const closeHandle = toClose?.close?.bind(toClose);
+      if (closeHandle !== undefined) {
+        await Promise.resolve()
+          .then(() => closeHandle())
+          .catch(reportTransportCloseFailure);
+      }
+
+      // If any call timed out during drain and finishes later, close once more
+      // so any late scrcpy or ADB session opened during shutdown cannot leak.
+      if (timedOut && pendingBeforeDrain.length > 0) {
+        void Promise.allSettled(pendingBeforeDrain).then(async () => {
+          if (scrcpyToClose !== undefined) {
+            await Promise.resolve()
+              .then(() => scrcpyToClose.closeAll())
+              .catch(reportTransportCloseFailure);
+          }
+          if (closeHandle !== undefined) {
+            await Promise.resolve()
+              .then(() => closeHandle())
+              .catch(reportTransportCloseFailure);
+          }
+        });
+      }
+    })();
+    return transportClosePromise;
+  };
+
+  const trackToolExecution = async (
+    run: () => Promise<CallToolResult>,
+  ): Promise<CallToolResult> => {
+    if (closed) {
+      return formatMcpErrorResult(
+        new PalmoError({
+          code: "SERVER_CLOSED",
+          message: "Palmo MCP server has been closed.",
+          retryable: false,
+        }),
+      );
+    }
+
+    const execution = run();
+    const tracked = execution
+      .catch(() => undefined)
+      .finally(() => {
+        inFlightCalls.delete(tracked);
+      });
+    inFlightCalls.add(tracked);
+    return execution;
+  };
+
+  const toolRegistry = new Map<
+    string,
+    {
+      readonly schema: z.ZodType<unknown>;
+      readonly execute: (args: unknown) => Promise<CallToolResult>;
+    }
+  >();
+
+  function registerPalmoTool<TArgs>(tool: RegisteredPalmoTool<TArgs>): void {
+    const safeExecute = async (args: TArgs): Promise<CallToolResult> => {
+      try {
+        return await tool.execute(args);
+      } catch (error) {
+        return formatMcpErrorResult(error);
+      }
+    };
+
+    mcpServer.registerTool(
+      tool.name,
+      {
+        description: tool.description,
+        inputSchema: tool.schema,
+        annotations: tool.annotations,
+      },
+      async (args) => trackToolExecution(() => safeExecute(args)),
+    );
+
+    toolRegistry.set(tool.name, {
+      schema: tool.schema,
+      execute: (args) => safeExecute(args as TArgs),
+    });
+  }
+
+  registerPalmoTool({
+    name: "device_list",
+    description:
+      "List connected Android devices with serial, state, model, manufacturer, normalized OEM, and Android version.",
+    schema: DeviceListInputSchema,
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    execute: async (args) => {
+      const devices = await listEnrichedDevices(getTransport(), args.device);
+      return formatJsonResult({ devices, count: devices.length });
+    },
+  });
+
+  registerPalmoTool({
+    name: "device_info",
+    description:
+      "Get a compact summary of an Android device (model, OEM, Android version, battery, display resolution, and /data storage).",
+    schema: DeviceInfoInputSchema,
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    execute: async (args) => {
+      const info = await getDeviceInfo(getTransport(), args.device);
+      return formatJsonResult({
+        ...info,
+        guardMode: "strict" as const,
+      });
+    },
+  });
+
+  registerPalmoTool({
+    name: "device_diag",
+    description:
+      "Get structured Android diagnostics (battery, power/wakelocks, RAM, and /data storage) without raw dumpsys noise.",
+    schema: DeviceDiagInputSchema,
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    execute: async (args) => {
+      const diag = await getDeviceDiag(getTransport(), args.device);
+      return formatJsonResult(diag);
+    },
+  });
+
+  registerPalmoTool({
+    name: "app_manage",
+    description:
+      "Manage apps directly via ADB: list installed packages, install a local APK, launch/force-stop a package, or open a safe http(s) URL.",
+    schema: AppManageInputSchema,
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    execute: async (args) => {
+      switch (args.action) {
+        case "list": {
+          assertDisallowedFields('app_manage action="list"', {
+            apkPath: args.apkPath,
+            packageName: args.packageName,
+            url: args.url,
+          });
+          const listOpts: { filter?: AppListFilter } | undefined =
+            args.filter !== undefined ? { filter: args.filter } : undefined;
+          const result = await listApps(getTransport(), args.device, listOpts);
+          return formatJsonResult(result);
+        }
+        case "install": {
+          assertDisallowedFields('app_manage action="install"', {
+            filter: args.filter,
+            packageName: args.packageName,
+            url: args.url,
+          });
+          if (args.apkPath === undefined) {
+            throw new PalmoError({
+              code: "INVALID_ARGUMENTS",
+              message: 'Parameter "apkPath" is required when app_manage action="install".',
+              retryable: false,
+            });
+          }
+          const result = await installApp(getTransport(), args.device, args.apkPath);
+          return formatJsonResult(result);
+        }
+        case "launch": {
+          assertDisallowedFields('app_manage action="launch"', {
+            filter: args.filter,
+            apkPath: args.apkPath,
+            url: args.url,
+          });
+          if (args.packageName === undefined) {
+            throw new PalmoError({
+              code: "INVALID_ARGUMENTS",
+              message: 'Parameter "packageName" is required when app_manage action="launch".',
+              retryable: false,
+            });
+          }
+          const result = await launchApp(getTransport(), args.device, args.packageName);
+          return formatJsonResult(result);
+        }
+        case "stop": {
+          assertDisallowedFields('app_manage action="stop"', {
+            filter: args.filter,
+            apkPath: args.apkPath,
+            url: args.url,
+          });
+          if (args.packageName === undefined) {
+            throw new PalmoError({
+              code: "INVALID_ARGUMENTS",
+              message: 'Parameter "packageName" is required when app_manage action="stop".',
+              retryable: false,
+            });
+          }
+          const result = await stopApp(getTransport(), args.device, args.packageName);
+          return formatJsonResult(result);
+        }
+        case "open-url": {
+          assertDisallowedFields('app_manage action="open-url"', {
+            filter: args.filter,
+            apkPath: args.apkPath,
+            packageName: args.packageName,
+          });
+          if (args.url === undefined) {
+            throw new PalmoError({
+              code: "INVALID_ARGUMENTS",
+              message: 'Parameter "url" is required when app_manage action="open-url".',
+              retryable: false,
+            });
+          }
+          const result = await openUrl(getTransport(), args.device, args.url);
+          return formatJsonResult(result);
+        }
+      }
+    },
+  });
+
+  registerPalmoTool({
+    name: "debloat",
+    description:
+      'Sync the external UAD-ng catalog or plan/apply safe debloat ("dry-run" by default, Recommended tier by default, anti-bootloop protected, reversible via undo).',
+    schema: DebloatInputSchema,
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    execute: async (args) => {
+      if (args.action === "sync") {
+        assertDisallowedFields('debloat action="sync"', {
+          device: args.device,
+          includeAdvanced: args.includeAdvanced,
+          mode: args.mode,
+          packages: args.packages,
+        });
+        const syncOpts: { fetchImpl?: typeof fetch; env?: NodeJS.ProcessEnv } = {};
+        if (deps.fetchImpl !== undefined) {
+          syncOpts.fetchImpl = deps.fetchImpl;
+        }
+        if (deps.env !== undefined) {
+          syncOpts.env = deps.env;
+        }
+        const result = await syncUadCatalog(
+          deps.dataDir,
+          syncOpts as SyncUadCatalogOptions,
+        );
+        return formatJsonResult(result);
+      }
+
+      const catalog = await loadUadCatalog(deps.dataDir, deps.env);
+      const store = buildHistoryStore(deps);
+
+      const debloatOpts: {
+        serial?: string;
+        dryRun: boolean;
+        includeAdvanced: boolean;
+        action?: DebloatAction;
+        packages?: readonly string[];
+      } = {
+        dryRun: args.action !== "apply",
+        includeAdvanced: args.includeAdvanced === true,
+      };
+      if (args.device !== undefined) {
+        debloatOpts.serial = args.device;
+      }
+      if (args.mode !== undefined) {
+        debloatOpts.action = args.mode;
+      }
+      if (args.packages !== undefined) {
+        debloatOpts.packages = args.packages;
+      }
+
+      const result = await runDebloat(
+        getTransport(),
+        catalog,
+        store,
+        debloatOpts as RunDebloatOptions,
+      );
+      return formatJsonResult(result);
+    },
+  });
+
+  registerPalmoTool({
+    name: "profile_apply",
+    description:
+      'Preview ("dry-run", default), apply idempotently with undo history ("apply"), or check compliance ("verify") for a declarative YAML device profile.',
+    schema: ProfileApplyInputSchema,
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    execute: async (args) => {
+      const profile = await loadProfile(args.profilePath);
+
+      if (args.action === "verify") {
+        const verifyOpts: { serial?: string } = {};
+        if (args.device !== undefined) {
+          verifyOpts.serial = args.device;
+        }
+        const result = await verifyProfile(
+          getTransport(),
+          profile,
+          verifyOpts as VerifyProfileOptions,
+        );
+        return formatJsonResult(result);
+      }
+
+      const store = buildHistoryStore(deps);
+      const applyOpts: { serial?: string; dryRun: boolean } = {
+        dryRun: args.action !== "apply",
+      };
+      if (args.device !== undefined) {
+        applyOpts.serial = args.device;
+      }
+
+      const result = await applyProfile(
+        getTransport(),
+        profile,
+        store,
+        applyOpts as ApplyProfileOptions,
+      );
+      return formatJsonResult(result);
+    },
+  });
+
+  registerPalmoTool({
+    name: "undo",
+    description:
+      "Revert changes recorded in PALMO_DATA_DIR/history/<historyId>.json in reverse order (packages, settings, appops, standby buckets).",
+    schema: UndoInputSchema,
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    execute: async (args) => {
+      const store = buildHistoryStore(deps);
+      const result = await undoHistory(
+        getTransport(),
+        store,
+        args.historyId,
+        args.device,
+      );
+      return formatJsonResult(result);
+    },
+  });
+
+  registerPalmoTool({
+    name: "ui_snapshot",
+    description:
+      'Capture a compact clickable UI element tree (e1..eN + stateHash) in "snapshot" mode (default) or an on-demand resized PNG in "screenshot" mode, enforcing strict privacy guard by default.',
+    schema: UiSnapshotInputSchema,
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    execute: async (args) => {
+      const guardOptions = buildUiGuardOptions(args, deps.env);
+
+      if (args.mode === "screenshot") {
+        assertDisallowedFields('ui_snapshot mode="screenshot"', {
+          maxNodes: args.maxNodes,
+        });
+        const screenshotOpts: {
+          guardOptions: UiGuardOptions;
+          includeBase64: boolean;
+          maxDimension?: number;
+          driver?: UiDriver;
+          scrcpyManager: ScrcpySessionManager;
+          env?: NodeJS.ProcessEnv;
+        } = {
+          guardOptions,
+          includeBase64: true,
+          scrcpyManager: getScrcpyManager(),
+        };
+        if (deps.env !== undefined) {
+          screenshotOpts.env = deps.env;
+        }
+        if (args.maxDimension !== undefined) {
+          screenshotOpts.maxDimension = args.maxDimension;
+        }
+        if (args.driver !== undefined) {
+          screenshotOpts.driver = args.driver;
+        }
+
+        const result = await captureScreenshot(
+          getTransport(),
+          args.device,
+          screenshotOpts as CaptureScreenshotOptions,
+        );
+
+        if (result.base64 === undefined || result.base64.length === 0) {
+          throw new PalmoError({
+            code: "SCREENSHOT_FAILED",
+            message: "Screenshot capture completed without base64 PNG data.",
+            retryable: true,
+          });
+        }
+
+        const summary = {
+          serial: result.serial,
+          driver: result.driver,
+          mimeType: result.mimeType,
+          width: result.width,
+          height: result.height,
+          originalWidth: result.originalWidth,
+          originalHeight: result.originalHeight,
+          resized: result.resized,
+          byteLength: result.byteLength,
+          sha256: result.sha256,
+          capturedAt: result.capturedAt,
+        };
+
+        return {
+          content: [
+            {
+              type: "image",
+              data: result.base64,
+              mimeType: result.mimeType,
+            },
+            {
+              type: "text",
+              text: JSON.stringify(summary),
+            },
+          ],
+        };
+      }
+
+      assertDisallowedFields('ui_snapshot mode="snapshot"', {
+        maxDimension: args.maxDimension,
+        driver: args.driver,
+      });
+      const snapshotOpts: {
+        guardOptions: UiGuardOptions;
+        maxNodes?: number;
+        env?: NodeJS.ProcessEnv;
+      } = {
+        guardOptions,
+      };
+      if (args.maxNodes !== undefined) {
+        snapshotOpts.maxNodes = args.maxNodes;
+      }
+      if (deps.env !== undefined) {
+        snapshotOpts.env = deps.env;
+      }
+
+      const result = await captureUiSnapshot(
+        getTransport(),
+        args.device,
+        snapshotOpts as CaptureUiSnapshotOptions,
+      );
+      return formatJsonResult(result);
+    },
+  });
+
+  registerPalmoTool({
+    name: "ui_act",
+    description:
+      "Execute a batch of UI actions (tap, type, swipe, key, wait) with optional expectedStateHash staleness check, strict privacy guard by default, and optional post-action snapshot.",
+    schema: UiActInputSchema,
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    execute: async (args) => {
+      const guardOptions = buildUiGuardOptions(args, deps.env);
+      const actOpts: {
+        actions: readonly UiActionInput[];
+        expectedStateHash?: string;
+        thenSnapshot?: boolean;
+        guardOptions: UiGuardOptions;
+        maxNodes?: number;
+        driver?: UiDriver;
+        scrcpyManager: ScrcpySessionManager;
+        env?: NodeJS.ProcessEnv;
+      } = {
+        actions: args.actions,
+        guardOptions,
+        scrcpyManager: getScrcpyManager(),
+      };
+      if (deps.env !== undefined) {
+        actOpts.env = deps.env;
+      }
+      if (args.expectedStateHash !== undefined) {
+        actOpts.expectedStateHash = args.expectedStateHash;
+      }
+      if (args.thenSnapshot === true) {
+        actOpts.thenSnapshot = true;
+      }
+      if (args.maxNodes !== undefined) {
+        actOpts.maxNodes = args.maxNodes;
+      }
+      if (args.driver !== undefined) {
+        actOpts.driver = args.driver;
+      }
+
+      const result = await runUiActions(
+        getTransport(),
+        args.device,
+        actOpts as RunUiActionsOptions,
+      );
+      return formatJsonResult(result);
+    },
+  });
+
+  // Enforce structured Palmo JSON error envelopes for every tools/call failure,
+  // including unknown tools and Zod input validation failures.
+  mcpServer.server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    if (closed) {
+      return formatMcpErrorResult(
+        new PalmoError({
+          code: "SERVER_CLOSED",
+          message: "Palmo MCP server has been closed.",
+          retryable: false,
+        }),
+      );
+    }
+
+    const toolName = request.params.name;
+    const entry = toolRegistry.get(toolName);
+    if (entry === undefined) {
+      return formatMcpErrorResult(
+        new PalmoError({
+          code: "TOOL_NOT_FOUND",
+          message: `Unknown Palmo MCP tool "${toolName}".`,
+          retryable: false,
+        }),
+      );
+    }
+
+    const parsed = entry.schema.safeParse(request.params.arguments ?? {});
+    if (!parsed.success) {
+      return formatMcpErrorResult(
+        new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: `Invalid arguments for "${toolName}": ${formatZodIssues(parsed.error)}`,
+          retryable: false,
+        }),
+      );
+    }
+
+    return trackToolExecution(() => entry.execute(parsed.data));
+  });
+
+  const originalClose = mcpServer.close.bind(mcpServer);
+  mcpServer.close = async (): Promise<void> => {
+    closed = true;
+    try {
+      await waitForInFlightCalls();
+      await originalClose();
+    } finally {
+      await closeTransport();
+    }
+  };
+
+  mcpServer.server.onclose = () => {
+    closed = true;
+    void closeTransport();
+  };
+
+  return mcpServer;
+}

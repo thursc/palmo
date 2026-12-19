@@ -1,0 +1,1565 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { parse as parseYaml } from "yaml";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { AdbDeviceSummary, AdbTransport } from "../../src/core/adb/transport.js";
+import { encodePng, parsePngDimensions } from "../../src/core/ui/screenshot.js";
+import {
+  ScrcpySessionManager,
+  type FastUiSession,
+} from "../../src/core/ui/scrcpy.js";
+import { runStdioMcpServer } from "../../src/mcp/index.js";
+import {
+  createPalmoMcpServer,
+  type PalmoMcpServerDeps,
+} from "../../src/mcp/server.js";
+
+const EXPECTED_SPEC_TOOL_NAMES = [
+  "device_list",
+  "device_info",
+  "device_diag",
+  "app_manage",
+  "debloat",
+  "profile_apply",
+  "undo",
+  "ui_snapshot",
+  "ui_act",
+] as const;
+
+const tempDirs: string[] = [];
+
+function createTempDir(prefix = "palmo-mcp-test-"): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir !== undefined) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+const SAFE_ACTIVITIES = [
+  "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+  "  mResumedActivity: ActivityRecord{abc u0 com.example.shop/.MainActivity t12}",
+].join("\n");
+
+const SAFE_WINDOWS = [
+  "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+  "  Window #1 Window{111 u0 com.example.shop/com.example.shop.MainActivity}:",
+  "    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true",
+  "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=LAYOUT_IN_SCREEN}",
+  "  mCurrentFocus=Window{111 u0 com.example.shop/com.example.shop.MainActivity}",
+].join("\n");
+
+const SENSITIVE_ACTIVITIES = [
+  "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+  "  mResumedActivity: ActivityRecord{abc u0 com.nu.production/.MainActivity t15}",
+].join("\n");
+
+const SECURE_WINDOWS = [
+  "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+  "  Window #1 Window{222 u0 com.nu.production/com.nu.production.MainActivity}:",
+  "    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true",
+  "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=FLAG_SECURE}",
+  "  mCurrentFocus=Window{222 u0 com.nu.production/com.nu.production.MainActivity}",
+].join("\n");
+
+const SAMPLE_UI_XML = [
+  '<?xml version="1.0" encoding="UTF-8"?>',
+  '<hierarchy rotation="0">',
+  '  <node index="0" text="Continue" resource-id="com.example.shop:id/btn_continue" class="android.widget.Button" package="com.example.shop" content-desc="Continue button" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[100,200][300,280]" />',
+  '  <node index="1" text="" resource-id="com.example.shop:id/input_name" class="android.widget.EditText" package="com.example.shop" content-desc="Name input" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[100,320][500,400]" />',
+  "</hierarchy>",
+].join("\n");
+
+const SAMPLE_UI_XML_AFTER = [
+  '<?xml version="1.0" encoding="UTF-8"?>',
+  '<hierarchy rotation="0">',
+  '  <node index="0" text="Done" resource-id="com.example.shop:id/btn_done" class="android.widget.Button" package="com.example.shop" content-desc="Done button" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[100,200][300,280]" />',
+  "</hierarchy>",
+].join("\n");
+
+function makeSamplePng(width = 32, height = 16): Uint8Array {
+  const pixels = new Uint8Array(width * height * 4);
+  for (let i = 0; i < width * height; i += 1) {
+    pixels[i * 4] = 0x22;
+    pixels[i * 4 + 1] = 0x88;
+    pixels[i * 4 + 2] = 0xcc;
+    pixels[i * 4 + 3] = 0xff;
+  }
+  return encodePng(width, height, 4, pixels);
+}
+
+interface MockDeviceState {
+  sensitiveScreen: boolean;
+  uiXml: string;
+  disabledPackages: Set<string>;
+  settingsGlobal: Map<string, string>;
+  shellCommands: string[];
+  failNextShellWith?: Error;
+}
+
+function createMockTransport(options?: {
+  devices?: readonly AdbDeviceSummary[];
+}): {
+  readonly transport: AdbTransport;
+  readonly state: MockDeviceState;
+  readonly closeSpy: ReturnType<typeof vi.fn>;
+  readonly installApkSpy: ReturnType<typeof vi.fn>;
+} {
+  const state: MockDeviceState = {
+    sensitiveScreen: false,
+    uiXml: SAMPLE_UI_XML,
+    disabledPackages: new Set<string>(),
+    settingsGlobal: new Map<string, string>([["window_animation_scale", "1"]]),
+    shellCommands: [],
+  };
+
+  const devices: readonly AdbDeviceSummary[] = options?.devices ?? [
+    { serial: "EMU-001", state: "device", model: "Pixel_9" },
+  ];
+
+  const closeSpy = vi.fn(async () => undefined);
+  const installApkSpy = vi.fn(async (_serial: string, _apkPath: string) => ({
+    stdout: "Success\n",
+    stderr: "",
+    exitCode: 0,
+    truncated: false,
+  }));
+
+  const transport: AdbTransport = {
+    listDevices: vi.fn(async () => devices),
+    getDeviceProps: vi.fn(async (serial) => {
+      if (serial === "SAM-002") {
+        return {
+          "ro.product.model": "SM-A556E",
+          "ro.product.manufacturer": "samsung",
+          "ro.product.brand": "samsung",
+          "ro.build.version.release": "15",
+          "ro.build.version.sdk": "35",
+          "ro.miui.ui.version.name": "",
+        };
+      }
+      return {
+        "ro.product.model": "Pixel 9",
+        "ro.product.manufacturer": "Google",
+        "ro.product.brand": "google",
+        "ro.build.version.release": "16",
+        "ro.build.version.sdk": "36",
+        "ro.miui.ui.version.name": "",
+      };
+    }),
+    shell: vi.fn(async (_serial, command) => {
+      const rawCmd = Array.isArray(command) ? command.join(" ") : command;
+      const cmd = rawCmd.replaceAll("'", "");
+      state.shellCommands.push(cmd);
+
+      if (state.failNextShellWith !== undefined) {
+        const err = state.failNextShellWith;
+        state.failNextShellWith = undefined;
+        throw err;
+      }
+
+      if (cmd === "dumpsys battery") {
+        return {
+          stdout:
+            "  USB powered: true\n  status: 2\n  level: 84\n  scale: 100\n  temperature: 295\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd === "wm size") {
+        return {
+          stdout: "Physical size: 1080x2400\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd === "df -k /data") {
+        return {
+          stdout:
+            "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/block/dm-1 104857600 41943040 62914560 40% /data\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd === "dumpsys power") {
+        return {
+          stdout:
+            "  mWakefulness=Awake\nWake Locks: size=1\n  PARTIAL_WAKE_LOCK 'AudioMix' ACQ=-10s (uid=1041 pid=500)\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd === "cat /proc/meminfo") {
+        return {
+          stdout:
+            "MemTotal: 8388608 kB\nMemFree: 1048576 kB\nMemAvailable: 4194304 kB\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("dumpsys activity activities")) {
+        return {
+          stdout: state.sensitiveScreen ? SENSITIVE_ACTIVITIES : SAFE_ACTIVITIES,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return {
+          stdout: state.sensitiveScreen ? SECURE_WINDOWS : SAFE_WINDOWS,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("uiautomator dump ")) {
+        return {
+          stdout: "UI hierchary dumped to: /data/local/tmp/ui.xml\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("cat /data/local/tmp/palmo-ui-")) {
+        return {
+          stdout: state.uiXml,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("rm -f /data/local/tmp/palmo-ui-")) {
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.startsWith("input ")) {
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.startsWith("pm list packages")) {
+        const allEntries = [
+          "package:/data/app/com.example.user/base.apk=com.example.user",
+          "package:/product/app/BloatSafe/BloatSafe.apk=com.example.bloat.safe",
+          "package:/system/priv-app/SystemUI/SystemUI.apk=com.android.systemui",
+          "package:/system/priv-app/UnsafePkg/UnsafePkg.apk=com.example.unsafe.core",
+        ];
+        if (cmd.includes(" -d")) {
+          const disabledLines = [...state.disabledPackages].map(
+            (pkg) => `package:/product/app/${pkg}/base.apk=${pkg}`,
+          );
+          return {
+            stdout: disabledLines.join("\n") + (disabledLines.length > 0 ? "\n" : ""),
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.includes(" -3")) {
+          return {
+            stdout: `${allEntries[0]}\n`,
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.includes(" -s")) {
+          return {
+            stdout: `${allEntries.slice(1).join("\n")}\n`,
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.includes(" -e")) {
+          const enabledLines = allEntries.filter(
+            (line) => !state.disabledPackages.has(line.split("=")[1] ?? ""),
+          );
+          return {
+            stdout: `${enabledLines.join("\n")}\n`,
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        return {
+          stdout: `${allEntries.join("\n")}\n`,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("cmd package resolve-activity ")) {
+        return {
+          stdout: "com.example.user/.MainActivity\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("am start ")) {
+        return {
+          stdout: "Starting: Intent { act=android.intent.action.VIEW }\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("am force-stop ")) {
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.startsWith("pm disable-user --user 0 ")) {
+        const pkg = cmd.replace("pm disable-user --user 0 ", "").replaceAll("'", "");
+        state.disabledPackages.add(pkg);
+        return {
+          stdout: `Package ${pkg} new state: disabled-user\n`,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("pm enable --user 0 ")) {
+        const pkg = cmd.replace("pm enable --user 0 ", "").replaceAll("'", "");
+        state.disabledPackages.delete(pkg);
+        return {
+          stdout: `Package ${pkg} new state: enabled\n`,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("settings list global")) {
+        const lines = [...state.settingsGlobal.entries()].map(
+          ([key, value]) => `${key}=${value}`,
+        );
+        return {
+          stdout: `${lines.join("\n")}\n`,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("settings get global ")) {
+        const key = cmd.replace("settings get global ", "").replaceAll("'", "");
+        const value = state.settingsGlobal.get(key);
+        return {
+          stdout: `${value ?? "null"}\n`,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("settings put global ")) {
+        const parts = cmd
+          .replace("settings put global ", "")
+          .split(" ")
+          .map((token) => token.replaceAll("'", ""));
+        const [key, value] = parts;
+        if (key !== undefined && value !== undefined) {
+          state.settingsGlobal.set(key, value);
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.startsWith("settings delete global ")) {
+        const key = cmd.replace("settings delete global ", "").replaceAll("'", "");
+        state.settingsGlobal.delete(key);
+        return {
+          stdout: "Deleted 1 rows\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    }),
+    shellBinary: vi.fn(async () => ({
+      stdout: makeSamplePng(32, 16),
+      stderr: "",
+      exitCode: 0,
+      truncated: false,
+    })),
+    installApk: installApkSpy,
+    enqueue: vi.fn(async (_serial, task) => task()),
+    close: closeSpy,
+  };
+
+  return { transport, state, closeSpy, installApkSpy };
+}
+
+async function connectTestClient(deps: PalmoMcpServerDeps): Promise<{
+  readonly client: Client;
+  readonly close: () => Promise<void>;
+}> {
+  const isolatedDeps: PalmoMcpServerDeps =
+    deps.dataDir === undefined && deps.env === undefined
+      ? { ...deps, dataDir: createTempDir(), env: {} }
+      : deps;
+  const server = createPalmoMcpServer(isolatedDeps);
+  const client = new Client({ name: "palmo-test-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+  await Promise.all([
+    server.connect(serverTransport),
+    client.connect(clientTransport),
+  ]);
+
+  return {
+    client,
+    close: async () => {
+      await client.close();
+      await server.close();
+    },
+  };
+}
+
+function getSingleTextJson(result: Awaited<ReturnType<Client["callTool"]>>): unknown {
+  const content = (result as { readonly content: readonly Record<string, unknown>[] }).content;
+  expect(content.length).toBeGreaterThanOrEqual(1);
+  const textBlock = content.find((block) => block.type === "text");
+  expect(textBlock).toBeDefined();
+  return JSON.parse(String(textBlock?.text ?? ""));
+}
+
+describe("Palmo MCP server (stdio tools contract)", () => {
+  it("exposes exactly the 9 registered tools with strict object inputSchemas and lazy transport", async () => {
+    const createTransportSpy = vi.fn(() => createMockTransport().transport);
+    const { client, close } = await connectTestClient({
+      createTransport: createTransportSpy,
+    });
+
+    try {
+      const listed = await client.listTools();
+      const names = listed.tools.map((tool) => tool.name);
+
+      expect(listed.tools).toHaveLength(9);
+      expect(names).toEqual([...EXPECTED_SPEC_TOOL_NAMES]);
+
+      for (const tool of listed.tools) {
+        expect(tool.description?.trim().length).toBeGreaterThan(10);
+        expect(tool.inputSchema.type).toBe("object");
+        expect(tool.inputSchema.additionalProperties).toBe(false);
+      }
+
+      // Lazy transport: listing tools must not open ADB connections.
+      expect(createTransportSpy).not.toHaveBeenCalled();
+    } finally {
+      await close();
+    }
+  });
+
+  it("executes device_list, device_info, and device_diag via real MCP Client", async () => {
+    const { transport, closeSpy } = createMockTransport({
+      devices: [
+        { serial: "EMU-001", state: "device", model: "Pixel_9" },
+        { serial: "SAM-002", state: "device", model: "SM-A556E" },
+      ],
+    });
+    const { client, close } = await connectTestClient({ transport });
+
+    try {
+      const listRes = await client.callTool({ name: "device_list", arguments: {} });
+      expect(listRes.isError).not.toBe(true);
+      const listPayload = getSingleTextJson(listRes) as {
+        count: number;
+        devices: Array<{ serial: string; oem: string }>;
+      };
+      expect(listPayload.count).toBe(2);
+      expect(listPayload.devices.map((d) => [d.serial, d.oem])).toEqual([
+        ["EMU-001", "google"],
+        ["SAM-002", "samsung"],
+      ]);
+
+      const infoRes = await client.callTool({
+        name: "device_info",
+        arguments: { device: "EMU-001" },
+      });
+      expect(infoRes.isError).not.toBe(true);
+      const infoPayload = getSingleTextJson(infoRes) as {
+        serial: string;
+        guardMode: string;
+        battery: { level: number };
+        display: { physical: { width: number; height: number } };
+      };
+      expect(infoPayload.serial).toBe("EMU-001");
+      expect(infoPayload.guardMode).toBe("strict");
+      expect(infoPayload.battery.level).toBe(84);
+      expect(infoPayload.display.physical).toEqual({ width: 1080, height: 2400 });
+
+      const diagRes = await client.callTool({
+        name: "device_diag",
+        arguments: { device: "EMU-001" },
+      });
+      expect(diagRes.isError).not.toBe(true);
+      const diagPayload = getSingleTextJson(diagRes) as {
+        serial: string;
+        memory: { totalMb: number };
+        power: { activeWakelockCount: number };
+      };
+      expect(diagPayload.serial).toBe("EMU-001");
+      expect(diagPayload.memory.totalMb).toBe(8_192);
+      expect(diagPayload.power.activeWakelockCount).toBe(1);
+    } finally {
+      await close();
+    }
+
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("executes app_manage (list, install, launch, stop, open-url) and blocks unsafe URL schemes", async () => {
+    const dir = createTempDir();
+    const apkPath = path.join(dir, "sample.apk");
+    writeFileSync(apkPath, Buffer.from("PK\x03\x04dummy-apk-payload"));
+
+    const { transport, state, installApkSpy } = createMockTransport();
+    const { client, close } = await connectTestClient({ transport, dataDir: dir });
+
+    try {
+      const listRes = await client.callTool({
+        name: "app_manage",
+        arguments: { action: "list", filter: "user" },
+      });
+      expect(listRes.isError).not.toBe(true);
+      expect(getSingleTextJson(listRes)).toMatchObject({
+        serial: "EMU-001",
+        filter: "user",
+        count: 1,
+      });
+
+      const installRes = await client.callTool({
+        name: "app_manage",
+        arguments: { action: "install", apkPath },
+      });
+      expect(installRes.isError).not.toBe(true);
+      expect(getSingleTextJson(installRes)).toMatchObject({
+        serial: "EMU-001",
+        installed: true,
+      });
+      expect(installApkSpy).toHaveBeenCalledTimes(1);
+
+      const launchRes = await client.callTool({
+        name: "app_manage",
+        arguments: { action: "launch", packageName: "com.example.user" },
+      });
+      expect(launchRes.isError).not.toBe(true);
+      expect(getSingleTextJson(launchRes)).toMatchObject({
+        launched: true,
+        packageName: "com.example.user",
+      });
+
+      const stopRes = await client.callTool({
+        name: "app_manage",
+        arguments: { action: "stop", packageName: "com.example.user" },
+      });
+      expect(stopRes.isError).not.toBe(true);
+      expect(getSingleTextJson(stopRes)).toMatchObject({
+        stopped: true,
+        packageName: "com.example.user",
+      });
+
+      const openRes = await client.callTool({
+        name: "app_manage",
+        arguments: { action: "open-url", url: "https://example.org/docs" },
+      });
+      expect(openRes.isError).not.toBe(true);
+      expect(getSingleTextJson(openRes)).toMatchObject({
+        opened: true,
+        url: "https://example.org/docs",
+      });
+
+      const commandsBeforeUnsafe = state.shellCommands.length;
+      for (const badUrl of [
+        "tel:+5511999999999",
+        "ussd:*#06#",
+        "sms:12345",
+        "intent://scan/#Intent;end",
+      ]) {
+        const unsafeRes = await client.callTool({
+          name: "app_manage",
+          arguments: { action: "open-url", url: badUrl },
+        });
+        expect(unsafeRes.isError).toBe(true);
+        expect(getSingleTextJson(unsafeRes)).toMatchObject({
+          error: {
+            code: "UNSAFE_URL",
+            retryable: false,
+          },
+        });
+      }
+      expect(state.shellCommands.length).toBe(commandsBeforeUnsafe);
+    } finally {
+      await close();
+    }
+  });
+
+  it("executes debloat (sync without ADB, safe dry-run default, apply with anti-bootloop) and undo", async () => {
+    const dir = createTempDir();
+    const uadPayload = {
+      "com.example.user": {
+        list: "Misc",
+        description: "User-installed app marked Recommended to verify automatic debloat skips it",
+        dependencies: [],
+        neededBy: [],
+        labels: [],
+        removal: "Recommended",
+      },
+      "com.example.bloat.safe": {
+        list: "Misc",
+        description: "Safe bloatware fixture",
+        dependencies: [],
+        neededBy: [],
+        labels: [],
+        removal: "Recommended",
+      },
+      "com.android.systemui": {
+        list: "Aosp",
+        description: "Pretend recommended to test anti-bootloop override",
+        dependencies: [],
+        neededBy: [],
+        labels: [],
+        removal: "Recommended",
+      },
+      "com.example.unsafe.core": {
+        list: "Aosp",
+        description: "Unsafe package",
+        dependencies: [],
+        neededBy: [],
+        labels: [],
+        removal: "Unsafe",
+      },
+    };
+
+    const fetchMock = vi.fn<typeof fetch>(
+      async () =>
+        new Response(JSON.stringify(uadPayload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    const { transport, state } = createMockTransport();
+    const createTransportSpy = vi.fn(() => transport);
+    const { client, close } = await connectTestClient({
+      createTransport: createTransportSpy,
+      dataDir: dir,
+      fetchImpl: fetchMock,
+    });
+
+    try {
+      // 1. sync downloads into tempDataDir without creating ADB transport
+      const syncRes = await client.callTool({
+        name: "debloat",
+        arguments: { action: "sync" },
+      });
+      expect(syncRes.isError).not.toBe(true);
+      expect(getSingleTextJson(syncRes)).toMatchObject({
+        packageCount: 4,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(createTransportSpy).not.toHaveBeenCalled();
+
+      // 2. default action is safe dry-run
+      const dryRes = await client.callTool({
+        name: "debloat",
+        arguments: {},
+      });
+      expect(dryRes.isError).not.toBe(true);
+      const dryPayload = getSingleTextJson(dryRes) as {
+        dryRun: boolean;
+        historyId: string | null;
+        planned: Array<{ packageName: string }>;
+        blocked: Array<{ packageName: string }>;
+      };
+      expect(dryPayload.dryRun).toBe(true);
+      expect(dryPayload.historyId).toBeNull();
+      expect(dryPayload.planned.map((item) => item.packageName)).toEqual([
+        "com.example.bloat.safe",
+      ]);
+      expect(dryPayload.blocked.map((item) => item.packageName)).toContain(
+        "com.android.systemui",
+      );
+      expect(state.disabledPackages.size).toBe(0);
+
+      // 3. apply mutates only safe package and saves undo record
+      const applyRes = await client.callTool({
+        name: "debloat",
+        arguments: { action: "apply", mode: "disable" },
+      });
+      expect(applyRes.isError).not.toBe(true);
+      const applyPayload = getSingleTextJson(applyRes) as {
+        dryRun: boolean;
+        historyId: string | null;
+        applied: Array<{ packageName: string }>;
+      };
+      expect(applyPayload.dryRun).toBe(false);
+      expect(applyPayload.historyId).toBeTruthy();
+      expect(applyPayload.applied.map((item) => item.packageName)).toEqual([
+        "com.example.bloat.safe",
+      ]);
+      expect(state.disabledPackages.has("com.example.bloat.safe")).toBe(true);
+      expect(state.disabledPackages.has("com.android.systemui")).toBe(false);
+
+      // 4. undo reverts the disabled package
+      const undoRes = await client.callTool({
+        name: "undo",
+        arguments: { historyId: applyPayload.historyId as string },
+      });
+      expect(undoRes.isError).not.toBe(true);
+      expect(getSingleTextJson(undoRes)).toMatchObject({
+        id: applyPayload.historyId,
+        revertedCount: 1,
+      });
+      expect(state.disabledPackages.has("com.example.bloat.safe")).toBe(false);
+    } finally {
+      await close();
+    }
+  });
+
+  it("executes profile_apply (safe dry-run default, idempotent apply, verify) and undo", async () => {
+    const dir = createTempDir();
+    const profilePath = path.join(dir, "tablet.yaml");
+    writeFileSync(
+      profilePath,
+      [
+        "name: test-tablet",
+        "guardMode: open",
+        "settings:",
+        "  global:",
+        '    window_animation_scale: "0"',
+        '    stay_on_while_plugged_in: "7"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const { transport, state } = createMockTransport();
+    const { client, close } = await connectTestClient({ transport, dataDir: dir });
+
+    try {
+      // 1. Default action is dry-run
+      const dryRes = await client.callTool({
+        name: "profile_apply",
+        arguments: { profilePath },
+      });
+      expect(dryRes.isError).not.toBe(true);
+      const dryPayload = getSingleTextJson(dryRes) as {
+        dryRun: boolean;
+        planned: unknown[];
+        historyId: string | null;
+      };
+      expect(dryPayload.dryRun).toBe(true);
+      expect(dryPayload.planned).toHaveLength(2);
+      expect(dryPayload.historyId).toBeNull();
+      expect(state.settingsGlobal.get("window_animation_scale")).toBe("1");
+
+      // 2. Apply writes changes and returns historyId
+      const applyRes = await client.callTool({
+        name: "profile_apply",
+        arguments: { action: "apply", profilePath },
+      });
+      expect(applyRes.isError).not.toBe(true);
+      const applyPayload = getSingleTextJson(applyRes) as {
+        dryRun: boolean;
+        applied: unknown[];
+        historyId: string | null;
+      };
+      expect(applyPayload.dryRun).toBe(false);
+      expect(applyPayload.applied).toHaveLength(2);
+      expect(applyPayload.historyId).toBeTruthy();
+
+      // 3. Second apply is idempotent (0 changes)
+      const secondApplyRes = await client.callTool({
+        name: "profile_apply",
+        arguments: { action: "apply", profilePath },
+      });
+      expect(secondApplyRes.isError).not.toBe(true);
+      expect(getSingleTextJson(secondApplyRes)).toMatchObject({
+        applied: [],
+        historyId: null,
+      });
+
+      // 4. Verify confirms compliance
+      const verifyRes = await client.callTool({
+        name: "profile_apply",
+        arguments: { action: "verify", profilePath },
+      });
+      expect(verifyRes.isError).not.toBe(true);
+      expect(getSingleTextJson(verifyRes)).toMatchObject({
+        compliant: true,
+        driftCount: 0,
+      });
+
+      // 5. Undo restores original value and deletes previously absent key
+      const undoRes = await client.callTool({
+        name: "undo",
+        arguments: { historyId: applyPayload.historyId as string },
+      });
+      expect(undoRes.isError).not.toBe(true);
+      expect(state.settingsGlobal.get("window_animation_scale")).toBe("1");
+      expect(state.settingsGlobal.has("stay_on_while_plugged_in")).toBe(false);
+    } finally {
+      await close();
+    }
+  });
+
+  it("executes ui_snapshot (snapshot + native image screenshot) and ui_act with strict guard and staleness checks", async () => {
+    const { transport, state } = createMockTransport();
+    const { client, close } = await connectTestClient({ transport });
+
+    try {
+      // 1. Default snapshot mode returns compact e1..eN + stateHash
+      const snapRes = await client.callTool({
+        name: "ui_snapshot",
+        arguments: { maxNodes: 50 },
+      });
+      expect(snapRes.isError).not.toBe(true);
+      const snapPayload = getSingleTextJson(snapRes) as {
+        serial: string;
+        stateHash: string;
+        elements: Array<{ ref: string; text: string }>;
+      };
+      expect(snapPayload.serial).toBe("EMU-001");
+      expect(snapPayload.stateHash).toMatch(/^[0-9a-f]{16}$/);
+      expect(snapPayload.elements.map((el) => el.ref)).toEqual(["e1", "e2"]);
+
+      // 2. Screenshot mode returns native MCP image block (image/png base64) + short text summary
+      const shotRes = await client.callTool({
+        name: "ui_snapshot",
+        arguments: { mode: "screenshot", maxDimension: 16 },
+      });
+      expect(shotRes.isError).not.toBe(true);
+      const blocks = (shotRes as { readonly content: readonly Record<string, unknown>[] })
+        .content;
+      expect(blocks).toHaveLength(2);
+
+      const imageBlock = blocks[0];
+      const textBlock = blocks[1];
+      expect(imageBlock?.type).toBe("image");
+      expect(imageBlock?.mimeType).toBe("image/png");
+      expect(typeof imageBlock?.data).toBe("string");
+
+      const decodedPng = Buffer.from(String(imageBlock?.data), "base64");
+      expect(parsePngDimensions(decodedPng)).toEqual({ width: 16, height: 8 });
+
+      expect(textBlock?.type).toBe("text");
+      const summary = JSON.parse(String(textBlock?.text)) as Record<string, unknown>;
+      expect(summary).toMatchObject({
+        serial: "EMU-001",
+        mimeType: "image/png",
+        width: 16,
+        height: 8,
+        originalWidth: 32,
+        originalHeight: 16,
+        resized: true,
+      });
+      expect(summary).not.toHaveProperty("base64");
+
+      // 3. ui_act executes batch with matching expectedStateHash and thenSnapshot
+      const actRes = await client.callTool({
+        name: "ui_act",
+        arguments: {
+          actions: [
+            { type: "tap", ref: "e1" },
+            { type: "type", text: "secret token" },
+            { type: "key", key: "KEYCODE_ENTER" },
+          ],
+          expectedStateHash: snapPayload.stateHash,
+          thenSnapshot: true,
+        },
+      });
+      expect(actRes.isError).not.toBe(true);
+      const actPayload = getSingleTextJson(actRes) as {
+        executedCount: number;
+        steps: Array<{ type: string; command?: string }>;
+        snapshot?: { stateHash: string };
+      };
+      expect(actPayload.executedCount).toBe(3);
+      expect(actPayload.steps[1]?.command).toBe("'input' 'text' <redacted>");
+      expect(actPayload.steps[1]?.command).not.toContain("secret");
+      expect(actPayload.snapshot?.stateHash).toBe(snapPayload.stateHash);
+
+      // 4. ui_act forwards maxNodes to match truncated ui_snapshot hashes without false STALE_UI_STATE
+      const truncatedSnapRes = await client.callTool({
+        name: "ui_snapshot",
+        arguments: { maxNodes: 1 },
+      });
+      expect(truncatedSnapRes.isError).not.toBe(true);
+      const truncatedSnap = getSingleTextJson(truncatedSnapRes) as {
+        stateHash: string;
+        elementCount: number;
+        truncated: boolean;
+      };
+      expect(truncatedSnap.elementCount).toBe(1);
+      expect(truncatedSnap.truncated).toBe(true);
+
+      const matchedTruncatedActRes = await client.callTool({
+        name: "ui_act",
+        arguments: {
+          actions: [{ type: "tap", ref: "e1" }],
+          expectedStateHash: truncatedSnap.stateHash,
+          maxNodes: 1,
+          thenSnapshot: true,
+        },
+      });
+      expect(matchedTruncatedActRes.isError).not.toBe(true);
+      const matchedTruncatedAct = getSingleTextJson(matchedTruncatedActRes) as {
+        executedCount: number;
+        snapshot?: { elementCount: number; truncated: boolean };
+      };
+      expect(matchedTruncatedAct.executedCount).toBe(1);
+      expect(matchedTruncatedAct.snapshot).toMatchObject({
+        elementCount: 1,
+        truncated: true,
+      });
+
+      // 5. ui_act rejects stale expectedStateHash with STALE_UI_STATE
+      state.uiXml = SAMPLE_UI_XML_AFTER;
+      const staleRes = await client.callTool({
+        name: "ui_act",
+        arguments: {
+          actions: [{ type: "tap", x: 120, y: 220 }],
+          expectedStateHash: snapPayload.stateHash,
+        },
+      });
+      expect(staleRes.isError).toBe(true);
+      expect(getSingleTextJson(staleRes)).toMatchObject({
+        error: {
+          code: "STALE_UI_STATE",
+          retryable: true,
+        },
+      });
+
+      // 6. lockUiByDefault blocks in strict mode unless allowUi=true
+      const lockedRes = await client.callTool({
+        name: "ui_snapshot",
+        arguments: { lockUiByDefault: true },
+      });
+      expect(lockedRes.isError).toBe(true);
+      expect(getSingleTextJson(lockedRes)).toMatchObject({
+        error: {
+          code: "POLICY_BLOCKED",
+          retryable: false,
+        },
+      });
+
+      const unlockedRes = await client.callTool({
+        name: "ui_snapshot",
+        arguments: { lockUiByDefault: true, allowUi: true },
+      });
+      expect(unlockedRes.isError).not.toBe(true);
+
+      // 6. Sensitive app / FLAG_SECURE blocks both ui_snapshot and ui_act in strict mode
+      state.sensitiveScreen = true;
+      const blockedSnap = await client.callTool({
+        name: "ui_snapshot",
+        arguments: {},
+      });
+      expect(blockedSnap.isError).toBe(true);
+      expect(getSingleTextJson(blockedSnap)).toMatchObject({
+        error: {
+          code: "POLICY_BLOCKED",
+          retryable: false,
+        },
+      });
+
+      const blockedShot = await client.callTool({
+        name: "ui_snapshot",
+        arguments: { mode: "screenshot" },
+      });
+      expect(blockedShot.isError).toBe(true);
+      expect(getSingleTextJson(blockedShot)).toMatchObject({
+        error: {
+          code: "POLICY_BLOCKED",
+          retryable: false,
+        },
+      });
+
+      const commandsBeforeBlockedAct = state.shellCommands.length;
+      const blockedAct = await client.callTool({
+        name: "ui_act",
+        arguments: { actions: [{ type: "tap", x: 50, y: 50 }] },
+      });
+      expect(blockedAct.isError).toBe(true);
+      expect(getSingleTextJson(blockedAct)).toMatchObject({
+        error: {
+          code: "POLICY_BLOCKED",
+          retryable: false,
+        },
+      });
+      const actShellCommands = state.shellCommands.slice(commandsBeforeBlockedAct);
+      expect(actShellCommands.some((cmd) => cmd.startsWith("input "))).toBe(false);
+    } finally {
+      await close();
+    }
+  });
+
+  it("returns structured JSON error envelopes for invalid arguments, unknown tools, and unexpected errors without leaking stack traces", async () => {
+    const { transport, state } = createMockTransport();
+    const { client, close } = await connectTestClient({ transport });
+
+    try {
+      // Unknown tool
+      const unknownRes = await client.callTool({
+        name: "nonexistent_tool",
+        arguments: {},
+      });
+      expect(unknownRes.isError).toBe(true);
+      expect(getSingleTextJson(unknownRes)).toMatchObject({
+        error: {
+          code: "TOOL_NOT_FOUND",
+          retryable: false,
+        },
+      });
+
+      // Invalid arguments across tools (schema + cross-field validation)
+      const invalidCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [
+        { name: "device_list", arguments: { unknownField: true } },
+        { name: "device_info", arguments: { device: "   " } },
+        { name: "app_manage", arguments: { action: "bogus" } },
+        { name: "app_manage", arguments: { action: "install" } },
+        { name: "app_manage", arguments: { action: "list", url: "https://example.org" } },
+        { name: "debloat", arguments: { action: "sync", device: "EMU-001" } },
+        { name: "profile_apply", arguments: { action: "dry-run" } },
+        { name: "undo", arguments: {} },
+        { name: "ui_snapshot", arguments: { mode: "snapshot", maxDimension: 640 } },
+        { name: "ui_snapshot", arguments: { mode: "screenshot", maxNodes: 10 } },
+        { name: "ui_act", arguments: { actions: [] } },
+        { name: "ui_act", arguments: { actions: [{ type: "tap" }] } },
+      ];
+
+      for (const call of invalidCalls) {
+        const res = await client.callTool(call);
+        expect(res.isError).toBe(true);
+        const payload = getSingleTextJson(res) as {
+          error: { code: string; message: string; retryable: boolean };
+        };
+        expect(payload.error.code).toBe("INVALID_ARGUMENTS");
+        expect(payload.error.retryable).toBe(false);
+        expect(payload.error.message.length).toBeGreaterThan(0);
+      }
+
+      // Unexpected Error with sensitive single-line payload + stack frames must return generic message
+      const boom = new Error(
+        'SENSITIVE_SINGLE_LINE_DUMP token=secret-999 <node text="2FA 123456" />\n    at secretInternalFrame (file:///secret/internal.ts:42:9)',
+      );
+      state.failNextShellWith = boom;
+
+      const internalRes = await client.callTool({
+        name: "device_info",
+        arguments: {},
+      });
+      expect(internalRes.isError).toBe(true);
+      const internalPayload = getSingleTextJson(internalRes) as {
+        error: { code: string; message: string; retryable: boolean };
+      };
+      expect(internalPayload.error).toEqual({
+        code: "INTERNAL_ERROR",
+        message: "Unexpected internal error.",
+        retryable: false,
+      });
+      expect(internalPayload.error.message).not.toContain("SENSITIVE_SINGLE_LINE_DUMP");
+      expect(internalPayload.error.message).not.toContain("secret-999");
+      expect(internalPayload.error.message).not.toContain("123456");
+      expect(internalPayload.error.message).not.toContain("secretInternalFrame");
+    } finally {
+      await close();
+    }
+  });
+
+  it("waits for in-flight ADB operations to finish before closing the transport and blocks new calls once closing", async () => {
+    let releasePendingProps: (() => void) | undefined;
+    let enteredPendingProps: (() => void) | undefined;
+    const pendingPropsEntered = new Promise<void>((resolve) => {
+      enteredPendingProps = resolve;
+    });
+
+    const closeSpy = vi.fn(async () => undefined);
+    const transport: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "EMU-001", state: "device" as const }]),
+      getDeviceProps: vi.fn(
+        async () =>
+          await new Promise<Record<string, string>>((resolve) => {
+            enteredPendingProps?.();
+            releasePendingProps = () =>
+              resolve({
+                "ro.product.model": "Pixel 9",
+                "ro.product.manufacturer": "Google",
+                "ro.product.brand": "google",
+                "ro.build.version.release": "16",
+                "ro.build.version.sdk": "36",
+                "ro.miui.ui.version.name": "",
+              });
+          }),
+      ),
+      shell: vi.fn(async () => ({
+        stdout: "",
+        stderr: "",
+        exitCode: 0,
+        truncated: false,
+      })),
+      enqueue: vi.fn(async (_serial, task) => task()),
+      close: closeSpy,
+    };
+
+    const server = createPalmoMcpServer({
+      transport,
+      dataDir: createTempDir(),
+      env: {},
+    });
+    const client = new Client({ name: "palmo-drain-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    const inFlightCall = client.callTool({
+      name: "device_list",
+      arguments: {},
+    });
+    await pendingPropsEntered;
+
+    // Initiate server shutdown while device_list is still awaiting getDeviceProps
+    const serverClosePromise = server.close();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    // Transport must NOT be closed before the in-flight operation settles
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    // New calls issued while closing must be rejected cleanly with SERVER_CLOSED
+    const rejectedDuringClose = await client.callTool({
+      name: "device_list",
+      arguments: {},
+    });
+    expect(rejectedDuringClose.isError).toBe(true);
+    expect(getSingleTextJson(rejectedDuringClose)).toMatchObject({
+      error: {
+        code: "SERVER_CLOSED",
+        retryable: false,
+      },
+    });
+
+    // Release pending operation: call completes, then transport closes exactly once
+    releasePendingProps?.();
+    const firstResult = await inFlightCall;
+    expect(firstResult.isError).not.toBe(true);
+
+    await serverClosePromise;
+    await client.close();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("logs a sanitized warning to stderr when transport close fails without throwing", async () => {
+    const stderrWriteSpy = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation(() => true);
+
+    try {
+      const transport: AdbTransport = {
+        listDevices: vi.fn(async () => []),
+        getDeviceProps: vi.fn(async () => ({})),
+        shell: vi.fn(async () => ({
+          stdout: "",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        })),
+        enqueue: vi.fn(async (_serial, task) => task()),
+        close: vi.fn(async () => {
+          throw new Error("SENSITIVE_CLOSE_DUMP token=xyz");
+        }),
+      };
+
+      const { close } = await connectTestClient({ transport });
+      await expect(close()).resolves.toBeUndefined();
+
+      expect(stderrWriteSpy).toHaveBeenCalledWith(
+        "Warning [TRANSPORT_CLOSE_FAILED]: Unexpected internal error.\n",
+      );
+    } finally {
+      stderrWriteSpy.mockRestore();
+    }
+  });
+
+  it("runs stdio-only JSON-RPC protocol cleanly via runStdioMcpServer without stdout logs and closes transport on EOF", async () => {
+    const { transport, closeSpy } = createMockTransport();
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+
+    const receivedLines: string[] = [];
+    let buffer = "";
+    const waiters: Array<() => void> = [];
+
+    stdout.setEncoding("utf8");
+    stdout.on("data", (chunk: string) => {
+      buffer += chunk;
+      let idx = buffer.indexOf("\n");
+      while (idx !== -1) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (line.length > 0) {
+          receivedLines.push(line);
+          while (waiters.length > 0) {
+            waiters.shift()?.();
+          }
+        }
+        idx = buffer.indexOf("\n");
+      }
+    });
+
+    const waitForLines = async (count: number): Promise<void> => {
+      while (receivedLines.length < count) {
+        await new Promise<void>((resolve) => {
+          waiters.push(resolve);
+        });
+      }
+    };
+
+    const serverRun = runStdioMcpServer({
+      stdin,
+      stdout,
+      registerSignals: false,
+      transport,
+    });
+
+    stdin.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "stdio-test", version: "1.0.0" },
+        },
+      })}\n`,
+    );
+    await waitForLines(1);
+
+    stdin.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        method: "notifications/initialized",
+      })}\n`,
+    );
+    stdin.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/list",
+        params: {},
+      })}\n`,
+    );
+    await waitForLines(2);
+
+    // Every single line on stdout must be valid JSON-RPC 2.0 (zero stray logs)
+    const messages = receivedLines.map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(messages[0]?.jsonrpc).toBe("2.0");
+    expect(messages[0]?.id).toBe(1);
+    expect(messages[1]?.jsonrpc).toBe("2.0");
+    expect(messages[1]?.id).toBe(2);
+
+    const toolsResult = messages[1]?.result as { tools: Array<{ name: string }> };
+    expect(toolsResult.tools.map((t) => t.name)).toEqual([...EXPECTED_SPEC_TOOL_NAMES]);
+
+    stdin.end();
+    await serverRun;
+
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("shuts down runStdioMcpServer and closes ADB transport cleanly on SIGINT", async () => {
+    const { transport, closeSpy } = createMockTransport();
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+
+    const serverRun = runStdioMcpServer({
+      stdin,
+      stdout,
+      registerSignals: true,
+      transport,
+    });
+
+    // Wait a tick so connect() and signal listeners are active.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    process.emit("SIGINT");
+
+    await serverRun;
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports driver='scrcpy' in ui_act & ui_snapshot (keeping exactly 9 tools), reuses persistent session, enforces strict guard, and closes scrcpyManager on shutdown", async () => {
+    const { transport, state, closeSpy: transportCloseSpy } = createMockTransport();
+    const scrcpyPng = makeSamplePng(48, 24);
+    const tapSpy = vi.fn(async () => undefined);
+    const frameSpy = vi.fn(async () => scrcpyPng);
+    const sessionCloseSpy = vi.fn(async () => undefined);
+
+    const factorySpy = vi.fn(async (opts: { readonly serial: string }) => {
+      let open = true;
+      return {
+        serial: opts.serial,
+        get isOpen() {
+          return open;
+        },
+        tap: tapSpy,
+        swipe: async () => undefined,
+        type: async () => undefined,
+        key: async () => undefined,
+        captureFramePng: frameSpy,
+        close: async () => {
+          open = false;
+          await sessionCloseSpy();
+        },
+      } satisfies FastUiSession;
+    });
+
+    const scrcpyManager = new ScrcpySessionManager({
+      dataDir: createTempDir(),
+      env: {},
+      sessionFactory: factorySpy,
+    });
+    const mcpServer = createPalmoMcpServer({
+      transport,
+      scrcpyManager,
+      dataDir: createTempDir(),
+      env: {},
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "palmo-scrcpy-mcp-test", version: "1.0.0" });
+
+    await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      // Tool count invariant: STILL strictly 9 tools!
+      const listed = await client.listTools();
+      expect(listed.tools.map((t) => t.name)).toEqual([...EXPECTED_SPEC_TOOL_NAMES]);
+
+      // 1. ui_snapshot(mode="snapshot", driver="scrcpy") rejected as INVALID_ARGUMENTS
+      const invalidSnapDriver = await client.callTool({
+        name: "ui_snapshot",
+        arguments: { mode: "snapshot", driver: "scrcpy" },
+      });
+      expect(invalidSnapDriver.isError).toBe(true);
+      expect(getSingleTextJson(invalidSnapDriver)).toMatchObject({
+        error: { code: "INVALID_ARGUMENTS", retryable: false },
+      });
+
+      // 2. ui_act with driver="scrcpy" in open mode opens persistent session once
+      const act1 = await client.callTool({
+        name: "ui_act",
+        arguments: {
+          driver: "scrcpy",
+          guardMode: "open",
+          actions: [{ type: "tap", x: 111, y: 222 }],
+        },
+      });
+      expect(act1.isError).not.toBe(true);
+      expect(getSingleTextJson(act1)).toMatchObject({
+        serial: "EMU-001",
+        driver: "scrcpy",
+        executedCount: 1,
+      });
+      expect(tapSpy).toHaveBeenCalledWith(111, 222);
+      expect(factorySpy).toHaveBeenCalledTimes(1);
+
+      // 3. ui_snapshot(mode="screenshot", driver="scrcpy", guardMode="open") reuses the SAME open video-capable session!
+      const shot = await client.callTool({
+        name: "ui_snapshot",
+        arguments: { mode: "screenshot", driver: "scrcpy", guardMode: "open" },
+      });
+      expect(shot.isError).not.toBe(true);
+      const blocks = shot.content as Array<Record<string, unknown>>;
+      expect(blocks[0]).toMatchObject({ type: "image", mimeType: "image/png" });
+      const summary = JSON.parse(String(blocks[1]?.text)) as {
+        driver: string;
+        width: number;
+        height: number;
+      };
+      expect(summary).toMatchObject({ driver: "scrcpy", width: 48, height: 24 });
+      expect(frameSpy).toHaveBeenCalledTimes(1);
+      expect(factorySpy).toHaveBeenCalledTimes(1);
+
+      // 4. Strict guard blocks ui_act & ui_snapshot(screenshot) with driver="scrcpy" and tears down any video stream
+      state.sensitiveScreen = true;
+      const blockedAct = await client.callTool({
+        name: "ui_act",
+        arguments: {
+          driver: "scrcpy",
+          actions: [{ type: "tap", x: 5, y: 6 }],
+        },
+      });
+      expect(blockedAct.isError).toBe(true);
+      expect(getSingleTextJson(blockedAct)).toMatchObject({
+        error: { code: "POLICY_BLOCKED", retryable: false },
+      });
+      expect(tapSpy).toHaveBeenCalledTimes(1);
+
+      const blockedShot = await client.callTool({
+        name: "ui_snapshot",
+        arguments: { mode: "screenshot", driver: "scrcpy" },
+      });
+      expect(blockedShot.isError).toBe(true);
+      expect(getSingleTextJson(blockedShot)).toMatchObject({
+        error: { code: "POLICY_BLOCKED", retryable: false },
+      });
+      expect(frameSpy).toHaveBeenCalledTimes(1);
+      // Video session was torn down by strict screenshot finally -> no continuous capture left running!
+      expect(scrcpyManager.hasActiveVideoSession("EMU-001")).toBe(false);
+    } finally {
+      await client.close();
+      await mcpServer.close();
+    }
+
+    expect(scrcpyManager.isClosed).toBe(true);
+    expect(sessionCloseSpy).toHaveBeenCalledTimes(1);
+    expect(transportCloseSpy).toHaveBeenCalledTimes(1);
+
+    // 5. Explicit driver="scrcpy" with unconfigured server returns SCRCPY_UNAVAILABLE
+    const unconfiguredServer = createPalmoMcpServer({
+      transport,
+      dataDir: createTempDir(),
+      env: {},
+    });
+    const [c2t, s2t] = InMemoryTransport.createLinkedPair();
+    const client2 = new Client({ name: "palmo-scrcpy-unavail", version: "1.0.0" });
+    await Promise.all([unconfiguredServer.connect(s2t), client2.connect(c2t)]);
+    try {
+      const unavail = await client2.callTool({
+        name: "ui_act",
+        arguments: {
+          driver: "scrcpy",
+          actions: [{ type: "tap", x: 10, y: 20 }],
+        },
+      });
+      expect(unavail.isError).toBe(true);
+      expect(getSingleTextJson(unavail)).toMatchObject({
+        error: { code: "SCRCPY_UNAVAILABLE", retryable: false },
+      });
+    } finally {
+      await client2.close();
+      await unconfiguredServer.close();
+    }
+  });
+
+  it("enforces PALMO_FORCE_STRICT via server deps.env across ui_snapshot (snapshot/screenshot) and ui_act", async () => {
+    const { transport } = createMockTransport();
+    const mcpServer = createPalmoMcpServer({
+      transport,
+      dataDir: createTempDir(),
+      env: { PALMO_FORCE_STRICT: "1" },
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "palmo-force-strict-mcp-test", version: "1.0.0" });
+
+    await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const blockedSnap = await client.callTool({
+        name: "ui_snapshot",
+        arguments: { mode: "snapshot", guardMode: "open" },
+      });
+      expect(blockedSnap.isError).toBe(true);
+      const blockedSnapErr = getSingleTextJson(blockedSnap) as {
+        error: { code: string; message: string; retryable: boolean };
+      };
+      expect(blockedSnapErr.error).toMatchObject({
+        code: "POLICY_BLOCKED",
+        retryable: false,
+      });
+      expect(blockedSnapErr.error.message).toContain("FORCE_STRICT_ENFORCED");
+
+      const blockedShot = await client.callTool({
+        name: "ui_snapshot",
+        arguments: { mode: "screenshot", guardMode: "open" },
+      });
+      expect(blockedShot.isError).toBe(true);
+      const blockedShotErr = getSingleTextJson(blockedShot) as {
+        error: { code: string; message: string; retryable: boolean };
+      };
+      expect(blockedShotErr.error).toMatchObject({
+        code: "POLICY_BLOCKED",
+        retryable: false,
+      });
+      expect(blockedShotErr.error.message).toContain("FORCE_STRICT_ENFORCED");
+
+      const blockedAct = await client.callTool({
+        name: "ui_act",
+        arguments: {
+          guardMode: "open",
+          actions: [{ type: "key", key: "HOME" }],
+        },
+      });
+      expect(blockedAct.isError).toBe(true);
+      const blockedActErr = getSingleTextJson(blockedAct) as {
+        error: { code: string; message: string; retryable: boolean };
+      };
+      expect(blockedActErr.error).toMatchObject({
+        code: "POLICY_BLOCKED",
+        retryable: false,
+      });
+      expect(blockedActErr.error.message).toContain("FORCE_STRICT_ENFORCED");
+
+      // Strict mode continues to work normally under PALMO_FORCE_STRICT=1
+      const okStrictSnap = await client.callTool({
+        name: "ui_snapshot",
+        arguments: { mode: "snapshot", guardMode: "strict" },
+      });
+      expect(okStrictSnap.isError).not.toBe(true);
+    } finally {
+      await client.close();
+      await mcpServer.close();
+    }
+  });
+});
+
+describe("Portable skills/palmo/SKILL.md", () => {
+  it("has valid YAML frontmatter, covers 3-level rule/safety/wiring, and contains zero personal hardcodes", () => {
+    const skillPath = new URL("../../skills/palmo/SKILL.md", import.meta.url);
+    const content = readFileSync(skillPath, "utf8");
+    const lines = content.replaceAll("\r\n", "\n").trimEnd().split("\n");
+
+    expect(lines.length).toBeGreaterThanOrEqual(55);
+    expect(lines.length).toBeLessThanOrEqual(95);
+
+    const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(content);
+    expect(fmMatch).not.toBeNull();
+
+    const frontmatter = parseYaml(fmMatch?.[1] ?? "") as Record<string, unknown>;
+    expect(frontmatter.name).toBe("palmo");
+    expect(typeof frontmatter.description).toBe("string");
+    expect(String(frontmatter.description).trim().length).toBeGreaterThan(20);
+
+    for (const toolName of EXPECTED_SPEC_TOOL_NAMES) {
+      expect(content).toContain(toolName);
+    }
+
+    expect(content).toContain("dry-run");
+    expect(content).toContain("POLICY_BLOCKED");
+    expect(content).toContain("STALE_UI_STATE");
+    expect(content).toContain("mcpServers");
+    expect(content).toContain("mcp_servers");
+    expect(content).toContain('"transport": "stdio"');
+
+    // No personal machine paths, serials, or paid kiosk lock-in
+    expect(content).not.toMatch(/[A-Za-z]:\\Users\\/i);
+    expect(content).not.toMatch(/[A-Za-z]:\\dev\\/i);
+    expect(content).not.toMatch(/Fully Kiosk/i);
+  });
+});

@@ -1,0 +1,1974 @@
+#!/usr/bin/env node
+
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  TangoAdbTransport,
+  type AdbTransport,
+} from "../core/adb/transport.js";
+import {
+  installApp,
+  launchApp,
+  listApps,
+  openUrl,
+  stopApp,
+  type AppListFilter,
+  type InstallAppResult,
+  type LaunchAppResult,
+  type ListAppsResult,
+  type OpenUrlResult,
+  type StopAppResult,
+} from "../core/apps/apps.js";
+import {
+  runDebloat,
+  type DebloatAction,
+  type DebloatResult,
+  type RunDebloatOptions,
+} from "../core/apps/debloat.js";
+import {
+  loadUadCatalog,
+  syncUadCatalog,
+  type SyncUadCatalogOptions,
+  type SyncUadCatalogResult,
+} from "../core/apps/uad.js";
+import {
+  getDeviceDiag,
+  getDeviceInfo,
+  listEnrichedDevices,
+  type DeviceDiag,
+  type DeviceInfo,
+  type EnrichedDeviceSummary,
+} from "../core/diag/diagnostics.js";
+import type { GuardMode } from "../core/guard/guard.js";
+import { HistoryStore, undoHistory, type UndoResult } from "../core/history/history.js";
+import {
+  applyProfile,
+  loadProfile,
+  verifyProfile,
+  type ApplyProfileOptions,
+  type ApplyProfileResult,
+  type VerifyProfileOptions,
+  type VerifyProfileResult,
+} from "../core/profiles/profiles.js";
+import { PalmoError } from "../core/types.js";
+import {
+  runUiActions,
+  UiActionBatchSchema,
+  type RunUiActionsOptions,
+  type RunUiActionsResult,
+  type UiActionInput,
+} from "../core/ui/actions.js";
+import {
+  captureScreenshot,
+  type CaptureScreenshotOptions,
+  type ScreenshotResult,
+} from "../core/ui/screenshot.js";
+import {
+  ScrcpySessionManager,
+  isUiDriver,
+  syncScrcpyServer,
+  type SyncScrcpyServerOptions,
+  type SyncScrcpyServerResult,
+  type UiDriver,
+} from "../core/ui/scrcpy.js";
+import {
+  captureUiSnapshot,
+  type UiGuardOptions,
+  type UiSnapshot,
+} from "../core/ui/snapshot.js";
+import {
+  runStdioMcpServer,
+  type RunStdioMcpServerOptions,
+} from "../mcp/index.js";
+
+export interface CliResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+export interface CliDependencies {
+  readonly createTransport?: () => AdbTransport;
+  readonly createScrcpyManager?: () => ScrcpySessionManager;
+  readonly dataDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly fetchImpl?: typeof fetch;
+  readonly scrcpyExpectedSha256?: string;
+  readonly runMcpServer?: (options: RunStdioMcpServerOptions) => Promise<void>;
+}
+
+type CliCommand =
+  | "devices"
+  | "info"
+  | "diag"
+  | "undo"
+  | "apps"
+  | "install"
+  | "launch"
+  | "stop"
+  | "open-url"
+  | "uad"
+  | "scrcpy"
+  | "debloat"
+  | "apply"
+  | "verify"
+  | "snap"
+  | "screenshot"
+  | "act"
+  | "mcp";
+
+interface ParsedCliArgs {
+  readonly kind: "help" | "version" | "command";
+  readonly command?: CliCommand;
+  readonly positionalArg?: string;
+  readonly deviceSerial?: string;
+  readonly appFilter?: AppListFilter;
+  readonly debloatApply?: boolean;
+  readonly debloatIncludeAdvanced?: boolean;
+  readonly debloatAction?: DebloatAction;
+  readonly debloatPackages?: readonly string[];
+  readonly profileDryRun?: boolean;
+  readonly scrcpyForce?: boolean;
+  readonly uiMode?: GuardMode;
+  readonly uiDriver?: UiDriver;
+  readonly lockUi?: boolean;
+  readonly allowUi?: boolean;
+  readonly screenshotOut?: string;
+  readonly actActionsJson?: string;
+  readonly actExpectedHash?: string;
+  readonly actThenSnapshot?: boolean;
+  readonly json: boolean;
+}
+
+const SUPPORTED_COMMANDS: ReadonlySet<string> = new Set<CliCommand>([
+  "devices",
+  "info",
+  "diag",
+  "undo",
+  "apps",
+  "install",
+  "launch",
+  "stop",
+  "open-url",
+  "uad",
+  "scrcpy",
+  "debloat",
+  "apply",
+  "verify",
+  "snap",
+  "screenshot",
+  "act",
+  "mcp",
+]);
+
+const UI_COMMANDS: ReadonlySet<CliCommand> = new Set<CliCommand>([
+  "snap",
+  "screenshot",
+  "act",
+]);
+
+const COMMANDS_WITH_POSITIONAL: ReadonlySet<CliCommand> = new Set<CliCommand>([
+  "undo",
+  "install",
+  "launch",
+  "stop",
+  "open-url",
+  "uad",
+  "scrcpy",
+  "apply",
+  "verify",
+]);
+
+export function getCliVersion(): string {
+  const raw = readFileSync(new URL("../../package.json", import.meta.url), "utf8");
+  const parsed: unknown = JSON.parse(raw);
+
+  if (
+    typeof parsed !== "object" ||
+    parsed === null ||
+    !("version" in parsed) ||
+    typeof parsed.version !== "string" ||
+    parsed.version.length === 0
+  ) {
+    throw new PalmoError({
+      code: "INVALID_PACKAGE_METADATA",
+      message: "Could not read a valid version from package.json.",
+      retryable: false,
+    });
+  }
+
+  return parsed.version;
+}
+
+export function formatHelpText(version = getCliVersion()): string {
+  return [
+    `palmo v${version}`,
+    "Local, free Android device control, diagnostics, and optimization CLI.",
+    "",
+    "Usage:",
+    "  palmo <command> [options]",
+    "",
+    "Commands:",
+    "  devices                  List connected Android devices",
+    "  info                     Show device summary (model, OEM, battery, display, storage)",
+    "  diag                     Show structured diagnostics (battery, wakelocks, RAM, storage)",
+    "  apps                     List installed apps ([--user|--system|--disabled])",
+    "  install <apk>            Install a local .apk file onto the device",
+    "  launch <pkg>             Launch an installed app by package name",
+    "  stop <pkg>               Force-stop an app by package name",
+    "  open-url <url>           Open an http:// or https:// URL on the device",
+    "  uad sync                 Download/update UAD-ng catalog into local cache (outside Git)",
+    "  scrcpy sync              Download/verify official scrcpy-server v3.3.4 into local cache ([--force])",
+    "  debloat                  Plan or apply safe UAD-ng debloat (dry-run by default)",
+    "  apply <file.yaml>        Apply a declarative YAML device profile idempotently (with undo)",
+    "  verify <file.yaml>       Check device compliance against a YAML profile (exit 0/1)",
+    "  undo <id>                Revert recorded changes from history/<id>.json in reverse order",
+    "  snap                     Capture compact UI element tree (e1..eN) and stateHash",
+    "  screenshot               Capture an on-demand PNG screenshot ([--out <file.png>])",
+    "  act                      Execute a UI action batch (--actions '<json>')",
+    "  mcp                      Start the stdio-only MCP server (9 tools, JSON-RPC on stdio)",
+    "",
+    "UI Options (snap, screenshot, act):",
+    "  --mode <strict|open>     Privacy guard mode (default: strict)",
+    "  --driver <auto|adb|scrcpy> Fast-path driver for act/screenshot (default: auto)",
+    "  --lock-ui                Block UI access in strict mode unless --allow-ui is also set",
+    "  --allow-ui               Explicitly unlock UI access when --lock-ui is enabled",
+    "  --out <file.png>         Save screenshot PNG to file (screenshot only)",
+    "  --actions <json>         JSON array of UI actions: tap|type|swipe|key|wait (act only)",
+    "  --expected-hash <hash>   Abort act with STALE_UI_STATE if current hash differs (act only)",
+    "  --then-snapshot          Capture and return a UI snapshot after act completes (act only)",
+    "",
+    "Profile Options (apply):",
+    "  --dry-run                Preview profile diff without modifying the device",
+    "",
+    "Scrcpy Options (scrcpy sync):",
+    "  --force                  Re-download scrcpy-server even if already cached and verified",
+    "",
+    "Debloat Options:",
+    "  --dry-run                Preview planned changes without modifying the device (default)",
+    "  --apply                  Execute safe debloat changes and save a history record for undo",
+    "  --include-advanced       Include UAD-ng Advanced tier in addition to Recommended",
+    "  --action <mode>          Action: disable (default) or uninstall (system APKs only)",
+    "  --pkg <pkg>              Limit debloat evaluation to specific package(s) (repeatable)",
+    "",
+    "Global Options:",
+    "  -d, --device <serial>    Target a specific device serial",
+    "  --json                   Output structured JSON (errors emitted as { error } on stderr)",
+    "  -h, --help               Show this help message",
+    "  -v, --version            Show the CLI version",
+    "",
+  ].join("\n");
+}
+
+function parseDebloatAction(raw: string): DebloatAction {
+  if (raw === "disable" || raw === "uninstall") {
+    return raw;
+  }
+  throw new PalmoError({
+    code: "INVALID_ARGUMENTS",
+    message: `Invalid value "${raw}" for "--action". Expected "disable" or "uninstall".`,
+    retryable: false,
+  });
+}
+
+function parseGuardMode(raw: string): GuardMode {
+  if (raw === "strict" || raw === "open") {
+    return raw;
+  }
+  throw new PalmoError({
+    code: "INVALID_ARGUMENTS",
+    message: `Invalid value "${raw}" for "--mode". Expected "strict" or "open".`,
+    retryable: false,
+  });
+}
+
+function parseUiDriver(raw: string): UiDriver {
+  if (isUiDriver(raw)) {
+    return raw;
+  }
+  throw new PalmoError({
+    code: "INVALID_ARGUMENTS",
+    message: `Invalid value "${raw}" for "--driver". Expected "auto", "adb", or "scrcpy".`,
+    retryable: false,
+  });
+}
+
+function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
+  if (argv.length === 0) {
+    return { kind: "help", json: false };
+  }
+
+  if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
+    return { kind: "help", json: false };
+  }
+
+  if (argv.length === 1 && (argv[0] === "--version" || argv[0] === "-v")) {
+    return { kind: "version", json: false };
+  }
+
+  let command: CliCommand | undefined;
+  let positionalArg: string | undefined;
+  let deviceSerial: string | undefined;
+  let appFilter: AppListFilter | undefined;
+  let applyFlag = false;
+  let dryRunFlag = false;
+  let scrcpyForceFlag = false;
+  let includeAdvanced = false;
+  let debloatAction: DebloatAction | undefined;
+  const debloatPackages: string[] = [];
+  let uiMode: GuardMode | undefined;
+  let uiDriver: UiDriver | undefined;
+  let lockUi = false;
+  let allowUi = false;
+  let screenshotOut: string | undefined;
+  let actActionsJson: string | undefined;
+  let actExpectedHash: string | undefined;
+  let actThenSnapshot = false;
+  let json = false;
+  let helpRequested = false;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === undefined) {
+      continue;
+    }
+
+    if (arg === "--json") {
+      json = true;
+      continue;
+    }
+
+    if (arg === "--help" || arg === "-h") {
+      helpRequested = true;
+      continue;
+    }
+
+    if (arg === "--version" || arg === "-v") {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: `Unsupported arguments: ${argv.join(" ")}. Run "palmo --help" for usage.`,
+        retryable: false,
+      });
+    }
+
+    if (arg === "-d" || arg === "--device") {
+      if (deviceSerial !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--device" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("-")) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: `Option "${arg}" requires a device serial value.`,
+          retryable: false,
+        });
+      }
+      deviceSerial = next;
+      i += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--device=")) {
+      if (deviceSerial !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--device" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      const value = arg.slice("--device=".length);
+      if (value.length === 0) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--device" requires a non-empty device serial value.',
+          retryable: false,
+        });
+      }
+      deviceSerial = value;
+      continue;
+    }
+
+    if (arg === "--user" || arg === "--system" || arg === "--disabled") {
+      const nextFilter: AppListFilter =
+        arg === "--user" ? "user" : arg === "--system" ? "system" : "disabled";
+      if (appFilter !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Options "--user", "--system", and "--disabled" are mutually exclusive.',
+          retryable: false,
+        });
+      }
+      appFilter = nextFilter;
+      continue;
+    }
+
+    if (arg === "--apply") {
+      applyFlag = true;
+      continue;
+    }
+
+    if (arg === "--dry-run") {
+      dryRunFlag = true;
+      continue;
+    }
+
+    if (arg === "--include-advanced") {
+      includeAdvanced = true;
+      continue;
+    }
+
+    if (arg === "--action") {
+      if (debloatAction !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--action" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("-")) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--action" requires a value ("disable" or "uninstall").',
+          retryable: false,
+        });
+      }
+      debloatAction = parseDebloatAction(next);
+      i += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--action=")) {
+      if (debloatAction !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--action" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      debloatAction = parseDebloatAction(arg.slice("--action=".length));
+      continue;
+    }
+
+    if (arg === "--pkg") {
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("-") || next.trim().length === 0) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--pkg" requires a package name value.',
+          retryable: false,
+        });
+      }
+      debloatPackages.push(next);
+      i += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--pkg=")) {
+      const value = arg.slice("--pkg=".length);
+      if (value.trim().length === 0) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--pkg" requires a non-empty package name value.',
+          retryable: false,
+        });
+      }
+      debloatPackages.push(value);
+      continue;
+    }
+
+    if (arg === "--mode") {
+      if (uiMode !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--mode" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("-")) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--mode" requires a value ("strict" or "open").',
+          retryable: false,
+        });
+      }
+      uiMode = parseGuardMode(next);
+      i += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--mode=")) {
+      if (uiMode !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--mode" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      uiMode = parseGuardMode(arg.slice("--mode=".length));
+      continue;
+    }
+
+    if (arg === "--driver") {
+      if (uiDriver !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--driver" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("-")) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--driver" requires a value ("auto", "adb", or "scrcpy").',
+          retryable: false,
+        });
+      }
+      uiDriver = parseUiDriver(next);
+      i += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--driver=")) {
+      if (uiDriver !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--driver" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      uiDriver = parseUiDriver(arg.slice("--driver=".length));
+      continue;
+    }
+
+    if (arg === "--lock-ui") {
+      lockUi = true;
+      continue;
+    }
+
+    if (arg === "--allow-ui") {
+      allowUi = true;
+      continue;
+    }
+
+    if (arg === "--out") {
+      if (screenshotOut !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--out" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("-") || next.trim().length === 0) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--out" requires an output file path.',
+          retryable: false,
+        });
+      }
+      screenshotOut = next;
+      i += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--out=")) {
+      if (screenshotOut !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--out" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      const value = arg.slice("--out=".length);
+      if (value.trim().length === 0) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--out" requires a non-empty output file path.',
+          retryable: false,
+        });
+      }
+      screenshotOut = value;
+      continue;
+    }
+
+    if (arg === "--actions") {
+      if (actActionsJson !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--actions" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("-") || next.trim().length === 0) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--actions" requires a JSON array value.',
+          retryable: false,
+        });
+      }
+      actActionsJson = next;
+      i += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--actions=")) {
+      if (actActionsJson !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--actions" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      const value = arg.slice("--actions=".length);
+      if (value.trim().length === 0) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--actions" requires a non-empty JSON array value.',
+          retryable: false,
+        });
+      }
+      actActionsJson = value;
+      continue;
+    }
+
+    if (arg === "--expected-hash") {
+      if (actExpectedHash !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--expected-hash" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("-") || next.trim().length === 0) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--expected-hash" requires a state hash value.',
+          retryable: false,
+        });
+      }
+      actExpectedHash = next;
+      i += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--expected-hash=")) {
+      if (actExpectedHash !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--expected-hash" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      const value = arg.slice("--expected-hash=".length);
+      if (value.trim().length === 0) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--expected-hash" requires a non-empty state hash value.',
+          retryable: false,
+        });
+      }
+      actExpectedHash = value;
+      continue;
+    }
+
+    if (arg === "--then-snapshot") {
+      actThenSnapshot = true;
+      continue;
+    }
+
+    if (arg === "--force") {
+      scrcpyForceFlag = true;
+      continue;
+    }
+
+    if (arg.startsWith("-")) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: `Unsupported arguments: ${argv.join(" ")}. Run "palmo --help" for usage.`,
+        retryable: false,
+      });
+    }
+
+    if (command === undefined && SUPPORTED_COMMANDS.has(arg)) {
+      command = arg as CliCommand;
+      continue;
+    }
+
+    if (
+      command !== undefined &&
+      COMMANDS_WITH_POSITIONAL.has(command) &&
+      positionalArg === undefined
+    ) {
+      positionalArg = arg;
+      continue;
+    }
+
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Unsupported arguments: ${argv.join(" ")}. Run "palmo --help" for usage.`,
+      retryable: false,
+    });
+  }
+
+  if (helpRequested) {
+    return { kind: "help", json };
+  }
+
+  if (command === undefined) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Missing command in arguments: ${argv.join(" ")}. Run "palmo --help" for usage.`,
+      retryable: false,
+    });
+  }
+
+  if (appFilter !== undefined && command !== "apps") {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Options "--user", "--system", and "--disabled" are only valid for "palmo apps".',
+      retryable: false,
+    });
+  }
+
+  const hasDebloatOnlyFlags =
+    applyFlag ||
+    includeAdvanced ||
+    debloatAction !== undefined ||
+    debloatPackages.length > 0;
+
+  if (hasDebloatOnlyFlags && command !== "debloat") {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message:
+        'Debloat options (--apply, --include-advanced, --action, --pkg) are only valid for "palmo debloat".',
+      retryable: false,
+    });
+  }
+
+  if (dryRunFlag && command !== "debloat" && command !== "apply") {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Option "--dry-run" is only valid for "palmo debloat" and "palmo apply".',
+      retryable: false,
+    });
+  }
+
+  if (scrcpyForceFlag && command !== "scrcpy") {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Option "--force" is only valid for "palmo scrcpy sync".',
+      retryable: false,
+    });
+  }
+
+  if (applyFlag && dryRunFlag) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Options "--apply" and "--dry-run" cannot be combined.',
+      retryable: false,
+    });
+  }
+
+  const hasUiGuardFlags = uiMode !== undefined || lockUi || allowUi;
+  if (hasUiGuardFlags && !UI_COMMANDS.has(command)) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message:
+        'UI guard options (--mode, --lock-ui, --allow-ui) are only valid for "palmo snap", "palmo screenshot", and "palmo act".',
+      retryable: false,
+    });
+  }
+
+  if (screenshotOut !== undefined && command !== "screenshot") {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Option "--out" is only valid for "palmo screenshot".',
+      retryable: false,
+    });
+  }
+
+  if (uiDriver !== undefined && command !== "act" && command !== "screenshot") {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Option "--driver" is only valid for "palmo act" and "palmo screenshot".',
+      retryable: false,
+    });
+  }
+
+  const hasActOnlyFlags =
+    actActionsJson !== undefined || actExpectedHash !== undefined || actThenSnapshot;
+  if (hasActOnlyFlags && command !== "act") {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message:
+        'Action options (--actions, --expected-hash, --then-snapshot) are only valid for "palmo act".',
+      retryable: false,
+    });
+  }
+
+  if (command === "act" && actActionsJson === undefined) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message:
+        'Command "act" requires "--actions <json>". Usage: palmo act --actions \'[{"type":"tap","ref":"e1"}]\'.',
+      retryable: false,
+    });
+  }
+
+  if (command === "mcp") {
+    if (deviceSerial !== undefined) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: 'Option "--device" is not applicable to "palmo mcp" (pass "device" per MCP tool call).',
+        retryable: false,
+      });
+    }
+    if (json) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: 'Option "--json" is not applicable to "palmo mcp" (MCP communicates over JSON-RPC stdio).',
+        retryable: false,
+      });
+    }
+  }
+
+  if (command === "uad") {
+    if (deviceSerial !== undefined) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: 'Option "--device" is not applicable to "palmo uad sync".',
+        retryable: false,
+      });
+    }
+    if (positionalArg !== "sync") {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: 'Command "uad" requires subcommand "sync". Usage: palmo uad sync.',
+        retryable: false,
+      });
+    }
+  }
+
+  if (command === "scrcpy") {
+    if (deviceSerial !== undefined) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: 'Option "--device" is not applicable to "palmo scrcpy sync".',
+        retryable: false,
+      });
+    }
+    if (positionalArg !== "sync") {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message:
+          'Command "scrcpy" requires subcommand "sync". Usage: palmo scrcpy sync [--force].',
+        retryable: false,
+      });
+    }
+  }
+
+  if (command === "undo" && (positionalArg === undefined || positionalArg.length === 0)) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Command "undo" requires a history <id> argument. Usage: palmo undo <id>.',
+      retryable: false,
+    });
+  }
+
+  if (command === "install" && (positionalArg === undefined || positionalArg.length === 0)) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Command "install" requires an <apk> path argument. Usage: palmo install <apk>.',
+      retryable: false,
+    });
+  }
+
+  if (command === "launch" && (positionalArg === undefined || positionalArg.length === 0)) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Command "launch" requires a <pkg> argument. Usage: palmo launch <pkg>.',
+      retryable: false,
+    });
+  }
+
+  if (command === "stop" && (positionalArg === undefined || positionalArg.length === 0)) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Command "stop" requires a <pkg> argument. Usage: palmo stop <pkg>.',
+      retryable: false,
+    });
+  }
+
+  if (command === "open-url" && (positionalArg === undefined || positionalArg.length === 0)) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Command "open-url" requires a <url> argument. Usage: palmo open-url <url>.',
+      retryable: false,
+    });
+  }
+
+  if (command === "apply" && (positionalArg === undefined || positionalArg.length === 0)) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message:
+        'Command "apply" requires a profile <file.yaml> argument. Usage: palmo apply <file.yaml> [--dry-run].',
+      retryable: false,
+    });
+  }
+
+  if (command === "verify" && (positionalArg === undefined || positionalArg.length === 0)) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message:
+        'Command "verify" requires a profile <file.yaml> argument. Usage: palmo verify <file.yaml>.',
+      retryable: false,
+    });
+  }
+
+  const parsedResult: {
+    kind: "command";
+    command: CliCommand;
+    positionalArg?: string;
+    deviceSerial?: string;
+    appFilter?: AppListFilter;
+    debloatApply?: boolean;
+    debloatIncludeAdvanced?: boolean;
+    debloatAction?: DebloatAction;
+    debloatPackages?: readonly string[];
+    profileDryRun?: boolean;
+    scrcpyForce?: boolean;
+    uiMode?: GuardMode;
+    uiDriver?: UiDriver;
+    lockUi?: boolean;
+    allowUi?: boolean;
+    screenshotOut?: string;
+    actActionsJson?: string;
+    actExpectedHash?: string;
+    actThenSnapshot?: boolean;
+    json: boolean;
+  } = { kind: "command", command, json };
+
+  if (positionalArg !== undefined) {
+    parsedResult.positionalArg = positionalArg;
+  }
+  if (deviceSerial !== undefined) {
+    parsedResult.deviceSerial = deviceSerial;
+  }
+  if (appFilter !== undefined) {
+    parsedResult.appFilter = appFilter;
+  }
+  if (command === "debloat") {
+    parsedResult.debloatApply = applyFlag;
+    parsedResult.debloatIncludeAdvanced = includeAdvanced;
+    if (debloatAction !== undefined) {
+      parsedResult.debloatAction = debloatAction;
+    }
+    if (debloatPackages.length > 0) {
+      parsedResult.debloatPackages = debloatPackages;
+    }
+  }
+  if (command === "apply") {
+    parsedResult.profileDryRun = dryRunFlag;
+  }
+  if (command === "scrcpy") {
+    parsedResult.scrcpyForce = scrcpyForceFlag;
+  }
+  if (UI_COMMANDS.has(command)) {
+    parsedResult.uiMode = uiMode ?? "strict";
+    parsedResult.lockUi = lockUi;
+    parsedResult.allowUi = allowUi;
+  }
+  if ((command === "act" || command === "screenshot") && uiDriver !== undefined) {
+    parsedResult.uiDriver = uiDriver;
+  }
+  if (command === "screenshot" && screenshotOut !== undefined) {
+    parsedResult.screenshotOut = screenshotOut;
+  }
+  if (command === "act") {
+    if (actActionsJson !== undefined) {
+      parsedResult.actActionsJson = actActionsJson;
+    }
+    if (actExpectedHash !== undefined) {
+      parsedResult.actExpectedHash = actExpectedHash;
+    }
+    parsedResult.actThenSnapshot = actThenSnapshot;
+  }
+  return parsedResult;
+}
+
+function formatErrorResult(error: unknown, json: boolean): CliResult {
+  const palmoError =
+    error instanceof PalmoError
+      ? error
+      : new PalmoError({
+          code: "INTERNAL_ERROR",
+          message: error instanceof Error ? error.message : String(error),
+          retryable: false,
+        });
+
+  if (json) {
+    return {
+      exitCode: 1,
+      stdout: "",
+      stderr: `${JSON.stringify({ error: palmoError.toJSON() }, null, 2)}\n`,
+    };
+  }
+
+  return {
+    exitCode: 1,
+    stdout: "",
+    stderr: `Error [${palmoError.code}]: ${palmoError.message}\n`,
+  };
+}
+
+function formatDevicesText(devices: readonly EnrichedDeviceSummary[]): string {
+  if (devices.length === 0) {
+    return "No Android devices connected.\n";
+  }
+
+  const lines = devices.map((device) => {
+    const model = device.model ?? "unknown";
+    const android =
+      device.androidVersion !== null
+        ? device.sdkInt !== null
+          ? `Android ${device.androidVersion} (SDK ${device.sdkInt})`
+          : `Android ${device.androidVersion}`
+        : "Android unknown";
+    return `${device.serial}  [${device.state}]  ${model}  oem=${device.oem}  ${android}`;
+  });
+
+  return `${lines.join("\n")}\n`;
+}
+
+function formatDisplayText(display: DeviceInfo["display"]): string {
+  if (display.active === null) {
+    return "unknown";
+  }
+  const active = `${display.active.width}x${display.active.height}`;
+  if (display.override !== null && display.physical !== null) {
+    return `${active} (override; physical ${display.physical.width}x${display.physical.height})`;
+  }
+  return active;
+}
+
+function formatBatteryText(battery: DeviceInfo["battery"]): string {
+  const level = battery.level !== null ? `${battery.level}%` : "unknown%";
+  const temp = battery.temperatureC !== null ? `${battery.temperatureC.toFixed(1)}C` : "n/a";
+  return `${level} (${battery.status}, plugged=${battery.plugged}, temp=${temp})`;
+}
+
+function formatStorageText(storage: DeviceInfo["storage"]): string {
+  if (storage === null) {
+    return "unavailable";
+  }
+  return `${storage.mountPoint}: ${storage.usedMb}/${storage.totalMb} MB (${storage.usedPercent}%), ${storage.availableMb} MB free`;
+}
+
+function formatDeviceInfoText(info: DeviceInfo): string {
+  const android =
+    info.sdkInt !== null
+      ? `${info.androidVersion} (SDK ${info.sdkInt})`
+      : info.androidVersion;
+
+  return [
+    `Device:   ${info.serial} (${info.state})`,
+    `Model:    ${info.manufacturer} ${info.model}`,
+    `OEM:      ${info.oem}`,
+    `Android:  ${android}`,
+    `Battery:  ${formatBatteryText(info.battery)}`,
+    `Display:  ${formatDisplayText(info.display)}`,
+    `Storage:  ${formatStorageText(info.storage)}`,
+    "",
+  ].join("\n");
+}
+
+function formatDurationMs(durationMs: number | null): string {
+  if (durationMs === null) {
+    return "n/a";
+  }
+  if (durationMs < 1_000) {
+    return `${durationMs}ms`;
+  }
+  const totalSec = Math.floor(durationMs / 1_000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins === 0) {
+    return `${secs}s`;
+  }
+  return `${mins}m${secs}s`;
+}
+
+function formatDeviceDiagText(diag: DeviceDiag): string {
+  const memoryText =
+    diag.memory !== null
+      ? `${diag.memory.usedMb}/${diag.memory.totalMb} MB (${diag.memory.usedPercent}%), available=${diag.memory.availableMb} MB, free=${diag.memory.freeMb} MB`
+      : "unavailable";
+
+  const lines: string[] = [
+    `Device:    ${diag.serial} (${diag.model}, oem=${diag.oem})`,
+    `Battery:   ${formatBatteryText(diag.battery)}`,
+    `Power:     wakefulness=${diag.power.wakefulness ?? "unknown"}, activeWakelocks=${diag.power.activeWakelockCount}`,
+  ];
+
+  if (diag.power.topWakelocks.length > 0) {
+    for (const wl of diag.power.topWakelocks) {
+      lines.push(
+        `  - ${wl.type} '${wl.tag}' (uid=${wl.uid ?? "?"}, pid=${wl.pid ?? "?"}, held=${formatDurationMs(wl.acquiredMs)})`,
+      );
+    }
+  }
+
+  lines.push(`Memory:    ${memoryText}`);
+  lines.push(`Storage:   ${formatStorageText(diag.storage)}`);
+  lines.push("");
+
+  return lines.join("\n");
+}
+
+function formatAppsText(result: ListAppsResult): string {
+  if (result.count === 0) {
+    return `No packages found on ${result.serial} (filter=${result.filter}).\n`;
+  }
+
+  const lines: string[] = [
+    `Apps on ${result.serial} (filter=${result.filter}, count=${result.count}):`,
+  ];
+
+  for (const app of result.apps) {
+    const scope = app.isSystemPath ? "system" : "user";
+    const location = app.codePath !== null ? `  ${app.codePath}` : "";
+    lines.push(`  ${app.packageName}  [${scope}]${location}`);
+  }
+
+  lines.push("");
+  return lines.join("\n");
+}
+
+function formatInstallText(result: InstallAppResult): string {
+  return [
+    `Installed: ${result.apkPath} (${result.sizeBytes} bytes)`,
+    `Device:    ${result.serial}`,
+    `Result:    ${result.output}`,
+    "",
+  ].join("\n");
+}
+
+function formatLaunchText(result: LaunchAppResult): string {
+  return `Launched: ${result.packageName} (${result.component}) on ${result.serial}\n`;
+}
+
+function formatStopText(result: StopAppResult): string {
+  return `Stopped: ${result.packageName} on ${result.serial}\n`;
+}
+
+function formatOpenUrlText(result: OpenUrlResult): string {
+  return `Opened: ${result.url} on ${result.serial}\n`;
+}
+
+function formatUadSyncText(result: SyncUadCatalogResult): string {
+  return [
+    `Synced UAD-ng catalog: ${result.packageCount} packages`,
+    `Path:      ${result.path}`,
+    `Tiers:     Recommended=${result.tierCounts.Recommended}, Advanced=${result.tierCounts.Advanced}, Expert=${result.tierCounts.Expert}, Unsafe=${result.tierCounts.Unsafe}`,
+    `SyncedAt:  ${result.syncedAt}`,
+    "",
+  ].join("\n");
+}
+
+function formatScrcpySyncText(result: SyncScrcpyServerResult): string {
+  const statusLine = result.alreadyUpToDate
+    ? `scrcpy-server v${result.version} is already up to date (SHA-256 verified)`
+    : `Synced scrcpy-server v${result.version} (SHA-256 verified)`;
+  return [
+    statusLine,
+    `Path:      ${result.path}`,
+    `Size:      ${result.sizeBytes} bytes`,
+    `SHA-256:   ${result.sha256}`,
+    `SyncedAt:  ${result.syncedAt}`,
+    "",
+  ].join("\n");
+}
+
+function formatDebloatText(result: DebloatResult): string {
+  const modeLabel = result.dryRun
+    ? "DRY-RUN (no changes applied; pass --apply to execute)"
+    : result.historyId !== null
+      ? `APPLIED (historyId=${result.historyId}; run "palmo undo ${result.historyId}" to revert)`
+      : "APPLIED (no changes needed)";
+
+  const lines: string[] = [
+    `Debloat:   ${modeLabel}`,
+    `Device:    ${result.serial} (oem=${result.oem})`,
+    `Action:    ${result.action} (includeAdvanced=${String(result.includeAdvanced)})`,
+    `Summary:   planned=${result.planned.length}, applied=${result.applied.length}, blocked=${result.blocked.length}, skipped=${result.skipped.length}`,
+  ];
+
+  if (result.dryRun && result.planned.length > 0) {
+    lines.push("Planned:");
+    for (const item of result.planned) {
+      lines.push(`  - [${item.tier}] ${item.packageName} (${item.action})`);
+    }
+  }
+
+  if (!result.dryRun && result.applied.length > 0) {
+    lines.push("Applied:");
+    for (const item of result.applied) {
+      lines.push(`  - [${item.tier}] ${item.packageName} -> ${item.command}`);
+    }
+  }
+
+  if (result.blocked.length > 0) {
+    lines.push("Blocked:");
+    for (const item of result.blocked) {
+      lines.push(`  - [${item.reason}] ${item.packageName} (tier=${item.tier})`);
+    }
+  }
+
+  if (result.skipped.length > 0) {
+    lines.push("Skipped:");
+    for (const item of result.skipped) {
+      lines.push(`  - [${item.reason}] ${item.packageName} (tier=${item.tier})`);
+    }
+  }
+
+  lines.push("");
+  return lines.join("\n");
+}
+
+function formatUndoText(result: UndoResult): string {
+  const lines: string[] = [
+    `Undone:   ${result.id} (serial=${result.serial}, source=${result.source})`,
+    `UndoneAt: ${result.undoneAt}`,
+    `Steps:    ${result.revertedCount} reverted, ${result.skippedCount} skipped`,
+  ];
+
+  for (const step of result.steps) {
+    if (step.status === "skipped") {
+      lines.push(`  - [skipped] ${step.entry.type}`);
+    } else {
+      lines.push(`  - [reverted] ${step.command ?? step.entry.type}`);
+    }
+  }
+
+  lines.push("");
+  return lines.join("\n");
+}
+
+function formatApplyProfileText(result: ApplyProfileResult): string {
+  const modeLabel = result.dryRun
+    ? "DRY-RUN (no changes applied)"
+    : result.historyId !== null
+      ? `APPLIED (historyId=${result.historyId}; run "palmo undo ${result.historyId}" to revert)`
+      : "APPLIED (already compliant; no changes needed)";
+
+  const lines: string[] = [
+    `Profile:   ${result.profileName} (guardMode=${result.guardMode})`,
+    `Mode:      ${modeLabel}`,
+    `Device:    ${result.serial}`,
+    `Summary:   planned=${result.planned.length}, applied=${result.applied.length}, skippedNoop=${result.skippedNoop.length}`,
+  ];
+
+  if (result.dryRun && result.planned.length > 0) {
+    lines.push("Planned:");
+    for (const item of result.planned) {
+      const currentLabel = item.current === null ? "unset" : JSON.stringify(item.current);
+      lines.push(
+        `  - [${item.kind}] ${item.target}: ${currentLabel} -> ${JSON.stringify(item.desired)}`,
+      );
+    }
+  }
+
+  if (!result.dryRun && result.applied.length > 0) {
+    lines.push("Applied:");
+    for (const item of result.applied) {
+      lines.push(`  - [${item.kind}] ${item.target} -> ${item.command}`);
+    }
+  }
+
+  if (result.skippedNoop.length > 0) {
+    lines.push("Skipped:");
+    for (const item of result.skippedNoop) {
+      lines.push(`  - [${item.reason}] ${item.target}`);
+    }
+  }
+
+  lines.push("");
+  return lines.join("\n");
+}
+
+function formatVerifyProfileText(result: VerifyProfileResult): string {
+  const statusLabel = result.compliant
+    ? "COMPLIANT (0 drifts)"
+    : `DRIFT (${result.driftCount} drift${result.driftCount === 1 ? "" : "s"})`;
+
+  const lines: string[] = [
+    `Profile:   ${result.profileName} (guardMode=${result.guardMode})`,
+    `Device:    ${result.serial}`,
+    `Status:    ${statusLabel}`,
+  ];
+
+  if (result.drifts.length > 0) {
+    lines.push("Drifts:");
+    for (const drift of result.drifts) {
+      lines.push(`  - [${drift.kind}] ${drift.target}: ${drift.message}`);
+    }
+  }
+
+  lines.push("");
+  return lines.join("\n");
+}
+
+function buildCliUiGuardOptions(
+  parsed: ParsedCliArgs,
+  env?: NodeJS.ProcessEnv,
+): UiGuardOptions {
+  const guardOptions: {
+    mode: GuardMode;
+    lockUiByDefault?: boolean;
+    allowUi?: boolean;
+    env?: NodeJS.ProcessEnv;
+  } = {
+    mode: parsed.uiMode ?? "strict",
+  };
+  if (parsed.lockUi === true) {
+    guardOptions.lockUiByDefault = true;
+  }
+  if (parsed.allowUi === true) {
+    guardOptions.allowUi = true;
+  }
+  if (env !== undefined) {
+    guardOptions.env = env;
+  }
+  return guardOptions;
+}
+
+function formatUiSnapshotText(snapshot: UiSnapshot): string {
+  const truncatedNote = snapshot.truncated ? ", truncated" : "";
+  const lines: string[] = [
+    `Snapshot: ${snapshot.serial}  hash=${snapshot.stateHash}  elements=${snapshot.elementCount} (total=${snapshot.totalNodes}${truncatedNote})`,
+  ];
+
+  for (const el of snapshot.elements) {
+    const parts: string[] = [`  ${el.ref}`, `[${el.class || "Node"}]`];
+    if (el.text.length > 0) {
+      parts.push(JSON.stringify(el.text));
+    }
+    if (el.contentDesc.length > 0) {
+      parts.push(`desc=${JSON.stringify(el.contentDesc)}`);
+    }
+    if (el.resourceId.length > 0) {
+      parts.push(`id=${el.resourceId}`);
+    }
+    parts.push(`center=(${el.center.x},${el.center.y})`);
+
+    const flags: string[] = [];
+    if (el.clickable) flags.push("clickable");
+    if (el.editable) flags.push("editable");
+    if (el.scrollable) flags.push("scrollable");
+    if (el.checkable) flags.push(el.checked ? "checked" : "checkable");
+    if (el.focused) flags.push("focused");
+    if (!el.enabled) flags.push("disabled");
+    if (flags.length > 0) {
+      parts.push(`flags=${flags.join(",")}`);
+    }
+
+    lines.push(parts.join("  "));
+  }
+
+  lines.push("");
+  return lines.join("\n");
+}
+
+function formatScreenshotText(result: ScreenshotResult): string {
+  const dims = result.resized
+    ? `${result.width}x${result.height} (resized from ${result.originalWidth}x${result.originalHeight})`
+    : `${result.width}x${result.height}`;
+  const outputDesc =
+    result.outputPath ??
+    "(in-memory; pass --out <file.png> to save or --json for base64)";
+
+  return [
+    `Screenshot: ${result.serial}  driver=${result.driver}  ${result.byteLength} bytes  ${dims}  sha256=${result.sha256.slice(0, 16)}`,
+    `Output:     ${outputDesc}`,
+    "",
+  ].join("\n");
+}
+
+function formatUiActionsText(result: RunUiActionsResult): string {
+  const hashSuffix =
+    result.initialStateHash !== null ? ` (initialHash=${result.initialStateHash})` : "";
+  const lines: string[] = [
+    `Actions:  ${result.executedCount} executed on ${result.serial} [driver=${result.driver}]${hashSuffix}`,
+  ];
+
+  for (const step of result.steps) {
+    if (step.type === "wait") {
+      lines.push(`  ${step.index + 1}. [wait] ${String(step.waitMs ?? 0)}ms`);
+    } else {
+      const refPart = step.ref !== undefined ? ` ref=${step.ref}` : "";
+      lines.push(`  ${step.index + 1}. [${step.type}]${refPart} -> ${step.command ?? ""}`);
+    }
+  }
+
+  if (result.snapshot !== undefined) {
+    lines.push("");
+    lines.push(formatUiSnapshotText(result.snapshot).trimEnd());
+  }
+
+  lines.push("");
+  return lines.join("\n");
+}
+
+export async function runCli(
+  argv: readonly string[],
+  deps: CliDependencies = {},
+): Promise<CliResult> {
+  const jsonRequested = argv.includes("--json");
+
+  let parsed: ParsedCliArgs;
+  try {
+    parsed = parseCliArgs(argv);
+  } catch (error) {
+    return formatErrorResult(error, jsonRequested);
+  }
+
+  if (parsed.kind === "help") {
+    return {
+      exitCode: 0,
+      stdout: formatHelpText(),
+      stderr: "",
+    };
+  }
+
+  if (parsed.kind === "version") {
+    return {
+      exitCode: 0,
+      stdout: `${getCliVersion()}\n`,
+      stderr: "",
+    };
+  }
+
+  if (parsed.command === "mcp") {
+    try {
+      const runner = deps.runMcpServer ?? runStdioMcpServer;
+      const mcpOpts: {
+        createTransport?: () => AdbTransport;
+        createScrcpyManager?: () => ScrcpySessionManager;
+        dataDir?: string;
+        env?: NodeJS.ProcessEnv;
+        fetchImpl?: typeof fetch;
+      } = {};
+      if (deps.createTransport !== undefined) {
+        mcpOpts.createTransport = deps.createTransport;
+      }
+      if (deps.createScrcpyManager !== undefined) {
+        mcpOpts.createScrcpyManager = deps.createScrcpyManager;
+      }
+      if (deps.dataDir !== undefined) {
+        mcpOpts.dataDir = deps.dataDir;
+      }
+      if (deps.env !== undefined) {
+        mcpOpts.env = deps.env;
+      }
+      if (deps.fetchImpl !== undefined) {
+        mcpOpts.fetchImpl = deps.fetchImpl;
+      }
+      await runner(mcpOpts as RunStdioMcpServerOptions);
+      return {
+        exitCode: 0,
+        stdout: "",
+        stderr: "",
+      };
+    } catch (error) {
+      return formatErrorResult(error, false);
+    }
+  }
+
+  if (parsed.command === "uad") {
+    try {
+      const syncOpts: { fetchImpl?: typeof fetch; env?: NodeJS.ProcessEnv } = {};
+      if (deps.fetchImpl !== undefined) {
+        syncOpts.fetchImpl = deps.fetchImpl;
+      }
+      if (deps.env !== undefined) {
+        syncOpts.env = deps.env;
+      }
+      const result = await syncUadCatalog(deps.dataDir, syncOpts as SyncUadCatalogOptions);
+      return {
+        exitCode: 0,
+        stdout: parsed.json
+          ? `${JSON.stringify(result, null, 2)}\n`
+          : formatUadSyncText(result),
+        stderr: "",
+      };
+    } catch (error) {
+      return formatErrorResult(error, parsed.json);
+    }
+  }
+
+  if (parsed.command === "scrcpy") {
+    try {
+      const syncOpts: {
+        dataDir?: string;
+        env?: NodeJS.ProcessEnv;
+        force?: boolean;
+        fetchImpl?: typeof fetch;
+        expectedSha256?: string;
+      } = {};
+      if (deps.dataDir !== undefined) {
+        syncOpts.dataDir = deps.dataDir;
+      }
+      if (deps.env !== undefined) {
+        syncOpts.env = deps.env;
+      }
+      if (parsed.scrcpyForce === true) {
+        syncOpts.force = true;
+      }
+      if (deps.fetchImpl !== undefined) {
+        syncOpts.fetchImpl = deps.fetchImpl;
+      }
+      if (deps.scrcpyExpectedSha256 !== undefined) {
+        syncOpts.expectedSha256 = deps.scrcpyExpectedSha256;
+      }
+      const result = await syncScrcpyServer(syncOpts as SyncScrcpyServerOptions);
+      return {
+        exitCode: 0,
+        stdout: parsed.json
+          ? `${JSON.stringify(result, null, 2)}\n`
+          : formatScrcpySyncText(result),
+        stderr: "",
+      };
+    } catch (error) {
+      return formatErrorResult(error, parsed.json);
+    }
+  }
+
+  const createTransport = deps.createTransport ?? (() => new TangoAdbTransport());
+  const createScrcpyManager =
+    deps.createScrcpyManager ??
+    (() => {
+      const managerOpts: { dataDir?: string; env?: NodeJS.ProcessEnv } = {};
+      if (deps.dataDir !== undefined) {
+        managerOpts.dataDir = deps.dataDir;
+      }
+      if (deps.env !== undefined) {
+        managerOpts.env = deps.env;
+      }
+      return new ScrcpySessionManager(managerOpts);
+    });
+  let transport: AdbTransport | undefined;
+  let scrcpyManager: ScrcpySessionManager | undefined;
+
+  try {
+    if (parsed.command === "debloat") {
+      const catalog = await loadUadCatalog(deps.dataDir, deps.env);
+      const storeOptions: { dataDir?: string; env?: NodeJS.ProcessEnv } = {};
+      if (deps.dataDir !== undefined) {
+        storeOptions.dataDir = deps.dataDir;
+      }
+      if (deps.env !== undefined) {
+        storeOptions.env = deps.env;
+      }
+      const store = new HistoryStore(storeOptions);
+
+      const debloatOptions: {
+        serial?: string;
+        dryRun: boolean;
+        includeAdvanced: boolean;
+        action?: DebloatAction;
+        packages?: readonly string[];
+      } = {
+        dryRun: parsed.debloatApply !== true,
+        includeAdvanced: parsed.debloatIncludeAdvanced === true,
+      };
+      if (parsed.deviceSerial !== undefined) {
+        debloatOptions.serial = parsed.deviceSerial;
+      }
+      if (parsed.debloatAction !== undefined) {
+        debloatOptions.action = parsed.debloatAction;
+      }
+      if (parsed.debloatPackages !== undefined) {
+        debloatOptions.packages = parsed.debloatPackages;
+      }
+
+      transport = createTransport();
+      const result = await runDebloat(
+        transport,
+        catalog,
+        store,
+        debloatOptions as RunDebloatOptions,
+      );
+      return {
+        exitCode: 0,
+        stdout: parsed.json
+          ? `${JSON.stringify(result, null, 2)}\n`
+          : formatDebloatText(result),
+        stderr: "",
+      };
+    }
+
+    if (parsed.command === "apply") {
+      const profile = await loadProfile(parsed.positionalArg ?? "");
+      const storeOptions: { dataDir?: string; env?: NodeJS.ProcessEnv } = {};
+      if (deps.dataDir !== undefined) {
+        storeOptions.dataDir = deps.dataDir;
+      }
+      if (deps.env !== undefined) {
+        storeOptions.env = deps.env;
+      }
+      const store = new HistoryStore(storeOptions);
+
+      const applyOptions: { serial?: string; dryRun: boolean } = {
+        dryRun: parsed.profileDryRun === true,
+      };
+      if (parsed.deviceSerial !== undefined) {
+        applyOptions.serial = parsed.deviceSerial;
+      }
+
+      transport = createTransport();
+      const result = await applyProfile(
+        transport,
+        profile,
+        store,
+        applyOptions as ApplyProfileOptions,
+      );
+      return {
+        exitCode: 0,
+        stdout: parsed.json
+          ? `${JSON.stringify(result, null, 2)}\n`
+          : formatApplyProfileText(result),
+        stderr: "",
+      };
+    }
+
+    if (parsed.command === "verify") {
+      const profile = await loadProfile(parsed.positionalArg ?? "");
+      const verifyOptions: { serial?: string } = {};
+      if (parsed.deviceSerial !== undefined) {
+        verifyOptions.serial = parsed.deviceSerial;
+      }
+
+      transport = createTransport();
+      const result = await verifyProfile(
+        transport,
+        profile,
+        verifyOptions as VerifyProfileOptions,
+      );
+      return {
+        exitCode: result.compliant ? 0 : 1,
+        stdout: parsed.json
+          ? `${JSON.stringify(result, null, 2)}\n`
+          : formatVerifyProfileText(result),
+        stderr: "",
+      };
+    }
+
+    if (parsed.command === "act") {
+      let parsedActions: unknown;
+      try {
+        parsedActions = JSON.parse(parsed.actActionsJson ?? "");
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: `Invalid JSON in "--actions": ${detail}`,
+          retryable: false,
+        });
+      }
+
+      const validatedActions = UiActionBatchSchema.safeParse(parsedActions);
+      if (!validatedActions.success) {
+        const detail = validatedActions.error.issues
+          .map((issue) => {
+            const pathLabel = issue.path.length > 0 ? issue.path.join(".") : "actions";
+            return `${pathLabel}: ${issue.message}`;
+          })
+          .join("; ");
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: `Invalid UI actions: ${detail}`,
+          retryable: false,
+        });
+      }
+
+      scrcpyManager = createScrcpyManager();
+      const actOpts: {
+        actions: readonly UiActionInput[];
+        expectedStateHash?: string;
+        thenSnapshot?: boolean;
+        guardOptions: UiGuardOptions;
+        driver?: UiDriver;
+        scrcpyManager: ScrcpySessionManager;
+        env?: NodeJS.ProcessEnv;
+      } = {
+        actions: parsedActions as readonly UiActionInput[],
+        guardOptions: buildCliUiGuardOptions(parsed, deps.env),
+        scrcpyManager,
+      };
+      if (deps.env !== undefined) {
+        actOpts.env = deps.env;
+      }
+      if (parsed.actExpectedHash !== undefined) {
+        actOpts.expectedStateHash = parsed.actExpectedHash;
+      }
+      if (parsed.actThenSnapshot === true) {
+        actOpts.thenSnapshot = true;
+      }
+      if (parsed.uiDriver !== undefined) {
+        actOpts.driver = parsed.uiDriver;
+      }
+
+      transport = createTransport();
+      const result = await runUiActions(
+        transport,
+        parsed.deviceSerial,
+        actOpts as RunUiActionsOptions,
+      );
+      return {
+        exitCode: 0,
+        stdout: parsed.json
+          ? `${JSON.stringify(result, null, 2)}\n`
+          : formatUiActionsText(result),
+        stderr: "",
+      };
+    }
+
+    transport = createTransport();
+
+    if (parsed.command === "devices") {
+      const devices = await listEnrichedDevices(transport, parsed.deviceSerial);
+      return {
+        exitCode: 0,
+        stdout: parsed.json
+          ? `${JSON.stringify({ devices }, null, 2)}\n`
+          : formatDevicesText(devices),
+        stderr: "",
+      };
+    }
+
+    if (parsed.command === "info") {
+      const info = await getDeviceInfo(transport, parsed.deviceSerial);
+      return {
+        exitCode: 0,
+        stdout: parsed.json
+          ? `${JSON.stringify(info, null, 2)}\n`
+          : formatDeviceInfoText(info),
+        stderr: "",
+      };
+    }
+
+    if (parsed.command === "diag") {
+      const diag = await getDeviceDiag(transport, parsed.deviceSerial);
+      return {
+        exitCode: 0,
+        stdout: parsed.json
+          ? `${JSON.stringify(diag, null, 2)}\n`
+          : formatDeviceDiagText(diag),
+        stderr: "",
+      };
+    }
+
+    if (parsed.command === "apps") {
+      const listOpts =
+        parsed.appFilter !== undefined ? { filter: parsed.appFilter } : undefined;
+      const result = await listApps(transport, parsed.deviceSerial, listOpts);
+      return {
+        exitCode: 0,
+        stdout: parsed.json
+          ? `${JSON.stringify(result, null, 2)}\n`
+          : formatAppsText(result),
+        stderr: "",
+      };
+    }
+
+    if (parsed.command === "install") {
+      const result = await installApp(
+        transport,
+        parsed.deviceSerial,
+        parsed.positionalArg ?? "",
+      );
+      return {
+        exitCode: 0,
+        stdout: parsed.json
+          ? `${JSON.stringify(result, null, 2)}\n`
+          : formatInstallText(result),
+        stderr: "",
+      };
+    }
+
+    if (parsed.command === "launch") {
+      const result = await launchApp(
+        transport,
+        parsed.deviceSerial,
+        parsed.positionalArg ?? "",
+      );
+      return {
+        exitCode: 0,
+        stdout: parsed.json
+          ? `${JSON.stringify(result, null, 2)}\n`
+          : formatLaunchText(result),
+        stderr: "",
+      };
+    }
+
+    if (parsed.command === "stop") {
+      const result = await stopApp(
+        transport,
+        parsed.deviceSerial,
+        parsed.positionalArg ?? "",
+      );
+      return {
+        exitCode: 0,
+        stdout: parsed.json
+          ? `${JSON.stringify(result, null, 2)}\n`
+          : formatStopText(result),
+        stderr: "",
+      };
+    }
+
+    if (parsed.command === "open-url") {
+      const result = await openUrl(
+        transport,
+        parsed.deviceSerial,
+        parsed.positionalArg ?? "",
+      );
+      return {
+        exitCode: 0,
+        stdout: parsed.json
+          ? `${JSON.stringify(result, null, 2)}\n`
+          : formatOpenUrlText(result),
+        stderr: "",
+      };
+    }
+
+    if (parsed.command === "snap") {
+      const snapOpts: { guardOptions: UiGuardOptions; env?: NodeJS.ProcessEnv } = {
+        guardOptions: buildCliUiGuardOptions(parsed, deps.env),
+      };
+      if (deps.env !== undefined) {
+        snapOpts.env = deps.env;
+      }
+      const result = await captureUiSnapshot(transport, parsed.deviceSerial, snapOpts);
+      return {
+        exitCode: 0,
+        stdout: parsed.json
+          ? `${JSON.stringify(result, null, 2)}\n`
+          : formatUiSnapshotText(result),
+        stderr: "",
+      };
+    }
+
+    if (parsed.command === "screenshot") {
+      scrcpyManager = createScrcpyManager();
+      const screenshotOpts: {
+        guardOptions: UiGuardOptions;
+        outputPath?: string;
+        includeBase64: boolean;
+        driver?: UiDriver;
+        scrcpyManager: ScrcpySessionManager;
+        env?: NodeJS.ProcessEnv;
+      } = {
+        guardOptions: buildCliUiGuardOptions(parsed, deps.env),
+        includeBase64: parsed.screenshotOut === undefined && parsed.json,
+        scrcpyManager,
+      };
+      if (deps.env !== undefined) {
+        screenshotOpts.env = deps.env;
+      }
+      if (parsed.screenshotOut !== undefined) {
+        screenshotOpts.outputPath = parsed.screenshotOut;
+      }
+      if (parsed.uiDriver !== undefined) {
+        screenshotOpts.driver = parsed.uiDriver;
+      }
+      const result = await captureScreenshot(
+        transport,
+        parsed.deviceSerial,
+        screenshotOpts as CaptureScreenshotOptions,
+      );
+      return {
+        exitCode: 0,
+        stdout: parsed.json
+          ? `${JSON.stringify(result, null, 2)}\n`
+          : formatScreenshotText(result),
+        stderr: "",
+      };
+    }
+
+    const storeOptions: { dataDir?: string; env?: NodeJS.ProcessEnv } = {};
+    if (deps.dataDir !== undefined) {
+      storeOptions.dataDir = deps.dataDir;
+    }
+    if (deps.env !== undefined) {
+      storeOptions.env = deps.env;
+    }
+    const store = new HistoryStore(storeOptions);
+    const result = await undoHistory(
+      transport,
+      store,
+      parsed.positionalArg ?? "",
+      parsed.deviceSerial,
+    );
+    return {
+      exitCode: 0,
+      stdout: parsed.json
+        ? `${JSON.stringify(result, null, 2)}\n`
+        : formatUndoText(result),
+      stderr: "",
+    };
+  } catch (error) {
+    return formatErrorResult(error, parsed.json);
+  } finally {
+    await scrcpyManager?.closeAll().catch(() => undefined);
+    await transport?.close?.().catch(() => undefined);
+  }
+}
+
+function normalizePath(filePath: string): string {
+  const real = realpathSync.native(filePath);
+  return process.platform === "win32" ? real.toLowerCase() : real;
+}
+
+function isExecutedDirectly(): boolean {
+  const entry = process.argv[1];
+  if (entry === undefined || entry.length === 0) {
+    return false;
+  }
+
+  const resolvedEntry = resolve(entry);
+  if (!existsSync(resolvedEntry)) {
+    return false;
+  }
+
+  return normalizePath(fileURLToPath(import.meta.url)) === normalizePath(resolvedEntry);
+}
+
+async function main(): Promise<void> {
+  const result = await runCli(process.argv.slice(2));
+  if (result.stdout.length > 0) {
+    process.stdout.write(result.stdout);
+  }
+  if (result.stderr.length > 0) {
+    process.stderr.write(result.stderr);
+  }
+  process.exitCode = result.exitCode;
+}
+
+if (isExecutedDirectly()) {
+  void main().catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`Error [INTERNAL_ERROR]: ${message}\n`);
+    process.exitCode = 1;
+  });
+}

@@ -1,0 +1,851 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type {
+  AdbDeviceSummary,
+  AdbTransport,
+  ShellExecResult,
+} from "../../src/core/adb/transport.js";
+import { runDebloat } from "../../src/core/apps/debloat.js";
+import type { UadCatalog } from "../../src/core/apps/uad.js";
+import { HistoryStore, undoHistory } from "../../src/core/history/history.js";
+import { PalmoError } from "../../src/core/types.js";
+
+const tempDirs: string[] = [];
+
+function createTempDataDir(): string {
+  const dir = mkdtempSync(path.join(tmpdir(), "palmo-debloat-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir !== undefined) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+const SAMPLE_CATALOG: UadCatalog = {
+  path: "/tmp/cache/uad_lists.json",
+  packageCount: 8,
+  packages: {
+    "com.oem.bloat1": {
+      list: "Oem",
+      description: "Preinstalled bloat 1",
+      dependencies: [],
+      neededBy: [],
+      labels: [],
+      removal: "Recommended",
+    },
+    "com.oem.bloat2": {
+      list: "Oem",
+      description: "Preinstalled bloat 2",
+      dependencies: [],
+      neededBy: [],
+      labels: [],
+      removal: "Recommended",
+    },
+    "com.oem.updated.bloat": {
+      list: "Oem",
+      description: "Preinstalled factory bloat updated via Play Store into /data/app",
+      dependencies: [],
+      neededBy: [],
+      labels: [],
+      removal: "Recommended",
+    },
+    "com.user.recommended": {
+      list: "Misc",
+      description: "User-installed app marked Recommended",
+      dependencies: [],
+      neededBy: [],
+      labels: [],
+      removal: "Recommended",
+    },
+    "com.oem.advanced": {
+      list: "Oem",
+      description: "Optional companion app",
+      dependencies: [],
+      neededBy: [],
+      labels: [],
+      removal: "Advanced",
+    },
+    "com.oem.expert": {
+      list: "Oem",
+      description: "Expert package",
+      dependencies: [],
+      neededBy: [],
+      labels: [],
+      removal: "Expert",
+    },
+    "com.oem.unsafe": {
+      list: "Aosp",
+      description: "Unsafe package",
+      dependencies: [],
+      neededBy: [],
+      labels: [],
+      removal: "Unsafe",
+    },
+    // Intentionally marked Recommended in UAD to verify OEM anti-bootloop override!
+    "com.miui.securitycenter": {
+      list: "Oem",
+      description: "Misclassified Xiaomi critical component",
+      dependencies: [],
+      neededBy: [],
+      labels: [],
+      removal: "Recommended",
+    },
+  },
+};
+
+function makeDebloatTransport(options: {
+  oem?: "xiaomi" | "samsung" | "google";
+  installedLines: readonly string[];
+  systemLines?: readonly string[];
+  disabledLines?: readonly string[];
+  onMutate?: (cmd: string) => Promise<ShellExecResult> | ShellExecResult;
+}): {
+  readonly transport: AdbTransport;
+  readonly commands: string[];
+  readonly enqueueSpy: ReturnType<typeof vi.fn>;
+} {
+  const oem = options.oem ?? "xiaomi";
+  const devices: readonly AdbDeviceSummary[] = [{ serial: "XIA-001", state: "device" }];
+  const commands: string[] = [];
+  const systemLines =
+    options.systemLines ??
+    options.installedLines.filter((line) => !line.startsWith("package:/data/app/"));
+
+  const propsMap: Record<string, string> =
+    oem === "xiaomi"
+      ? {
+          "ro.product.manufacturer": "Xiaomi",
+          "ro.product.brand": "Redmi",
+          "ro.miui.ui.version.name": "V14",
+        }
+      : oem === "samsung"
+        ? {
+            "ro.product.manufacturer": "samsung",
+            "ro.product.brand": "samsung",
+            "ro.miui.ui.version.name": "",
+          }
+        : {
+            "ro.product.manufacturer": "Google",
+            "ro.product.brand": "google",
+            "ro.miui.ui.version.name": "",
+          };
+
+  const enqueueSpy = vi.fn(async <T>(_serial: string, task: () => Promise<T>) => task());
+
+  const transport: AdbTransport = {
+    listDevices: vi.fn(async () => devices),
+    getDeviceProps: vi.fn(async () => propsMap),
+    enqueue: enqueueSpy,
+    shell: vi.fn(async (_serial, command) => {
+      const cmd = Array.isArray(command) ? command.join(" ") : command;
+      commands.push(cmd);
+
+      if (cmd === "'pm' 'list' 'packages' '-f' '--user' '0'") {
+        return {
+          stdout:
+            options.installedLines.length > 0 ? options.installedLines.join("\n") + "\n" : "",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd === "'pm' 'list' 'packages' '-f' '-s' '--user' '0'") {
+        return {
+          stdout: systemLines.length > 0 ? systemLines.join("\n") + "\n" : "",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd === "'pm' 'list' 'packages' '-f' '-d' '--user' '0'") {
+        const disabled = options.disabledLines ?? [];
+        return {
+          stdout: disabled.length > 0 ? disabled.join("\n") + "\n" : "",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+
+      if (options.onMutate !== undefined) {
+        return await options.onMutate(cmd);
+      }
+
+      if (cmd.startsWith("'pm' 'disable-user'")) {
+        const pkgMatch = /'([^']+)'$/.exec(cmd);
+        const pkg = pkgMatch?.[1] ?? "unknown";
+        return {
+          stdout: `Package ${pkg} new state: disabled-user\n`,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("'pm' 'uninstall'")) {
+        return { stdout: "Success\n", stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.startsWith("'pm' 'enable'")) {
+        return { stdout: "Package new state: enabled\n", stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.startsWith("'cmd' 'package' 'install-existing'")) {
+        return { stdout: "Package installed for user: 0\n", stderr: "", exitCode: 0, truncated: false };
+      }
+
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    }),
+  };
+
+  return { transport, commands, enqueueSpy };
+}
+
+describe("runDebloat (safety invariants & HistoryStore integration)", () => {
+  it("defaults to dry-run + Recommended + disable, sending zero writes and blocking OEM-protected/Unsafe/Expert/Unlisted", async () => {
+    const dataDir = createTempDataDir();
+    const store = new HistoryStore({ dataDir });
+
+    const { transport, commands } = makeDebloatTransport({
+      oem: "xiaomi",
+      installedLines: [
+        "package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1",
+        "package:/system/app/Bloat2/Bloat2.apk=com.oem.bloat2",
+        "package:/data/app/~~upd==/com.oem.updated.bloat/base.apk=com.oem.updated.bloat",
+        "package:/data/app/~~usr==/com.user.recommended/base.apk=com.user.recommended",
+        "package:/system/priv-app/Sec/Sec.apk=com.miui.securitycenter",
+        "package:/product/app/Adv/Adv.apk=com.oem.advanced",
+        "package:/system/app/Exp/Exp.apk=com.oem.expert",
+        "package:/system/app/Uns/Uns.apk=com.oem.unsafe",
+        "package:/system/app/Unlisted/Unlisted.apk=com.custom.unlisted",
+      ],
+      systemLines: [
+        "package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1",
+        "package:/system/app/Bloat2/Bloat2.apk=com.oem.bloat2",
+        // Pre-installed factory bloat updated via Play Store still appears in `pm list packages -s`
+        "package:/data/app/~~upd==/com.oem.updated.bloat/base.apk=com.oem.updated.bloat",
+        "package:/system/priv-app/Sec/Sec.apk=com.miui.securitycenter",
+        "package:/product/app/Adv/Adv.apk=com.oem.advanced",
+        "package:/system/app/Exp/Exp.apk=com.oem.expert",
+        "package:/system/app/Uns/Uns.apk=com.oem.unsafe",
+        "package:/system/app/Unlisted/Unlisted.apk=com.custom.unlisted",
+      ],
+      disabledLines: ["package:/system/app/Bloat2/Bloat2.apk=com.oem.bloat2"],
+    });
+
+    const result = await runDebloat(transport, SAMPLE_CATALOG, store);
+
+    expect(result.dryRun).toBe(true);
+    expect(result.action).toBe("disable");
+    expect(result.includeAdvanced).toBe(false);
+    expect(result.historyId).toBeNull();
+    expect(result.applied).toEqual([]);
+    expect(result.oem).toBe("xiaomi");
+
+    // System bloat1 and Play-Store-updated factory bloat are planned; pure user-installed app is excluded!
+    expect(result.planned.map((item) => item.packageName)).toEqual([
+      "com.oem.bloat1",
+      "com.oem.updated.bloat",
+    ]);
+    expect(
+      [...result.planned, ...result.blocked, ...result.skipped].some(
+        (item) => item.packageName === "com.user.recommended",
+      ),
+    ).toBe(false);
+
+    // Anti-bootloop overrides UAD Recommended, and Unsafe/Expert/Unlisted are all blocked
+    const blockedMap = Object.fromEntries(
+      result.blocked.map((item) => [item.packageName, item.reason]),
+    );
+    expect(blockedMap).toEqual({
+      "com.miui.securitycenter": "OEM_PROTECTED",
+      "com.oem.expert": "UAD_EXPERT",
+      "com.oem.unsafe": "UAD_UNSAFE",
+      "com.custom.unlisted": "UAD_UNLISTED",
+    });
+
+    const skippedMap = Object.fromEntries(
+      result.skipped.map((item) => [item.packageName, item.reason]),
+    );
+    expect(skippedMap).toEqual({
+      "com.oem.advanced": "TIER_EXCLUDED",
+      "com.oem.bloat2": "ALREADY_DISABLED",
+    });
+
+    // Invariant 4: zero mutating commands sent, automatic mode queries `-s --user 0`, and zero history written
+    expect(commands).toEqual([
+      "'pm' 'list' 'packages' '-f' '-s' '--user' '0'",
+      "'pm' 'list' 'packages' '-f' '-d' '--user' '0'",
+    ]);
+    expect(await store.list()).toEqual([]);
+  });
+
+  it("never applies Unsafe, Expert, Unlisted, or OEM-protected even with --apply, --include-advanced, and explicit --pkg", async () => {
+    const dataDir = createTempDataDir();
+    const store = new HistoryStore({ dataDir });
+
+    const { transport, commands } = makeDebloatTransport({
+      oem: "xiaomi",
+      installedLines: [
+        "package:/system/priv-app/Sec/Sec.apk=com.miui.securitycenter",
+        "package:/system/app/Exp/Exp.apk=com.oem.expert",
+        "package:/system/app/Uns/Uns.apk=com.oem.unsafe",
+        "package:/data/app/~~x==/com.custom.unlisted/base.apk=com.custom.unlisted",
+        "package:/product/app/Adv/Adv.apk=com.oem.advanced",
+      ],
+    });
+
+    const result = await runDebloat(transport, SAMPLE_CATALOG, store, {
+      dryRun: false,
+      includeAdvanced: true,
+      packages: [
+        "com.miui.securitycenter",
+        "com.oem.expert",
+        "com.oem.unsafe",
+        "com.custom.unlisted",
+        "com.oem.advanced",
+        "com.not.installed",
+      ],
+    });
+
+    expect(result.applied.map((item) => item.packageName)).toEqual(["com.oem.advanced"]);
+    expect(result.blocked.map((item) => `${item.packageName}:${item.reason}`)).toEqual([
+      "com.miui.securitycenter:OEM_PROTECTED",
+      "com.oem.expert:UAD_EXPERT",
+      "com.oem.unsafe:UAD_UNSAFE",
+      "com.custom.unlisted:UAD_UNLISTED",
+    ]);
+    expect(result.skipped.map((item) => `${item.packageName}:${item.reason}`)).toEqual([
+      "com.not.installed:NOT_INSTALLED",
+    ]);
+    expect(commands).toContain("'pm' 'disable-user' '--user' '0' 'com.oem.advanced'");
+    expect(commands.some((c) => c.includes("securitycenter"))).toBe(false);
+    expect(commands.some((c) => c.includes("com.oem.unsafe"))).toBe(false);
+    expect(commands.some((c) => c.includes("com.oem.expert"))).toBe(false);
+    expect(commands.some((c) => c.includes("unlisted"))).toBe(false);
+  });
+
+  it("enforces system APK path for action=uninstall and integrates end-to-end with undoHistory", async () => {
+    const dataDir = createTempDataDir();
+    const store = new HistoryStore({ dataDir });
+
+    const { transport, commands, enqueueSpy } = makeDebloatTransport({
+      oem: "google",
+      installedLines: [
+        "package:/product/app/Bloat1/Bloat1.apk=com.oem.bloat1",
+        "package:/vendor/app/Bloat2/Bloat2.apk=com.oem.bloat2",
+        "package:/data/app/~~upd==/com.oem.updated.bloat/base.apk=com.oem.updated.bloat",
+        "package:/data/app/~~xyz==/com.user.recommended/base.apk=com.user.recommended",
+      ],
+      systemLines: [
+        "package:/product/app/Bloat1/Bloat1.apk=com.oem.bloat1",
+        "package:/vendor/app/Bloat2/Bloat2.apk=com.oem.bloat2",
+        "package:/data/app/~~upd==/com.oem.updated.bloat/base.apk=com.oem.updated.bloat",
+      ],
+    });
+
+    const result = await runDebloat(transport, SAMPLE_CATALOG, store, {
+      dryRun: false,
+      action: "uninstall",
+    });
+
+    expect(enqueueSpy).toHaveBeenCalledTimes(1);
+    expect(result.historyId).not.toBeNull();
+    expect(result.applied.map((item) => item.packageName)).toEqual([
+      "com.oem.bloat1",
+      "com.oem.bloat2",
+    ]);
+    // Play-Store-updated system app in /data/app is blocked for uninstall; pure user app is excluded in automatic mode
+    expect(result.blocked).toEqual([
+      expect.objectContaining({
+        packageName: "com.oem.updated.bloat",
+        reason: "NOT_SYSTEM_APK",
+      }),
+    ]);
+
+    expect(commands).toContain("'pm' 'uninstall' '-k' '--user' '0' 'com.oem.bloat1'");
+    expect(commands).toContain("'pm' 'uninstall' '-k' '--user' '0' 'com.oem.bloat2'");
+    expect(commands.some((c) => c.includes("com.oem.updated.bloat"))).toBe(false);
+    expect(commands.some((c) => c.includes("com.user.recommended"))).toBe(false);
+
+    // Verify HistoryStore round-trip with undoHistory (reverse order!)
+    commands.length = 0;
+    const undoRes = await undoHistory(transport, store, result.historyId ?? "");
+    expect(undoRes.revertedCount).toBe(2);
+    expect(commands).toEqual([
+      "'cmd' 'package' 'install-existing' '--user' '0' 'com.oem.bloat2'",
+      "'cmd' 'package' 'install-existing' '--user' '0' 'com.oem.bloat1'",
+    ]);
+  });
+
+  it("allows explicit --packages to evaluate a UAD Recommended user app for disable while still blocking uninstall", async () => {
+    const dataDir = createTempDataDir();
+    const store = new HistoryStore({ dataDir });
+
+    const { transport, commands } = makeDebloatTransport({
+      oem: "samsung",
+      installedLines: [
+        "package:/data/app/~~xyz==/com.user.recommended/base.apk=com.user.recommended",
+      ],
+      systemLines: [],
+    });
+
+    // Explicit uninstall still blocked by NOT_SYSTEM_APK
+    const uninstallRes = await runDebloat(transport, SAMPLE_CATALOG, store, {
+      dryRun: true,
+      action: "uninstall",
+      packages: ["com.user.recommended"],
+    });
+    expect(uninstallRes.planned).toEqual([]);
+    expect(uninstallRes.blocked).toEqual([
+      expect.objectContaining({
+        packageName: "com.user.recommended",
+        reason: "NOT_SYSTEM_APK",
+      }),
+    ]);
+
+    // Explicit disable on a UAD Recommended user app works safely with undo
+    commands.length = 0;
+    const disableRes = await runDebloat(transport, SAMPLE_CATALOG, store, {
+      dryRun: false,
+      action: "disable",
+      packages: ["com.user.recommended"],
+    });
+    expect(disableRes.applied.map((item) => item.packageName)).toEqual(["com.user.recommended"]);
+    expect(disableRes.historyId).not.toBeNull();
+    expect(commands).toContain("'pm' 'list' 'packages' '-f' '--user' '0'");
+    expect(commands).toContain("'pm' 'disable-user' '--user' '0' 'com.user.recommended'");
+  });
+
+  it("saves partial HistoryRecord when a later mutation fails so palmo undo reverts already-applied changes", async () => {
+    const dataDir = createTempDataDir();
+    const store = new HistoryStore({ dataDir });
+
+    const { transport, commands } = makeDebloatTransport({
+      oem: "google",
+      installedLines: [
+        "package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1",
+        "package:/system/app/Bloat2/Bloat2.apk=com.oem.bloat2",
+      ],
+      onMutate: (cmd) => {
+        if (cmd.includes("com.oem.bloat1") && cmd.includes("disable-user")) {
+          return {
+            stdout: "Package com.oem.bloat1 new state: disabled-user\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.includes("com.oem.bloat2") && cmd.includes("disable-user")) {
+          return {
+            stdout: "SecurityException: Cannot disable package\n",
+            stderr: "",
+            exitCode: 1,
+            truncated: false,
+          };
+        }
+        if (cmd.includes("'pm' 'enable'")) {
+          return {
+            stdout: "Package com.oem.bloat1 new state: enabled\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      },
+    });
+
+    let caughtMessage = "";
+    try {
+      await runDebloat(transport, SAMPLE_CATALOG, store, { dryRun: false });
+      expect.unreachable("Expected debloat to fail on second package");
+    } catch (error) {
+      expect(error).toMatchObject({ code: "DEBLOAT_STEP_FAILED", retryable: false });
+      caughtMessage = (error as Error).message;
+    }
+
+    const saved = await store.list();
+    expect(saved).toHaveLength(1);
+    const partialRecord = saved[0];
+    expect(partialRecord).toBeDefined();
+    expect(partialRecord?.entries).toEqual([
+      { type: "package_disable", pkg: "com.oem.bloat1", previousState: "enabled" },
+    ]);
+    expect(caughtMessage).toContain(partialRecord?.id ?? "");
+
+    // Verify palmo undo reverts the partial change cleanly
+    commands.length = 0;
+    const undoRes = await undoHistory(transport, store, partialRecord?.id ?? "");
+    expect(undoRes.revertedCount).toBe(1);
+    expect(commands).toEqual(["'pm' 'enable' '--user' '0' 'com.oem.bloat1'"]);
+  });
+
+  it("does not write an empty history record when the first mutation fails", async () => {
+    const dataDir = createTempDataDir();
+    const store = new HistoryStore({ dataDir });
+
+    const { transport } = makeDebloatTransport({
+      oem: "google",
+      installedLines: ["package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1"],
+      onMutate: () => ({
+        stdout: "Failure [DELETE_FAILED_INTERNAL_ERROR]\n",
+        stderr: "",
+        exitCode: 0,
+        truncated: false,
+      }),
+    });
+
+    await expect(
+      runDebloat(transport, SAMPLE_CATALOG, store, {
+        dryRun: false,
+        action: "uninstall",
+      }),
+    ).rejects.toMatchObject({
+      code: "DEBLOAT_STEP_FAILED",
+    });
+
+    expect(await store.list()).toEqual([]);
+  });
+
+  it("fails disable-user when exitCode is 0 but output does not confirm target package disabled state", async () => {
+    const dataDir = createTempDataDir();
+    const store = new HistoryStore({ dataDir });
+
+    const { transport } = makeDebloatTransport({
+      oem: "google",
+      installedLines: ["package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1"],
+      onMutate: () => ({
+        stdout: "Package com.oem.bloat1 new state: enabled\n",
+        stderr: "",
+        exitCode: 0,
+        truncated: false,
+      }),
+    });
+
+    await expect(
+      runDebloat(transport, SAMPLE_CATALOG, store, {
+        dryRun: false,
+        action: "disable",
+      }),
+    ).rejects.toMatchObject({
+      code: "DEBLOAT_STEP_FAILED",
+      retryable: false,
+    });
+
+    expect(await store.list()).toEqual([]);
+  });
+
+  it("persists pre-mutation history BEFORE the first mutating ADB command and preserves uncertain in-flight steps on timeout", async () => {
+    // 1. Verify history record already exists on disk before the very first pm disable-user executes
+    const dataDir1 = createTempDataDir();
+    const store1 = new HistoryStore({ dataDir: dataDir1 });
+    let historyCountAtFirstMutation = -1;
+    let firstMutateId: string | null = null;
+
+    const { transport: transport1 } = makeDebloatTransport({
+      oem: "google",
+      installedLines: [
+        "package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1",
+        "package:/system/app/Bloat2/Bloat2.apk=com.oem.bloat2",
+      ],
+      onMutate: async (cmd) => {
+        if (cmd.includes("com.oem.bloat1") && cmd.includes("disable-user")) {
+          const existing = await store1.list();
+          historyCountAtFirstMutation = existing.length;
+          firstMutateId = existing[0]?.id ?? null;
+          return {
+            stdout: "Package com.oem.bloat1 new state: disabled-user\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        return {
+          stdout: "Package com.oem.bloat2 new state: disabled-user\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      },
+    });
+
+    const okRes = await runDebloat(transport1, SAMPLE_CATALOG, store1, { dryRun: false });
+    expect(historyCountAtFirstMutation).toBe(1);
+    expect(firstMutateId).toBe(okRes.historyId);
+
+    // 2. Uncertain in-flight timeout on step 2 (after step 1 succeeded, before step 3 runs):
+    // preserves step 1 + uncertain step 2, reconciles out unstarted step 3, and allows undo!
+    const dataDir2 = createTempDataDir();
+    const store2 = new HistoryStore({ dataDir: dataDir2 });
+    const { transport: transport2, commands: commands2 } = makeDebloatTransport({
+      oem: "google",
+      installedLines: [
+        "package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1",
+        "package:/system/app/Bloat2/Bloat2.apk=com.oem.bloat2",
+        "package:/system/app/Adv/Adv.apk=com.oem.advanced",
+      ],
+      onMutate: (cmd) => {
+        if (cmd.includes("com.oem.bloat1") && cmd.includes("disable-user")) {
+          return {
+            stdout: "Package com.oem.bloat1 new state: disabled-user\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.includes("com.oem.bloat2") && cmd.includes("disable-user")) {
+          throw new PalmoError({
+            code: "ADB_TIMEOUT",
+            message: "Shell command timed out after 15000ms.",
+            retryable: true,
+          });
+        }
+        if (cmd.includes("'pm' 'enable'")) {
+          return { stdout: "Package new state: enabled\n", stderr: "", exitCode: 0, truncated: false };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      },
+    });
+
+    let timeoutMessage = "";
+    try {
+      await runDebloat(transport2, SAMPLE_CATALOG, store2, {
+        dryRun: false,
+        includeAdvanced: true,
+        packages: ["com.oem.bloat1", "com.oem.bloat2", "com.oem.advanced"],
+      });
+      expect.unreachable("Expected debloat to fail with ADB_TIMEOUT on step 2");
+    } catch (error) {
+      expect(error).toMatchObject({ code: "ADB_TIMEOUT", retryable: true });
+      timeoutMessage = (error as Error).message;
+    }
+
+    const savedAfterTimeout = await store2.list();
+    expect(savedAfterTimeout).toHaveLength(1);
+    const preserved = savedAfterTimeout[0]!;
+    expect(preserved.entries).toEqual([
+      { type: "package_disable", pkg: "com.oem.bloat1", previousState: "enabled" },
+      { type: "package_disable", pkg: "com.oem.bloat2", previousState: "enabled" },
+    ]);
+    expect(timeoutMessage).toContain(preserved.id);
+
+    commands2.length = 0;
+    const undoTimeoutRes = await undoHistory(transport2, store2, preserved.id);
+    expect(undoTimeoutRes.revertedCount).toBe(2);
+    expect(commands2).toEqual([
+      "'pm' 'enable' '--user' '0' 'com.oem.bloat2'",
+      "'pm' 'enable' '--user' '0' 'com.oem.bloat1'",
+    ]);
+  });
+
+  it("treats contradictory non-zero/stderr output with positive stdout confirmation as uncertain and preserves it for undo", async () => {
+    // 1. disable-user emits positive disabled confirmation on stdout but exits non-zero
+    const dataDir1 = createTempDataDir();
+    const store1 = new HistoryStore({ dataDir: dataDir1 });
+    const { transport: transport1, commands: commands1 } = makeDebloatTransport({
+      oem: "google",
+      installedLines: ["package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1"],
+      onMutate: (cmd) => {
+        if (cmd.includes("disable-user")) {
+          return {
+            stdout: "Package com.oem.bloat1 new state: disabled-user\n",
+            stderr: "Warning: transient binder glitch\n",
+            exitCode: 1,
+            truncated: false,
+          };
+        }
+        return {
+          stdout: "Package com.oem.bloat1 new state: enabled\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      },
+    });
+
+    await expect(
+      runDebloat(transport1, SAMPLE_CATALOG, store1, { dryRun: false, action: "disable" }),
+    ).rejects.toMatchObject({ code: "DEBLOAT_STEP_FAILED", retryable: false });
+
+    const saved1 = await store1.list();
+    expect(saved1).toHaveLength(1);
+    expect(saved1[0]?.entries).toEqual([
+      { type: "package_disable", pkg: "com.oem.bloat1", previousState: "enabled" },
+    ]);
+
+    commands1.length = 0;
+    const undo1 = await undoHistory(transport1, store1, saved1[0]!.id);
+    expect(undo1.revertedCount).toBe(1);
+    expect(commands1).toEqual(["'pm' 'enable' '--user' '0' 'com.oem.bloat1'"]);
+
+    // 2. uninstall emits Success on stdout but exits non-zero -> preserved and restored via install-existing
+    const dataDir2 = createTempDataDir();
+    const store2 = new HistoryStore({ dataDir: dataDir2 });
+    const { transport: transport2, commands: commands2 } = makeDebloatTransport({
+      oem: "google",
+      installedLines: ["package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1"],
+      onMutate: (cmd) => {
+        if (cmd.includes("uninstall")) {
+          return {
+            stdout: "Success\n",
+            stderr: "",
+            exitCode: 1,
+            truncated: false,
+          };
+        }
+        return {
+          stdout: "Package com.oem.bloat1 installed for user: 0\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      },
+    });
+
+    await expect(
+      runDebloat(transport2, SAMPLE_CATALOG, store2, { dryRun: false, action: "uninstall" }),
+    ).rejects.toMatchObject({ code: "DEBLOAT_STEP_FAILED", retryable: false });
+
+    const saved2 = await store2.list();
+    expect(saved2).toHaveLength(1);
+    expect(saved2[0]?.entries).toEqual([
+      {
+        type: "package_uninstall_system",
+        pkg: "com.oem.bloat1",
+        systemCodePath: "/system/app/Bloat1/Bloat1.apk",
+      },
+    ]);
+
+    commands2.length = 0;
+    const undo2 = await undoHistory(transport2, store2, saved2[0]!.id);
+    expect(undo2.revertedCount).toBe(1);
+    expect(commands2).toEqual([
+      "'cmd' 'package' 'install-existing' '--user' '0' 'com.oem.bloat1'",
+    ]);
+  });
+
+  it("persists history incrementally before each package mutation and never records unstarted packages on abrupt or reconciliation failure", async () => {
+    // 1. Inspect on-disk history BEFORE each step executes across 3 planned packages
+    const dataDir1 = createTempDataDir();
+    const store1 = new HistoryStore({ dataDir: dataDir1 });
+    const diskEntriesByStep: string[][] = [];
+
+    const { transport: transport1 } = makeDebloatTransport({
+      oem: "google",
+      installedLines: [
+        "package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1",
+        "package:/system/app/Bloat2/Bloat2.apk=com.oem.bloat2",
+        "package:/system/app/Adv/Adv.apk=com.oem.advanced",
+      ],
+      onMutate: async (cmd) => {
+        const records = await store1.list();
+        expect(records).toHaveLength(1);
+        diskEntriesByStep.push(records[0]!.entries.map((e) => e.pkg));
+        const pkg = cmd.includes("com.oem.bloat1")
+          ? "com.oem.bloat1"
+          : cmd.includes("com.oem.bloat2")
+            ? "com.oem.bloat2"
+            : "com.oem.advanced";
+        return {
+          stdout: `Package ${pkg} new state: disabled-user\n`,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      },
+    });
+
+    const okRes = await runDebloat(transport1, SAMPLE_CATALOG, store1, {
+      dryRun: false,
+      includeAdvanced: true,
+      packages: ["com.oem.bloat1", "com.oem.bloat2", "com.oem.advanced"],
+    });
+    expect(okRes.applied).toHaveLength(3);
+    expect(diskEntriesByStep).toEqual([
+      ["com.oem.bloat1"],
+      ["com.oem.bloat1", "com.oem.bloat2"],
+      ["com.oem.bloat1", "com.oem.bloat2", "com.oem.advanced"],
+    ]);
+
+    // 2. If step 2 fails with proven no-effect AND reconciling update fails, unstarted step 3 was NEVER written to disk!
+    const dataDir2 = createTempDataDir();
+    const store2 = new HistoryStore({ dataDir: dataDir2 });
+    const origUpdate = store2.update.bind(store2);
+    let updateCalls = 0;
+    vi.spyOn(store2, "update").mockImplementation(async (record) => {
+      updateCalls += 1;
+      // 1st update: pre-mutation write for step 2 ([bloat1, bloat2]) -> succeeds
+      if (updateCalls === 1) {
+        return origUpdate(record);
+      }
+      // 2nd update: catch-block reconciliation to drop failed bloat2 -> fails!
+      throw new PalmoError({
+        code: "HISTORY_IO_ERROR",
+        message: "Simulated disk failure during reconcile.",
+        retryable: false,
+      });
+    });
+
+    const { transport: transport2 } = makeDebloatTransport({
+      oem: "google",
+      installedLines: [
+        "package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1",
+        "package:/system/app/Bloat2/Bloat2.apk=com.oem.bloat2",
+        "package:/system/app/Adv/Adv.apk=com.oem.advanced",
+      ],
+      onMutate: (cmd) => {
+        if (cmd.includes("com.oem.bloat1")) {
+          return {
+            stdout: "Package com.oem.bloat1 new state: disabled-user\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        return {
+          stdout: "SecurityException: Cannot disable package\n",
+          stderr: "",
+          exitCode: 1,
+          truncated: false,
+        };
+      },
+    });
+
+    await expect(
+      runDebloat(transport2, SAMPLE_CATALOG, store2, {
+        dryRun: false,
+        includeAdvanced: true,
+        packages: ["com.oem.bloat1", "com.oem.bloat2", "com.oem.advanced"],
+      }),
+    ).rejects.toMatchObject({ code: "DEBLOAT_STEP_FAILED", retryable: false });
+
+    const diskAfterReconcileFailure = await store2.list();
+    expect(diskAfterReconcileFailure).toHaveLength(1);
+    const savedPkgs = diskAfterReconcileFailure[0]!.entries.map((e) => e.pkg);
+    expect(savedPkgs).toEqual(["com.oem.bloat1", "com.oem.bloat2"]);
+    expect(savedPkgs).not.toContain("com.oem.advanced");
+  });
+
+  it("rejects invalid package names in explicit filter before touching ADB", async () => {
+    const dataDir = createTempDataDir();
+    const store = new HistoryStore({ dataDir });
+    const { transport } = makeDebloatTransport({ installedLines: [] });
+
+    await expect(
+      runDebloat(transport, SAMPLE_CATALOG, store, {
+        packages: ["com.bad;reboot"],
+      }),
+    ).rejects.toMatchObject({
+      code: "INVALID_PACKAGE_NAME",
+    });
+    expect(transport.listDevices).not.toHaveBeenCalled();
+  });
+});

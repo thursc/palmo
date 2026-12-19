@@ -1,0 +1,92 @@
+version: 1
+
+# Sensitive applications blocked from UI inspection/interaction in strict guard mode.
+# Supports exact package names and simple trailing prefix wildcards.
+categories:
+  banks:
+    # Global & International
+    - com.transferwise.android
+    - com.wise.android
+    - com.revolut.revolut
+    - com.paypal.android.p2pmobile
+    # United States & Europe
+    - com.chase.sig.android
+    - com.infonow.bofa
+    - com.citi.citimobile
+    - com.wf.wellsfargomobile
+    - com.konylabs.capitalone
+    - com.usaa.mobile.android.usaa
+    - com.schwab.mobile
+    - com.fidelity.android
+    - com.venmo
+    - com.squareup.cash
+    - uk.co.hsbc.hsbcukmobilebanking
+    - com.barclays.android.barclaysmobilebanking
+    - com.monzo.android
+    - com.starlingbank.android
+    - de.number26.android
+    - com.ing.mobile
+    # Latin America
+    - com.nu.production
+    - com.itau
+    - com.itau.pers
+    - com.itau.empresas
+    - com.itau.iti
+    - com.bradesco
+    - com.bradesco.prime
+    - com.bradesco.next
+    - br.com.bb.android
+    - com.santander.app
+    - br.com.gabba.Caixa
+    - br.gov.caixa.tem
+    - br.com.intermedium
+    - com.c6bank.app
+    - com.btg.pactual.digital.mobile
+    - com.btg.pactual.banking
+    - com.mercadopago.wallet
+    - com.picpay
+    - br.com.uol.ps.myaccount
+    - br.com.sicredi.app
+    - com.sicoobnet
+    - br.com.xp.carteira
+  authenticators:
+    - com.google.android.apps.authenticator2
+    - com.azure.authenticator
+    - com.authy.authy
+    - com.beemdevelopment.aegis
+    - com.twofasapp
+    - com.duosecurity.duomobile
+    - com.okta.android.auth
+    - org.fedorahosted.freeotp
+    - org.liberty.android.freeotpplus
+    - io.ente.auth
+  passwordManagers:
+    - com.onepassword.android
+    - com.agilebits.onepassword
+    - com.x8bit.bitwarden
+    - com.kunzisoft.keepass.free
+    - com.kunzisoft.keepass.pro
+    - keepass2android.keepass2android
+    - com.dashlane
+    - com.lastpass.lpandroid
+    - proton.android.pass
+    - com.nordpass.android.app.password.manager
+    - io.enpass.app
+  wallets:
+    - com.google.android.apps.walletnfcrel
+    - com.samsung.android.spay
+    - com.samsung.android.samsungpass*
+    - io.metamask
+    - com.wallet.crypto.trustapp
+    - com.coinbase.android
+    - com.binance.dev
+  systemCredentials:
+    - com.android.credentialmanager
+    - com.android.keychain
+    - com.android.managedprovisioning
+    - com.samsung.android.biometrics*
+    - com.samsung.android.authfw
+    - com.miui.face
+    - com.miui.securityinputmethod
+    - com.android.systemui.biometrics*
+    - com.google.android.gms.auth*

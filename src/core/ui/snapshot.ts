@@ -1,0 +1,811 @@
+import { createHash, randomBytes } from "node:crypto";
+
+import { buildShellCommand } from "../adb/escape.js";
+import {
+  resolveDevice,
+  type AdbTransport,
+  type ShellExecOptions,
+} from "../adb/transport.js";
+import {
+  areUiWindowContextsEquivalent,
+  assertUiAllowed,
+  isForceStrictEnforced,
+  type GuardMode,
+  type SensitiveAppsPolicy,
+  type UiAccessOptions,
+  type UiWindowContext,
+} from "../guard/guard.js";
+import { PalmoError } from "../types.js";
+
+export const DEFAULT_MAX_UI_NODES = 200;
+const MAX_UI_XML_BYTES = 4 * 1024 * 1024;
+const DEFAULT_UI_CLEANUP_TIMEOUT_MS = 10_000;
+
+const XML_ENTITY_RE = /&(?:#x([0-9a-fA-F]+)|#(\d+)|(amp|lt|gt|quot|apos));/g;
+const BOUNDS_RE = /^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$/;
+const EDITABLE_CLASS_RE =
+  /(?:^|\.)(?:[A-Za-z0-9_$]*EditText|AutoCompleteTextView|MultiAutoCompleteTextView)$/;
+const TAG_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.:-]*$/;
+const ATTR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.:-]*$/;
+const UIAUTOMATOR_ERROR_RE = /^ERROR:/im;
+
+export interface UiGuardOptions {
+  readonly mode?: GuardMode;
+  readonly lockUiByDefault?: boolean;
+  readonly allowUi?: boolean;
+  readonly sensitivePolicy?: SensitiveAppsPolicy;
+  readonly sensitivePolicyPath?: string;
+  readonly extraSensitiveApps?: readonly string[];
+  readonly timeoutMs?: number;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+export interface UiBounds {
+  readonly left: number;
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
+}
+
+export interface UiPoint {
+  readonly x: number;
+  readonly y: number;
+}
+
+export interface UiElement {
+  readonly ref: string;
+  readonly class: string;
+  readonly text: string;
+  readonly contentDesc: string;
+  readonly resourceId: string;
+  readonly bounds: UiBounds;
+  readonly center: UiPoint;
+  readonly clickable: boolean;
+  readonly editable: boolean;
+  readonly scrollable: boolean;
+  readonly enabled: boolean;
+  readonly focused: boolean;
+  readonly checked: boolean;
+  readonly selected: boolean;
+  readonly checkable: boolean;
+  readonly longClickable: boolean;
+}
+
+export interface ParsedUiHierarchy {
+  readonly rotation: number | null;
+  readonly totalNodes: number;
+  readonly elementCount: number;
+  readonly truncated: boolean;
+  readonly elements: readonly UiElement[];
+  readonly stateHash: string;
+}
+
+export interface UiSnapshot {
+  readonly serial: string;
+  readonly stateHash: string;
+  readonly capturedAt: string;
+  readonly rotation: number | null;
+  readonly totalNodes: number;
+  readonly elementCount: number;
+  readonly truncated: boolean;
+  readonly elements: readonly UiElement[];
+}
+
+export interface ParseUiHierarchyOptions {
+  readonly maxNodes?: number;
+}
+
+export interface CaptureUiSnapshotOptions {
+  readonly guardOptions?: UiGuardOptions;
+  readonly maxNodes?: number;
+  readonly timeoutMs?: number;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+export interface UiSnapshotWithContext {
+  readonly snapshot: UiSnapshot;
+  readonly windowContext?: UiWindowContext;
+  readonly contextChangedDuringCapture: boolean;
+}
+
+export function resolveUiAccessOptions(
+  guardOptions?: UiGuardOptions,
+  env?: NodeJS.ProcessEnv,
+): UiAccessOptions {
+  const resolved: {
+    mode: GuardMode;
+    lockUiByDefault?: boolean;
+    allowUi?: boolean;
+    sensitivePolicy?: SensitiveAppsPolicy;
+    sensitivePolicyPath?: string;
+    extraSensitiveApps?: readonly string[];
+    timeoutMs?: number;
+    env?: NodeJS.ProcessEnv;
+  } = {
+    mode: guardOptions?.mode ?? "strict",
+  };
+
+  if (guardOptions?.lockUiByDefault !== undefined) {
+    resolved.lockUiByDefault = guardOptions.lockUiByDefault;
+  }
+  if (guardOptions?.allowUi !== undefined) {
+    resolved.allowUi = guardOptions.allowUi;
+  }
+  if (guardOptions?.sensitivePolicy !== undefined) {
+    resolved.sensitivePolicy = guardOptions.sensitivePolicy;
+  }
+  if (guardOptions?.sensitivePolicyPath !== undefined) {
+    resolved.sensitivePolicyPath = guardOptions.sensitivePolicyPath;
+  }
+  if (guardOptions?.extraSensitiveApps !== undefined) {
+    resolved.extraSensitiveApps = guardOptions.extraSensitiveApps;
+  }
+  if (guardOptions?.timeoutMs !== undefined) {
+    resolved.timeoutMs = guardOptions.timeoutMs;
+  }
+  const baseEnv = guardOptions?.env ?? env;
+  if (isForceStrictEnforced(guardOptions?.env, env)) {
+    resolved.env = { ...(baseEnv ?? {}), PALMO_FORCE_STRICT: "1" };
+  } else if (baseEnv !== undefined) {
+    resolved.env = baseEnv;
+  }
+
+  return resolved;
+}
+
+export function decodeXmlEntities(raw: string): string {
+  if (!raw.includes("&")) {
+    return raw;
+  }
+
+  return raw.replace(
+    XML_ENTITY_RE,
+    (match, hexDigits: string | undefined, decDigits: string | undefined, named: string | undefined) => {
+      if (named !== undefined) {
+        switch (named) {
+          case "amp":
+            return "&";
+          case "lt":
+            return "<";
+          case "gt":
+            return ">";
+          case "quot":
+            return '"';
+          case "apos":
+            return "'";
+          default:
+            return match;
+        }
+      }
+
+      const codePoint =
+        hexDigits !== undefined
+          ? Number.parseInt(hexDigits, 16)
+          : decDigits !== undefined
+            ? Number.parseInt(decDigits, 10)
+            : Number.NaN;
+
+      if (
+        !Number.isInteger(codePoint) ||
+        codePoint < 0 ||
+        codePoint > 0x10ffff ||
+        (codePoint >= 0xd800 && codePoint <= 0xdfff)
+      ) {
+        return match;
+      }
+
+      return String.fromCodePoint(codePoint);
+    },
+  );
+}
+
+export function parseUiBounds(raw: string): UiBounds | null {
+  const match = BOUNDS_RE.exec(raw.trim());
+  if (match === null) {
+    return null;
+  }
+
+  const left = Number.parseInt(match[1] ?? "", 10);
+  const top = Number.parseInt(match[2] ?? "", 10);
+  const right = Number.parseInt(match[3] ?? "", 10);
+  const bottom = Number.parseInt(match[4] ?? "", 10);
+
+  if (
+    !Number.isSafeInteger(left) ||
+    !Number.isSafeInteger(top) ||
+    !Number.isSafeInteger(right) ||
+    !Number.isSafeInteger(bottom)
+  ) {
+    return null;
+  }
+
+  return { left, top, right, bottom };
+}
+
+export function simplifyAndroidClassName(rawClass: string): string {
+  const trimmed = rawClass.trim();
+  if (trimmed.length === 0) {
+    return "";
+  }
+  const dotIdx = trimmed.lastIndexOf(".");
+  return dotIdx >= 0 ? trimmed.slice(dotIdx + 1) : trimmed;
+}
+
+export function computeUiStateHash(elements: readonly UiElement[]): string {
+  const canonical = elements.map((el) => [
+    el.ref,
+    el.class,
+    el.text,
+    el.contentDesc,
+    el.resourceId,
+    el.bounds.left,
+    el.bounds.top,
+    el.bounds.right,
+    el.bounds.bottom,
+    el.center.x,
+    el.center.y,
+    el.clickable,
+    el.editable,
+    el.scrollable,
+    el.enabled,
+    el.focused,
+    el.checked,
+    el.selected,
+    el.checkable,
+    el.longClickable,
+  ]);
+
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 16);
+}
+
+function validateMaxNodes(maxNodes: number | undefined): number {
+  const resolved = maxNodes ?? DEFAULT_MAX_UI_NODES;
+  if (!Number.isInteger(resolved) || resolved < 1) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Invalid maxNodes value: ${String(resolved)}. Expected an integer >= 1.`,
+      retryable: false,
+    });
+  }
+  return resolved;
+}
+
+function validateOptionalTimeout(timeoutMs: number | undefined): void {
+  if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Invalid timeoutMs value: ${String(timeoutMs)}.`,
+      retryable: false,
+    });
+  }
+}
+
+function isXmlWhitespace(ch: string | undefined): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
+}
+
+function skipWhitespace(xml: string, pos: number): number {
+  let idx = pos;
+  while (idx < xml.length && isXmlWhitespace(xml[idx])) {
+    idx += 1;
+  }
+  return idx;
+}
+
+interface ParsedOpeningTag {
+  readonly name: string;
+  readonly attributes: Record<string, string>;
+  readonly selfClosing: boolean;
+  readonly nextIndex: number;
+}
+
+function parseOpeningTag(xml: string, startIndex: number): ParsedOpeningTag {
+  let i = startIndex + 1; // skip '<'
+  const nameStart = i;
+  while (i < xml.length) {
+    const ch = xml[i];
+    if (ch === undefined || isXmlWhitespace(ch) || ch === "/" || ch === ">") {
+      break;
+    }
+    i += 1;
+  }
+
+  const name = xml.slice(nameStart, i);
+  if (!TAG_NAME_RE.test(name)) {
+    throw new PalmoError({
+      code: "UI_DUMP_FAILED",
+      message: `Malformed XML tag name near offset ${startIndex}.`,
+      retryable: true,
+    });
+  }
+
+  const attributes: Record<string, string> = {};
+
+  while (i < xml.length) {
+    i = skipWhitespace(xml, i);
+    const ch = xml[i];
+    if (ch === undefined) {
+      throw new PalmoError({
+        code: "UI_DUMP_FAILED",
+        message: `Unterminated XML tag <${name}>.`,
+        retryable: true,
+      });
+    }
+
+    if (ch === ">") {
+      return { name, attributes, selfClosing: false, nextIndex: i + 1 };
+    }
+
+    if (ch === "/") {
+      if (xml[i + 1] !== ">") {
+        throw new PalmoError({
+          code: "UI_DUMP_FAILED",
+          message: `Malformed self-closing XML tag <${name}> near offset ${i}.`,
+          retryable: true,
+        });
+      }
+      return { name, attributes, selfClosing: true, nextIndex: i + 2 };
+    }
+
+    const attrStart = i;
+    while (i < xml.length) {
+      const c = xml[i];
+      if (c === undefined || isXmlWhitespace(c) || c === "=" || c === "/" || c === ">") {
+        break;
+      }
+      i += 1;
+    }
+
+    const attrName = xml.slice(attrStart, i);
+    if (!ATTR_NAME_RE.test(attrName)) {
+      throw new PalmoError({
+        code: "UI_DUMP_FAILED",
+        message: `Malformed XML attribute name "${attrName}" in <${name}>.`,
+        retryable: true,
+      });
+    }
+
+    i = skipWhitespace(xml, i);
+    if (xml[i] !== "=") {
+      throw new PalmoError({
+        code: "UI_DUMP_FAILED",
+        message: `Expected "=" after attribute "${attrName}" in <${name}>.`,
+        retryable: true,
+      });
+    }
+    i = skipWhitespace(xml, i + 1);
+
+    const quote = xml[i];
+    if (quote !== '"' && quote !== "'") {
+      throw new PalmoError({
+        code: "UI_DUMP_FAILED",
+        message: `Expected quoted value for attribute "${attrName}" in <${name}>.`,
+        retryable: true,
+      });
+    }
+
+    const valStart = i + 1;
+    const valEnd = xml.indexOf(quote, valStart);
+    if (valEnd === -1) {
+      throw new PalmoError({
+        code: "UI_DUMP_FAILED",
+        message: `Unterminated value for attribute "${attrName}" in <${name}>.`,
+        retryable: true,
+      });
+    }
+
+    attributes[attrName] = decodeXmlEntities(xml.slice(valStart, valEnd));
+    i = valEnd + 1;
+  }
+
+  throw new PalmoError({
+    code: "UI_DUMP_FAILED",
+    message: `Unterminated XML tag <${name}>.`,
+    retryable: true,
+  });
+}
+
+export function parseUiHierarchyXml(
+  xml: string,
+  options: ParseUiHierarchyOptions = {},
+): ParsedUiHierarchy {
+  const maxNodes = validateMaxNodes(options.maxNodes);
+
+  let sawHierarchyOpen = false;
+  let sawHierarchyClosed = false;
+  let inHierarchy = false;
+  let rotation: number | null = null;
+  let totalNodes = 0;
+  let truncated = false;
+  const openTags: string[] = [];
+  const elements: UiElement[] = [];
+
+  let i = 0;
+  while (i < xml.length) {
+    const lt = xml.indexOf("<", i);
+    if (lt === -1) {
+      break;
+    }
+    i = lt;
+
+    if (xml.startsWith("<!--", i)) {
+      const endComment = xml.indexOf("-->", i + 4);
+      if (endComment === -1) {
+        throw new PalmoError({
+          code: "UI_DUMP_FAILED",
+          message: "Unterminated XML comment in uiautomator dump.",
+          retryable: true,
+        });
+      }
+      i = endComment + 3;
+      continue;
+    }
+
+    if (xml.startsWith("<?", i)) {
+      const endPi = xml.indexOf("?>", i + 2);
+      if (endPi === -1) {
+        throw new PalmoError({
+          code: "UI_DUMP_FAILED",
+          message: "Unterminated XML processing instruction in uiautomator dump.",
+          retryable: true,
+        });
+      }
+      i = endPi + 2;
+      continue;
+    }
+
+    if (xml.startsWith("<![CDATA[", i)) {
+      const endCdata = xml.indexOf("]]>", i + 9);
+      if (endCdata === -1) {
+        throw new PalmoError({
+          code: "UI_DUMP_FAILED",
+          message: "Unterminated CDATA section in uiautomator dump.",
+          retryable: true,
+        });
+      }
+      i = endCdata + 3;
+      continue;
+    }
+
+    if (xml.startsWith("<!", i)) {
+      const endDecl = xml.indexOf(">", i + 2);
+      if (endDecl === -1) {
+        throw new PalmoError({
+          code: "UI_DUMP_FAILED",
+          message: "Unterminated XML declaration in uiautomator dump.",
+          retryable: true,
+        });
+      }
+      i = endDecl + 1;
+      continue;
+    }
+
+    if (xml.startsWith("</", i)) {
+      const endClose = xml.indexOf(">", i + 2);
+      if (endClose === -1) {
+        throw new PalmoError({
+          code: "UI_DUMP_FAILED",
+          message: "Unterminated XML closing tag in uiautomator dump.",
+          retryable: true,
+        });
+      }
+      const closeName = xml.slice(i + 2, endClose).trim();
+      if (!TAG_NAME_RE.test(closeName)) {
+        throw new PalmoError({
+          code: "UI_DUMP_FAILED",
+          message: `Malformed XML closing tag "</${closeName}>" in uiautomator dump.`,
+          retryable: true,
+        });
+      }
+      const expectedOpen = openTags.pop();
+      if (expectedOpen === undefined || expectedOpen !== closeName) {
+        throw new PalmoError({
+          code: "UI_DUMP_FAILED",
+          message: `Mismatched XML closing tag "</${closeName}>" (expected ${expectedOpen !== undefined ? `"</${expectedOpen}>"` : "no open tag"}).`,
+          retryable: true,
+        });
+      }
+      if (closeName === "hierarchy") {
+        sawHierarchyClosed = true;
+        inHierarchy = false;
+      }
+      i = endClose + 1;
+      continue;
+    }
+
+    const tag = parseOpeningTag(xml, i);
+    i = tag.nextIndex;
+
+    if (tag.name === "hierarchy") {
+      if (sawHierarchyOpen || openTags.length > 0) {
+        throw new PalmoError({
+          code: "UI_DUMP_FAILED",
+          message: "Unexpected duplicate or nested <hierarchy> element in uiautomator dump.",
+          retryable: true,
+        });
+      }
+      sawHierarchyOpen = true;
+      const rotRaw = tag.attributes.rotation;
+      if (rotRaw !== undefined && /^\d+$/.test(rotRaw.trim())) {
+        rotation = Number.parseInt(rotRaw.trim(), 10);
+      }
+      if (tag.selfClosing) {
+        sawHierarchyClosed = true;
+        inHierarchy = false;
+      } else {
+        openTags.push(tag.name);
+        inHierarchy = true;
+      }
+      continue;
+    }
+
+    if (!inHierarchy) {
+      throw new PalmoError({
+        code: "UI_DUMP_FAILED",
+        message: `Unexpected XML element <${tag.name}> outside <hierarchy>.`,
+        retryable: true,
+      });
+    }
+
+    if (!tag.selfClosing) {
+      openTags.push(tag.name);
+    }
+
+    if (tag.name === "node") {
+      totalNodes += 1;
+
+      const rawBounds = tag.attributes.bounds;
+      if (rawBounds === undefined) {
+        continue;
+      }
+      const bounds = parseUiBounds(rawBounds);
+      if (bounds === null) {
+        continue;
+      }
+
+      const width = bounds.right - bounds.left;
+      const height = bounds.bottom - bounds.top;
+      if (width <= 0 || height <= 0 || bounds.right <= 0 || bounds.bottom <= 0) {
+        continue;
+      }
+
+      const rawClass = tag.attributes.class ?? "";
+      const text = tag.attributes.text ?? "";
+      const contentDesc = tag.attributes["content-desc"] ?? "";
+      const resourceId = tag.attributes["resource-id"] ?? "";
+      const clickable = tag.attributes.clickable === "true";
+      const longClickable = tag.attributes["long-clickable"] === "true";
+      const scrollable = tag.attributes.scrollable === "true";
+      const checkable = tag.attributes.checkable === "true";
+      const checked = tag.attributes.checked === "true";
+      const enabled = tag.attributes.enabled !== "false";
+      const focused = tag.attributes.focused === "true";
+      const selected = tag.attributes.selected === "true";
+      const editable =
+        tag.attributes.editable === "true" || EDITABLE_CLASS_RE.test(rawClass.trim());
+
+      const isUseful =
+        clickable ||
+        longClickable ||
+        editable ||
+        scrollable ||
+        checkable ||
+        text.trim().length > 0 ||
+        contentDesc.trim().length > 0;
+
+      if (!isUseful) {
+        continue;
+      }
+
+      if (elements.length >= maxNodes) {
+        truncated = true;
+        continue;
+      }
+
+      const ref = `e${elements.length + 1}`;
+      const center: UiPoint = {
+        x: Math.max(0, Math.floor((bounds.left + bounds.right) / 2)),
+        y: Math.max(0, Math.floor((bounds.top + bounds.bottom) / 2)),
+      };
+
+      elements.push({
+        ref,
+        class: simplifyAndroidClassName(rawClass),
+        text,
+        contentDesc,
+        resourceId,
+        bounds,
+        center,
+        clickable,
+        editable,
+        scrollable,
+        enabled,
+        focused,
+        checked,
+        selected,
+        checkable,
+        longClickable,
+      });
+    }
+  }
+
+  if (!sawHierarchyOpen || !sawHierarchyClosed || openTags.length > 0) {
+    throw new PalmoError({
+      code: "UI_DUMP_FAILED",
+      message: "Invalid or incomplete uiautomator XML hierarchy.",
+      retryable: true,
+    });
+  }
+
+  const stateHash = computeUiStateHash(elements);
+
+  return {
+    rotation,
+    totalNodes,
+    elementCount: elements.length,
+    truncated,
+    elements,
+    stateHash,
+  };
+}
+
+function firstNonEmptyLine(text: string): string | null {
+  const line = text
+    .replaceAll("\r\n", "\n")
+    .split("\n")
+    .map((entry) => entry.trim())
+    .find((entry) => entry.length > 0);
+  return line ?? null;
+}
+
+function firstErrorLine(stdout: string, stderr: string): string {
+  return firstNonEmptyLine(stderr) ?? firstNonEmptyLine(stdout) ?? "unknown error";
+}
+
+/**
+ * Internal helper for callers that already hold `transport.enqueue(serial, ...)`
+ * and also need the strict-mode window context verified during capture.
+ */
+export async function captureUiSnapshotWithContextInQueue(
+  transport: AdbTransport,
+  serial: string,
+  options: CaptureUiSnapshotOptions = {},
+): Promise<UiSnapshotWithContext> {
+  const maxNodes = validateMaxNodes(options.maxNodes);
+  validateOptionalTimeout(options.timeoutMs);
+
+  const accessOptions = resolveUiAccessOptions(options.guardOptions, options.env);
+  const shellOpts: ShellExecOptions | undefined =
+    options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : undefined;
+
+  // Pre-flight guard before dumping UI hierarchy.
+  const preFlight = await assertUiAllowed(transport, serial, accessOptions);
+
+  const remotePath = `/data/local/tmp/palmo-ui-${randomBytes(8).toString("hex")}.xml`;
+  let rawXml: string;
+  let postFlightWindowContext: UiWindowContext | undefined;
+
+  try {
+    const dumpCmd = buildShellCommand(["uiautomator", "dump", remotePath]);
+    const dumpRes = await transport.shell(serial, dumpCmd, shellOpts);
+
+    if (
+      (dumpRes.exitCode !== null && dumpRes.exitCode !== 0) ||
+      dumpRes.truncated ||
+      UIAUTOMATOR_ERROR_RE.test(dumpRes.stdout) ||
+      UIAUTOMATOR_ERROR_RE.test(dumpRes.stderr)
+    ) {
+      throw new PalmoError({
+        code: "UI_DUMP_FAILED",
+        message: `uiautomator dump failed on device "${serial}": ${firstErrorLine(dumpRes.stdout, dumpRes.stderr)}`,
+        retryable: true,
+      });
+    }
+
+    const catCmd = buildShellCommand(["cat", remotePath]);
+    const catOpts: ShellExecOptions =
+      options.timeoutMs !== undefined
+        ? { timeoutMs: options.timeoutMs, maxOutputBytes: MAX_UI_XML_BYTES }
+        : { maxOutputBytes: MAX_UI_XML_BYTES };
+    const catRes = await transport.shell(serial, catCmd, catOpts);
+
+    if (catRes.truncated) {
+      throw new PalmoError({
+        code: "UI_DUMP_FAILED",
+        message: `uiautomator XML exceeded the ${MAX_UI_XML_BYTES}-byte safe buffer limit on device "${serial}".`,
+        retryable: false,
+      });
+    }
+
+    if (
+      (catRes.exitCode !== null && catRes.exitCode !== 0) ||
+      catRes.stdout.trim().length === 0
+    ) {
+      // Never include catRes.stdout here: it may contain partial UI XML captured before post-flight guard.
+      const stderrDetail = firstNonEmptyLine(catRes.stderr);
+      const reason =
+        stderrDetail !== null
+          ? stderrDetail
+          : catRes.exitCode !== null && catRes.exitCode !== 0
+            ? `exit code ${catRes.exitCode}`
+            : "empty output";
+      throw new PalmoError({
+        code: "UI_DUMP_FAILED",
+        message: `Failed to read uiautomator XML from "${remotePath}": ${reason}`,
+        retryable: true,
+      });
+    }
+
+    // Post-flight TOCTOU guard in strict mode: discard captured XML if a sensitive screen opened mid-dump.
+    if (accessOptions.mode === "strict") {
+      const postFlight = await assertUiAllowed(transport, serial, accessOptions);
+      postFlightWindowContext = postFlight.windowContext;
+    }
+
+    rawXml = catRes.stdout;
+  } finally {
+    const rmCmd = buildShellCommand(["rm", "-f", remotePath]);
+    await transport
+      .shell(serial, rmCmd, { timeoutMs: DEFAULT_UI_CLEANUP_TIMEOUT_MS })
+      .catch(() => undefined);
+  }
+
+  const parsed = parseUiHierarchyXml(rawXml, { maxNodes });
+  const snapshot: UiSnapshot = {
+    serial,
+    stateHash: parsed.stateHash,
+    capturedAt: new Date().toISOString(),
+    rotation: parsed.rotation,
+    totalNodes: parsed.totalNodes,
+    elementCount: parsed.elementCount,
+    truncated: parsed.truncated,
+    elements: parsed.elements,
+  };
+
+  const windowContext = postFlightWindowContext ?? preFlight.windowContext;
+  const contextChangedDuringCapture =
+    accessOptions.mode === "strict" &&
+    preFlight.windowContext !== undefined &&
+    postFlightWindowContext !== undefined &&
+    !areUiWindowContextsEquivalent(preFlight.windowContext, postFlightWindowContext);
+
+  const result: {
+    snapshot: UiSnapshot;
+    windowContext?: UiWindowContext;
+    contextChangedDuringCapture: boolean;
+  } = {
+    snapshot,
+    contextChangedDuringCapture,
+  };
+  if (windowContext !== undefined) {
+    result.windowContext = windowContext;
+  }
+  return result;
+}
+
+/**
+ * Internal helper for callers that already hold `transport.enqueue(serial, ...)`.
+ * Avoids nested re-entrancy on transports whose queue implementation is non-reentrant.
+ */
+export async function captureUiSnapshotInQueue(
+  transport: AdbTransport,
+  serial: string,
+  options: CaptureUiSnapshotOptions = {},
+): Promise<UiSnapshot> {
+  const { snapshot } = await captureUiSnapshotWithContextInQueue(transport, serial, options);
+  return snapshot;
+}
+
+export async function captureUiSnapshot(
+  transport: AdbTransport,
+  serial?: string,
+  options: CaptureUiSnapshotOptions = {},
+): Promise<UiSnapshot> {
+  validateMaxNodes(options.maxNodes);
+  validateOptionalTimeout(options.timeoutMs);
+
+  const device = await resolveDevice(transport, serial);
+  return transport.enqueue(device.serial, () =>
+    captureUiSnapshotInQueue(transport, device.serial, options),
+  );
+}

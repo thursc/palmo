@@ -1,0 +1,14 @@
+name: personal-safe
+description: Generic personal phone profile declaring strict guard metadata (guardMode/lockUiByDefault are not persisted by apply; pass --mode/--lock-ui per CLI or MCP call) and faster animations.
+guardMode: strict
+lockUiByDefault: true
+packages:
+  disable: []
+  uninstallSystem: []
+settings:
+  global:
+    window_animation_scale: "0.5"
+    transition_animation_scale: "0.5"
+    animator_duration_scale: "0.5"
+appops: []
+standbyBuckets: []

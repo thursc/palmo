@@ -1,0 +1,553 @@
+import { constants as fsConstants } from "node:fs";
+import { access, stat } from "node:fs/promises";
+import path from "node:path";
+
+import {
+  buildShellCommand,
+  validatePackageName,
+  validateSafeHttpUrl,
+} from "../adb/escape.js";
+import {
+  resolveDevice,
+  type AdbTransport,
+  type InstallApkOptions,
+  type ShellExecOptions,
+  type ShellExecResult,
+} from "../adb/transport.js";
+import { PalmoError } from "../types.js";
+
+export const APP_LIST_FILTERS = ["all", "user", "system", "disabled"] as const;
+export type AppListFilter = (typeof APP_LIST_FILTERS)[number];
+
+export interface InstalledAppInfo {
+  readonly packageName: string;
+  readonly codePath: string | null;
+  readonly isSystemPath: boolean;
+}
+
+export interface ListAppsOptions {
+  readonly filter?: AppListFilter;
+  readonly userId?: number;
+  readonly timeoutMs?: number;
+}
+
+export interface ListAppsResult {
+  readonly serial: string;
+  readonly filter: AppListFilter;
+  readonly count: number;
+  readonly apps: readonly InstalledAppInfo[];
+}
+
+export interface InstallAppResult {
+  readonly serial: string;
+  readonly apkPath: string;
+  readonly sizeBytes: number;
+  readonly installed: true;
+  readonly output: string;
+}
+
+export interface LaunchAppResult {
+  readonly serial: string;
+  readonly packageName: string;
+  readonly component: string;
+  readonly launched: true;
+}
+
+export interface StopAppResult {
+  readonly serial: string;
+  readonly packageName: string;
+  readonly stopped: true;
+}
+
+export interface OpenUrlResult {
+  readonly serial: string;
+  readonly url: string;
+  readonly opened: true;
+}
+
+const VALID_FILTERS: ReadonlySet<string> = new Set<AppListFilter>(APP_LIST_FILTERS);
+const SYSTEM_APK_PREFIXES = [
+  "/system/",
+  "/product/",
+  "/vendor/",
+  "/system_ext/",
+] as const;
+
+const ACTIVITY_CLASS_RE = /^[A-Za-z0-9_.$]+$/;
+const ANDROID_SHELL_FAILURE_RE =
+  /^(?:Error:|Failure\b|Exception\b|SecurityException\b|Permission Denial|Permission denied|Operation not permitted|Unknown package:|Can't find service:|Usage:|Killed|Aborted|Segmentation fault|sh:)/im;
+const ANDROID_EXCEPTION_TOKEN_RE =
+  /\b(?:NameNotFoundException|SecurityException|IllegalArgumentException|IllegalStateException|RemoteException|Permission Denial|Permission denied|Operation not permitted|unable to resolve Intent|does not exist|inaccessible or not found|No such file or directory)\b/i;
+
+function getErrnoCode(error: unknown): string | undefined {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    typeof error.code === "string"
+  ) {
+    return error.code;
+  }
+  return undefined;
+}
+
+function firstLine(text: string): string {
+  const trimmed = text.trim();
+  const line = trimmed.split(/\r?\n/, 1)[0]?.trim();
+  return line !== undefined && line.length > 0 ? line : trimmed;
+}
+
+function buildShellOptions(timeoutMs: number | undefined): ShellExecOptions | undefined {
+  return timeoutMs !== undefined ? { timeoutMs } : undefined;
+}
+
+export function isSystemApkPath(codePath: string | null): boolean {
+  if (codePath === null || codePath.length === 0) {
+    return false;
+  }
+  if (codePath.includes("\0") || /[\r\n]/.test(codePath)) {
+    return false;
+  }
+  if (
+    codePath.includes("/../") ||
+    codePath.endsWith("/..") ||
+    codePath.includes("/./")
+  ) {
+    return false;
+  }
+  return SYSTEM_APK_PREFIXES.some((prefix) => codePath.startsWith(prefix));
+}
+
+export function parsePmListPackagesOutput(stdout: string): readonly InstalledAppInfo[] {
+  const normalized = stdout.replaceAll("\r\n", "\n");
+  const byPackage = new Map<string, InstalledAppInfo>();
+
+  for (const rawLine of normalized.split("\n")) {
+    const line = rawLine.trim();
+    if (!line.startsWith("package:")) {
+      continue;
+    }
+
+    const body = line.slice("package:".length).trim();
+    if (body.length === 0) {
+      continue;
+    }
+
+    const lastEq = body.lastIndexOf("=");
+    let codePath: string | null;
+    let packageName: string;
+
+    if (lastEq > 0) {
+      codePath = body.slice(0, lastEq).trim();
+      packageName = body.slice(lastEq + 1).trim();
+    } else if (lastEq === -1 && !body.startsWith("/")) {
+      codePath = null;
+      packageName = body;
+    } else {
+      continue;
+    }
+
+    if (
+      packageName.length === 0 ||
+      /\s/.test(packageName) ||
+      packageName.includes("\0")
+    ) {
+      continue;
+    }
+
+    const existing = byPackage.get(packageName);
+    if (existing === undefined || (existing.codePath === null && codePath !== null)) {
+      byPackage.set(packageName, {
+        packageName,
+        codePath,
+        isSystemPath: isSystemApkPath(codePath),
+      });
+    }
+  }
+
+  return [...byPackage.values()].sort((a, b) =>
+    a.packageName.localeCompare(b.packageName),
+  );
+}
+
+export function parseResolvedActivityComponent(
+  stdout: string,
+  expectedPackage: string,
+): string | null {
+  const normalized = stdout.replaceAll("\r\n", "\n");
+  const lines = normalized
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i];
+    if (line === undefined || line === "No activity found") {
+      continue;
+    }
+    const slashIndex = line.indexOf("/");
+    if (slashIndex <= 0 || slashIndex === line.length - 1) {
+      continue;
+    }
+    const pkg = line.slice(0, slashIndex);
+    const cls = line.slice(slashIndex + 1);
+    if (pkg === expectedPackage && ACTIVITY_CLASS_RE.test(cls)) {
+      return `${pkg}/${cls}`;
+    }
+  }
+
+  return null;
+}
+
+function assertShellSucceeded(
+  res: ShellExecResult,
+  errorCode: string,
+  actionLabel: string,
+): void {
+  if (res.truncated) {
+    throw new PalmoError({
+      code: errorCode,
+      message: `${actionLabel} output exceeded the safe buffer limit.`,
+      retryable: false,
+    });
+  }
+
+  if (res.exitCode !== null && res.exitCode !== 0) {
+    const detail = firstLine(res.stderr) || firstLine(res.stdout) || `exit code ${res.exitCode}`;
+    throw new PalmoError({
+      code: errorCode,
+      message: `${actionLabel} failed: ${detail}`,
+      retryable: false,
+    });
+  }
+
+  const trimmedStderr = res.stderr.trim();
+  if (trimmedStderr.length > 0) {
+    throw new PalmoError({
+      code: errorCode,
+      message: `${actionLabel} failed: ${firstLine(trimmedStderr)}`,
+      retryable: false,
+    });
+  }
+
+  const trimmedStdout = res.stdout.trim();
+  if (
+    trimmedStdout.length > 0 &&
+    (ANDROID_SHELL_FAILURE_RE.test(trimmedStdout) ||
+      ANDROID_EXCEPTION_TOKEN_RE.test(trimmedStdout))
+  ) {
+    throw new PalmoError({
+      code: errorCode,
+      message: `${actionLabel} failed: ${firstLine(trimmedStdout)}`,
+      retryable: false,
+    });
+  }
+}
+
+export async function listAppsForSerial(
+  transport: AdbTransport,
+  serial: string,
+  options: ListAppsOptions = {},
+): Promise<ListAppsResult> {
+  const filter = options.filter ?? "all";
+  if (!VALID_FILTERS.has(filter)) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Invalid app list filter "${String(filter)}". Expected one of: ${APP_LIST_FILTERS.join(", ")}.`,
+      retryable: false,
+    });
+  }
+
+  const userId = options.userId ?? 0;
+  if (!Number.isInteger(userId) || userId < 0) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Invalid Android userId: ${String(options.userId)}.`,
+      retryable: false,
+    });
+  }
+
+  const argv: string[] = ["pm", "list", "packages", "-f"];
+  if (filter === "user") {
+    argv.push("-3");
+  } else if (filter === "system") {
+    argv.push("-s");
+  } else if (filter === "disabled") {
+    argv.push("-d");
+  }
+  argv.push("--user", String(userId));
+
+  const res = await transport.shell(
+    serial,
+    buildShellCommand(argv),
+    buildShellOptions(options.timeoutMs),
+  );
+  assertShellSucceeded(res, "ADB_COMMAND_FAILED", "Listing installed packages");
+
+  const apps = parsePmListPackagesOutput(res.stdout);
+  if (res.stdout.trim().length > 0 && apps.length === 0) {
+    throw new PalmoError({
+      code: "ADB_COMMAND_FAILED",
+      message: `Unexpected output while listing installed packages: ${firstLine(res.stdout)}`,
+      retryable: false,
+    });
+  }
+
+  return {
+    serial,
+    filter,
+    count: apps.length,
+    apps,
+  };
+}
+
+export async function listApps(
+  transport: AdbTransport,
+  serial?: string,
+  options: ListAppsOptions = {},
+): Promise<ListAppsResult> {
+  const filter = options.filter ?? "all";
+  if (!VALID_FILTERS.has(filter)) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Invalid app list filter "${String(filter)}". Expected one of: ${APP_LIST_FILTERS.join(", ")}.`,
+      retryable: false,
+    });
+  }
+
+  if (
+    options.userId !== undefined &&
+    (!Number.isInteger(options.userId) || options.userId < 0)
+  ) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Invalid Android userId: ${String(options.userId)}.`,
+      retryable: false,
+    });
+  }
+
+  const device = await resolveDevice(transport, serial);
+  return listAppsForSerial(transport, device.serial, options);
+}
+
+export async function installApp(
+  transport: AdbTransport,
+  serial: string | undefined,
+  apkPath: string,
+  options: InstallApkOptions = {},
+): Promise<InstallAppResult> {
+  if (apkPath.trim().length === 0 || apkPath.includes("\0")) {
+    throw new PalmoError({
+      code: "INVALID_APK",
+      message: "APK path must be a non-empty file path.",
+      retryable: false,
+    });
+  }
+
+  const resolvedPath = path.resolve(apkPath);
+  if (path.extname(resolvedPath).toLowerCase() !== ".apk") {
+    throw new PalmoError({
+      code: "INVALID_APK",
+      message: `Expected an ".apk" file path, received "${resolvedPath}".`,
+      retryable: false,
+    });
+  }
+
+  let sizeBytes: number;
+  try {
+    const fileStats = await stat(resolvedPath);
+    if (!fileStats.isFile()) {
+      throw new PalmoError({
+        code: "INVALID_APK",
+        message: `APK path is not a regular file: "${resolvedPath}".`,
+        retryable: false,
+      });
+    }
+    if (fileStats.size === 0) {
+      throw new PalmoError({
+        code: "INVALID_APK",
+        message: `APK file is empty: "${resolvedPath}".`,
+        retryable: false,
+      });
+    }
+    sizeBytes = fileStats.size;
+    await access(resolvedPath, fsConstants.R_OK);
+  } catch (error) {
+    if (error instanceof PalmoError) {
+      throw error;
+    }
+    const code = getErrnoCode(error);
+    const detail = error instanceof Error ? error.message : String(error);
+    if (code === "ENOENT") {
+      throw new PalmoError({
+        code: "APK_NOT_FOUND",
+        message: `APK file not found: "${resolvedPath}".`,
+        retryable: false,
+      });
+    }
+    throw new PalmoError({
+      code: "INVALID_APK",
+      message: `Cannot read APK file "${resolvedPath}": ${detail}`,
+      retryable: false,
+    });
+  }
+
+  const device = await resolveDevice(transport, serial);
+  if (typeof transport.installApk !== "function") {
+    throw new PalmoError({
+      code: "UNSUPPORTED_TRANSPORT",
+      message: "Current ADB transport does not support APK installation.",
+      retryable: false,
+    });
+  }
+
+  const res = await transport.installApk(device.serial, resolvedPath, options);
+  assertShellSucceeded(res, "APP_INSTALL_FAILED", "Installing APK");
+
+  if (!/^\s*Success\s*$/m.test(res.stdout)) {
+    const detail = firstLine(res.stdout) || "pm install did not confirm Success.";
+    throw new PalmoError({
+      code: "APP_INSTALL_FAILED",
+      message: `Installing APK failed: ${detail}`,
+      retryable: false,
+    });
+  }
+
+  return {
+    serial: device.serial,
+    apkPath: resolvedPath,
+    sizeBytes,
+    installed: true,
+    output: res.stdout.trim(),
+  };
+}
+
+export async function launchApp(
+  transport: AdbTransport,
+  serial: string | undefined,
+  packageName: string,
+  options: ShellExecOptions = {},
+): Promise<LaunchAppResult> {
+  const pkg = validatePackageName(packageName);
+  const device = await resolveDevice(transport, serial);
+
+  return transport.enqueue(device.serial, async () => {
+    const resolveCmd = buildShellCommand([
+      "cmd",
+      "package",
+      "resolve-activity",
+      "--brief",
+      pkg,
+    ]);
+    const resolveRes = await transport.shell(device.serial, resolveCmd, options);
+    assertShellSucceeded(
+      resolveRes,
+      "APP_LAUNCH_FAILED",
+      `Resolving launcher activity for "${pkg}"`,
+    );
+
+    const component = parseResolvedActivityComponent(resolveRes.stdout, pkg);
+    if (component === null) {
+      throw new PalmoError({
+        code: "APP_LAUNCH_FAILED",
+        message: `No launchable activity found for package "${pkg}".`,
+        retryable: false,
+      });
+    }
+
+    const startCmd = buildShellCommand(["am", "start", "-n", component]);
+    const startRes = await transport.shell(device.serial, startCmd, options);
+    assertShellSucceeded(startRes, "APP_LAUNCH_FAILED", `Launching "${pkg}"`);
+
+    if (
+      startRes.exitCode === null &&
+      !/^\s*Starting:\s+Intent\b/im.test(startRes.stdout)
+    ) {
+      const detail =
+        firstLine(startRes.stdout) ||
+        "am start did not return launch confirmation (exitCode=null).";
+      throw new PalmoError({
+        code: "APP_LAUNCH_FAILED",
+        message: `Launching "${pkg}" failed: ${detail}`,
+        retryable: false,
+      });
+    }
+
+    return {
+      serial: device.serial,
+      packageName: pkg,
+      component,
+      launched: true,
+    };
+  });
+}
+
+export async function stopApp(
+  transport: AdbTransport,
+  serial: string | undefined,
+  packageName: string,
+  options: ShellExecOptions = {},
+): Promise<StopAppResult> {
+  const pkg = validatePackageName(packageName);
+  const device = await resolveDevice(transport, serial);
+
+  return transport.enqueue(device.serial, async () => {
+    const cmd = buildShellCommand(["am", "force-stop", pkg]);
+    const res = await transport.shell(device.serial, cmd, options);
+    assertShellSucceeded(res, "APP_STOP_FAILED", `Stopping "${pkg}"`);
+
+    if (res.stdout.trim().length > 0) {
+      throw new PalmoError({
+        code: "APP_STOP_FAILED",
+        message: `Stopping "${pkg}" failed: ${firstLine(res.stdout)}`,
+        retryable: false,
+      });
+    }
+
+    return {
+      serial: device.serial,
+      packageName: pkg,
+      stopped: true,
+    };
+  });
+}
+
+export async function openUrl(
+  transport: AdbTransport,
+  serial: string | undefined,
+  rawUrl: string,
+  options: ShellExecOptions = {},
+): Promise<OpenUrlResult> {
+  const safeUrl = validateSafeHttpUrl(rawUrl);
+  const device = await resolveDevice(transport, serial);
+
+  return transport.enqueue(device.serial, async () => {
+    const cmd = buildShellCommand([
+      "am",
+      "start",
+      "-a",
+      "android.intent.action.VIEW",
+      "-d",
+      safeUrl,
+    ]);
+    const res = await transport.shell(device.serial, cmd, options);
+    assertShellSucceeded(res, "OPEN_URL_FAILED", `Opening URL "${safeUrl}"`);
+
+    if (res.exitCode === null && !/^\s*Starting:\s+Intent\b/im.test(res.stdout)) {
+      const detail =
+        firstLine(res.stdout) ||
+        "am start did not return launch confirmation (exitCode=null).";
+      throw new PalmoError({
+        code: "OPEN_URL_FAILED",
+        message: `Opening URL "${safeUrl}" failed: ${detail}`,
+        retryable: false,
+      });
+    }
+
+    return {
+      serial: device.serial,
+      url: safeUrl,
+      opened: true,
+    };
+  });
+}

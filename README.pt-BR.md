@@ -1,0 +1,208 @@
+[English](./README.md) | Português (Brasil)
+
+# Palmo
+
+CLI local, servidor MCP `stdio` (9 ferramentas) e skill portável para controlar, diagnosticar e otimizar celulares e tablets Android via USB. Licença MIT, sem root, sem app companheiro no Android, agnóstico de modelo e agnóstico de harness.
+
+---
+
+## O que é obrigatório vs. opcional
+
+| Componente | Obrigatório? | Para que serve | Como obter |
+| :--- | :--- | :--- | :--- |
+| **Node.js `>= 24` LTS** | **Obrigatório** | Executa a CLI `palmo` e o servidor MCP | [nodejs.org](https://nodejs.org/) ou gerenciador de pacotes |
+| **`adb` (Android Platform Tools)** | **Obrigatório** | Ponte ADB local oficial (`127.0.0.1:5037`) via USB | `winget` / `brew` / `apt` (Passo 1 abaixo) |
+| **`scrcpy-server` v3.3.4** *(89 KB)* | Opcional *(recomendado)* | Ativa entrada de UI ~10× mais rápida (`< 50 ms` por ação no canal binário aquecido do `scrcpy`; depende de `palmo scrcpy sync` ou `PALMO_SCRCPY_SERVER_PATH`); binário oficial Apache-2.0 verificado por SHA-256 pinado e auto-detectado | `palmo scrcpy sync` |
+| **Catálogo UAD-ng** | Opcional *(obrigatório para `debloat`)* | Lista comunitária curada exigida por `palmo debloat` para limpeza segura de pacotes de sistema (salva fora do Git) | `palmo uad sync` |
+| **`ffmpeg`** | Opcional | Decodificação mais rápida de screenshots via `scrcpy`; em `--driver auto`, screenshots fazem fallback automático para o `screencap` padrão do Android quando ausente (`--driver scrcpy` exige `scrcpy-server` + `ffmpeg`) | Instalar no `PATH` ou definir `PALMO_FFMPEG_PATH` |
+
+Diagnóstico, gerenciamento de apps, perfis de configurações e controle de tela via ADB padrão funcionam apenas com **Node.js 24+** e **`adb`** (`palmo debloat` requer o catálogo sincronizado via `palmo uad sync`, e o canal rápido `< 50 ms` do `scrcpy` depende de `palmo scrcpy sync` ou `PALMO_SCRCPY_SERVER_PATH`). Nenhum binário de terceiros nem catálogo GPLv3 é incluído no repositório.
+
+---
+
+## Início Rápido
+
+### 1. Instale Node.js 24+ e `adb`
+
+- **Windows (PowerShell):**
+  ```powershell
+  winget install OpenJS.NodeJS.LTS
+  winget install Google.PlatformTools
+  ```
+- **macOS (Homebrew):**
+  ```bash
+  brew install node@24 android-platform-tools
+  ```
+  *(Garanta que o `bin` do `node@24` do Homebrew esteja no `PATH` e confira com `node --version`.)*
+- **Linux (Debian / Ubuntu):**
+  ```bash
+  sudo apt update && sudo apt install -y adb
+  # Instale Node.js >= 24 LTS via NodeSource, nvm ou pacote da sua distribuição
+  ```
+
+### 2. Ative a Depuração USB no Android
+
+1. Abra **Configurações → Sobre o telefone → Informações do software** (ou **Sobre o dispositivo**) e toque **7 vezes** em **Número de compilação** (em Xiaomi/POCO/Redmi, toque em **Versão do OS / HyperOS / MIUI**).
+2. Abra **Configurações → Opções do desenvolvedor** e ative **Depuração USB**.
+3. Conecte o aparelho via USB com a tela desbloqueada, selecione **Transferência de arquivos** se solicitado e confirme **"Sempre permitir deste computador"**.
+4. **Notas por fabricante:**
+   - **Samsung (One UI 6+):** desative **Configurações → Segurança e privacidade → Bloqueador automático** se estiver ligado, ou comandos e instalações via USB serão bloqueados.
+   - **Xiaomi / POCO / Redmi:** ative também **Depuração USB (Configurações de segurança)** para permitir injeção de toques e texto.
+   - **OnePlus / OPPO / Realme (OxygenOS / ColorOS):** ative **Desativar monitoramento de permissões** (*Disable permission monitoring*) em **Opções do desenvolvedor** para que instalações e comandos de UI/configurações via ADB funcionem.
+
+### 3. Clone, compile e teste
+
+```bash
+git clone https://github.com/thursc/palmo.git
+cd palmo
+npm ci
+npm run build
+npm link
+
+palmo devices
+```
+
+### 4. Extras opcionais (1 comando cada)
+
+```bash
+# Controle de UI rápido (< 50 ms por ação no canal binário aquecido do scrcpy) com scrcpy-server v3.3.4 oficial (SHA-256 verificado e auto-detectado):
+palmo scrcpy sync
+
+# Obrigatório para palmo debloat: catálogo comunitário UAD-ng para debloat seguro de sistema (simulação por padrão):
+palmo uad sync
+```
+
+---
+
+## Referência da CLI
+
+Passe `--json` nos comandos da CLI para saída estruturada (não aplicável a `palmo mcp`, que fala JSON-RPC MCP em `stdio`) e `-d <serial>` (ou `--device <serial>`) nos comandos que atuam em um dispositivo quando houver mais de um aparelho Android conectado (não aplicável a `palmo mcp`, `palmo uad sync` ou `palmo scrcpy sync`). Com `--json`, resultados de sucesso são escritos em `stdout` e erros estruturados (`{ "error": { "code", "message", "retryable" } }`) são escritos em `stderr`.
+
+### Diagnóstico (somente leitura)
+```bash
+palmo devices                       # Lista aparelhos conectados (serial, modelo, OEM, versão Android)
+palmo info                          # Resumo do aparelho (modelo, OEM, versão Android, bateria, tela, armazenamento)
+palmo diag                          # Diagnóstico estruturado (bateria, wakelocks, RAM, /data)
+```
+
+### Aplicativos e URLs
+```bash
+palmo apps                          # Lista apps do usuário primário (--user, --system ou --disabled)
+palmo install ./app.apk             # Instala um APK local no aparelho
+palmo launch com.example.app        # Abre um aplicativo pelo nome do pacote
+palmo stop com.example.app          # Fecha (force-stop) um aplicativo pelo nome do pacote
+palmo open-url https://example.com  # Abre uma URL http:// ou https://
+```
+
+### Debloat seguro e `undo`
+```bash
+palmo uad sync                      # Baixa/atualiza o catálogo UAD-ng no cache local
+palmo debloat                       # Simulação (--dry-run padrão) em pacotes de sistema (-s --user 0)
+palmo debloat --apply               # Aplica desativações seguras e retorna um <historyId> reversível
+palmo undo <historyId>              # Desfaz alterações registradas na ordem inversa exata
+```
+
+Flags opcionais de `debloat`: `--include-advanced`, `--action disable|uninstall` (`uninstall` exige APKs confirmados em partição de sistema) e `--pkg <pacote>` (repetível).
+
+### Perfis YAML declarativos
+Exemplos prontos em [`profiles/examples/`](./profiles/examples/) (`personal-safe.yaml`, `kiosk-display.yaml`, `automation-device.yaml`). Guarde perfis pessoais em `profiles/local/` (ignorado pelo Git).
+
+```bash
+palmo apply profiles/examples/personal-safe.yaml --dry-run   # Mostra o diff sem alterar o aparelho
+palmo apply profiles/examples/personal-safe.yaml             # Aplica de forma idempotente e gera <historyId>
+palmo verify profiles/examples/personal-safe.yaml            # Confere aderência ao perfil (exit 0/1)
+palmo undo <historyId>                                       # Reverte pacotes, settings, appops e standby buckets
+```
+
+> **Nota:** Aplicar um perfil altera apenas o estado do aparelho (`packages`, `settings`, `appops`, `standbyBuckets`). Os campos `guardMode` e `lockUiByDefault` são metadados declarativos e **não** ficam persistidos para chamadas futuras — informe `--mode` (`guardMode`) e `--lock-ui` (`lockUiByDefault`) explicitamente em cada chamada CLI ou MCP de UI.
+
+### Controle de tela (modo `strict` por padrão)
+```bash
+palmo scrcpy sync                                            # Opcional: baixa e verifica scrcpy-server v3.3.4 (--force para refazer)
+palmo snap                                                   # Árvore compacta de elementos clicáveis (e1..eN) + stateHash
+palmo act --actions '[{"type":"tap","ref":"e1"}]' \
+  --expected-hash <stateHash> --then-snapshot                # Executa lote de tap/type/swipe/key/wait
+palmo screenshot --out screen.png                            # Screenshot PNG redimensionado sob demanda
+```
+
+- **Driver (`--driver auto|adb|scrcpy`):** o padrão `auto` usa `scrcpy` automaticamente quando disponível (`palmo scrcpy sync` e, para screenshots, também `ffmpeg`) e faz fallback para o ADB padrão (`input` / `screencap`) quando ausente. Usar `--driver scrcpy` explicitamente desativa o fallback e exige `scrcpy-server` (e `ffmpeg` em `screenshot`).
+- **Modo de guarda (`--mode strict|open`):** o padrão é `strict` e é informado por chamada CLI ou MCP (nunca persistido por `palmo apply`). Use `--mode open` apenas em aparelhos dedicados sem contas pessoais. Use `--lock-ui` (`lockUiByDefault`) / `--allow-ui` (`allowUi`) por chamada para restringir o acesso de tela em modo `strict`.
+
+---
+
+## Servidor MCP (`palmo mcp`) e Skill Portável
+
+`palmo mcp` inicia um servidor MCP **`stdio`-only** (sem porta HTTP aberta) expondo **9 ferramentas**:
+
+`device_list`, `device_info`, `device_diag`, `app_manage`, `debloat`, `profile_apply`, `undo`, `ui_snapshot`, `ui_act`.
+
+### Clientes MCP em JSON (`mcpServers`)
+
+```json
+{
+  "mcpServers": {
+    "palmo": {
+      "command": "palmo",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+*(Sem `npm link`, aponte `"command": "node"` e `"args": ["/caminho/para/palmo/dist/cli/index.js", "mcp"]`.)*
+
+### Clientes MCP em YAML (`mcp_servers`)
+
+```yaml
+mcp_servers:
+  palmo:
+    command: "palmo"
+    args: ["mcp"]
+```
+
+### Skill Portável
+
+Copie [`skills/palmo/SKILL.md`](./skills/palmo/SKILL.md) para a pasta de skills do seu harness de agentes para aplicar o fluxo em 3 níveis (ADB direto primeiro → árvore de UI `e1..eN` → screenshot sob demanda) e as regras padrão de segurança em qualquer modelo.
+
+---
+
+## Resumo de Segurança e Privacidade
+
+- **Guarda `strict` (*fail-closed*):** bloqueia `snap`, `screenshot` e `act` ao detectar app sensível ([`policies/sensitive-apps.yaml`](./policies/sensitive-apps.yaml)), janela `FLAG_SECURE`, tela de bloqueio (`KEYGUARD_ACTIVE`), gaveta de notificações aberta (`NOTIFICATION_SHADE_ACTIVE`) ou saída malformada do sistema. Também bloqueia `KEYCODE_NOTIFICATION` em `strict`, nunca lê notificações nem área de transferência e suporta `PALMO_FORCE_STRICT=1` para recusar o modo `open` no host.
+- **Proteção contra desvio de tela (`STALE_UI_STATE`):** valida `expectedStateHash` antes do lote, monitora o contexto de janela/atividade entre passos e interrompe no primeiro desvio real ou alvo incompatível.
+- **Anti-bootloop e reversibilidade:** bloqueia pacotes críticos de OEM/AOSP ([`policies/oem-protected.yaml`](./policies/oem-protected.yaml)) e pacotes `Unsafe` do UAD-ng, limita o debloat automático a pacotes de sistema (`-s --user 0`) e grava histórico reversível em `PALMO_DATA_DIR/history/`.
+- **Validação estrita de entrada:** escape POSIX seguro nos argumentos ADB, `open-url` restrito a `http://`/`https://` e verificação de SHA-256 pinado no download do `scrcpy-server`.
+
+Veja [`SECURITY.md`](./SECURITY.md) para o modelo de ameaças completo e o canal de reporte de vulnerabilidades.
+
+---
+
+## Variáveis de Ambiente (todas opcionais)
+
+| Variável | Padrão | Uso |
+| :--- | :--- | :--- |
+| `PALMO_DATA_DIR` | `%LOCALAPPDATA%\palmo` (Windows) · `~/.local/share/palmo` (Linux/macOS) | Cache local (`uad_lists.json`, `scrcpy-server-v3.3.4`) e histórico `undo` |
+| `PALMO_ADB_PATH` | `adb` no `PATH` | Caminho explícito para o binário `adb` |
+| `PALMO_SCRCPY_SERVER_PATH` | Auto-detectado em `PALMO_DATA_DIR/bin/scrcpy-server-v3.3.4` | Override manual para um binário local `scrcpy-server` v3.x |
+| `PALMO_FFMPEG_PATH` | `ffmpeg` no `PATH` | Override manual do `ffmpeg` para decodificação de frames via `scrcpy` |
+| `PALMO_FORCE_STRICT` | *(não definida)* | Defina como `1` ou `true` para travar o modo `strict` no host e recusar `--mode open` / `guardMode: "open"` |
+
+---
+
+## Desenvolvimento e Testes
+
+Todos os testes automatizados rodam em sandbox isolado com mocks e `os.tmpdir()` — nunca acessam hardware real, `:5037` ou rede:
+
+```bash
+npm run lint
+npm run typecheck
+npm run build
+npm test
+```
+
+### Documentação
+
+- [`docs/architecture.md`](./docs/architecture.md) — camadas do sistema, transporte ADB/scrcpy, guarda de privacidade, debloat, perfis e contrato MCP.
+- [`docs/linux-server-24x7.md`](./docs/linux-server-24x7.md) — guia opcional para host Linux 24/7 com aparelho Android dedicado na USB e isolamento de usuário/rede.
+- [`SECURITY.md`](./SECURITY.md) — modelo de segurança e divulgação de vulnerabilidades.
+- [`LICENSE`](./LICENSE) — licença MIT.

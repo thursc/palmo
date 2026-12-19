@@ -1,0 +1,1995 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { AdbTransport, ShellExecResult } from "../../src/core/adb/transport.js";
+import {
+  UiActionBatchSchema,
+  UiActionSchema,
+  buildInputTextCommand,
+  encodeInputText,
+  runUiActions,
+} from "../../src/core/ui/actions.js";
+import {
+  ScrcpySessionManager,
+  type FastUiSession,
+} from "../../src/core/ui/scrcpy.js";
+import { parseUiHierarchyXml } from "../../src/core/ui/snapshot.js";
+
+const tempDirs: string[] = [];
+
+function createTempDataDir(prefix = "palmo-ui-act-test-"): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir !== undefined) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+const SAFE_ACTIVITIES_DUMP = `
+ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)
+Display #0 (activities from top to bottom):
+  RootTask #1: type=standard mode=fullscreen
+    * Task{123 #10 type=standard A=10123:com.example.notes}
+      mResumedActivity: ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}
+      * Hist #0: ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}
+        mVisibleRequested=true mVisible=true
+        state=RESUMED
+  KeyguardController:
+    mKeyguardShowing=false
+    mAodShowing=false
+`;
+
+const SAFE_WINDOWS_DUMP = `
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #0 Window{222 u0 com.example.notes/com.example.notes.MainActivity}:
+    mOwnerUid=10123 package=com.example.notes
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(fillxfill) fl=0x81810100}
+  mCurrentFocus=Window{222 u0 com.example.notes/com.example.notes.MainActivity}
+  mFocusedApp=ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}
+`;
+
+const SAFE_WINDOWS_WITH_IME_DUMP = `
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #0 Window{333 u0 InputMethod}:
+    mOwnerUid=10150 package=com.google.android.inputmethod.latin
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(fillxwrap) ty=INPUT_METHOD fl=0x800108}
+  Window #1 Window{222 u0 com.example.notes/com.example.notes.MainActivity}:
+    mOwnerUid=10123 package=com.example.notes
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(fillxfill) fl=0x81810100}
+  mCurrentFocus=Window{222 u0 com.example.notes/com.example.notes.MainActivity}
+  mFocusedApp=ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}
+`;
+
+const OTHER_APP_ACTIVITIES_DUMP = `
+ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)
+Display #0 (activities from top to bottom):
+  RootTask #1: type=standard mode=fullscreen
+    * Task{456 #12 type=standard A=10180:com.android.settings}
+      mResumedActivity: ActivityRecord{xyz456 u0 com.android.settings/.Settings t12}
+      * Hist #0: ActivityRecord{xyz456 u0 com.android.settings/.Settings t12}
+        mVisibleRequested=true mVisible=true
+        state=RESUMED
+  KeyguardController:
+    mKeyguardShowing=false
+    mAodShowing=false
+`;
+
+const OTHER_APP_WINDOWS_DUMP = `
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #0 Window{555 u0 com.android.settings/com.android.settings.Settings}:
+    mOwnerUid=10180 package=com.android.settings
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(fillxfill) fl=0x81810100}
+  mCurrentFocus=Window{555 u0 com.android.settings/com.android.settings.Settings}
+  mFocusedApp=ActivityRecord{xyz456 u0 com.android.settings/.Settings t12}
+`;
+
+const SAME_PKG_OTHER_ACTIVITY_ACTIVITIES_DUMP = `
+ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)
+Display #0 (activities from top to bottom):
+  RootTask #1: type=standard mode=fullscreen
+    * Task{123 #10 type=standard A=10123:com.example.notes}
+      mResumedActivity: ActivityRecord{def789 u0 com.example.notes/.DetailActivity t10}
+      * Hist #0: ActivityRecord{def789 u0 com.example.notes/.DetailActivity t10}
+        mVisibleRequested=true mVisible=true
+        state=RESUMED
+  KeyguardController:
+    mKeyguardShowing=false
+    mAodShowing=false
+`;
+
+const SAME_PKG_OTHER_ACTIVITY_WINDOWS_DUMP = `
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #0 Window{666 u0 com.example.notes/com.example.notes.DetailActivity}:
+    mOwnerUid=10123 package=com.example.notes
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(fillxfill) fl=0x81810100}
+  mCurrentFocus=Window{666 u0 com.example.notes/com.example.notes.DetailActivity}
+  mFocusedApp=ActivityRecord{def789 u0 com.example.notes/.DetailActivity t10}
+`;
+
+const SAME_APP_ALERT_DIALOG_WINDOWS_DUMP = `
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #0 Window{999 u0 com.example.notes/com.example.notes.MainActivity}:
+    mOwnerUid=10123 package=com.example.notes
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(wrapxwrap) ty=APPLICATION fl=0x1820002}
+  Window #1 Window{222 u0 com.example.notes/com.example.notes.MainActivity}:
+    mOwnerUid=10123 package=com.example.notes
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(fillxfill) fl=0x81810100}
+  mCurrentFocus=Window{999 u0 com.example.notes/com.example.notes.MainActivity}
+  mFocusedApp=ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}
+`;
+
+const SAME_APP_POPUP_WINDOWS_DUMP = `
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #0 Window{888 u0 PopupWindow:a1b2c3}:
+    mOwnerUid=10123 package=com.example.notes
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(wrapxwrap) ty=APPLICATION_SUB_PANEL fl=0x1820008}
+  Window #1 Window{222 u0 com.example.notes/com.example.notes.MainActivity}:
+    mOwnerUid=10123 package=com.example.notes
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(fillxfill) fl=0x81810100}
+  mCurrentFocus=Window{222 u0 com.example.notes/com.example.notes.MainActivity}
+  mFocusedApp=ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}
+`;
+
+const KEYGUARD_ACTIVITIES_DUMP = `
+ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)
+Display #0 (activities from top to bottom):
+  RootTask #1: type=standard mode=fullscreen
+    * Task{123 #10 type=standard A=10123:com.example.notes}
+      mResumedActivity: ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}
+      * Hist #0: ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}
+        mVisibleRequested=true mVisible=true
+        state=RESUMED
+  KeyguardController:
+    mKeyguardShowing=true
+    mAodShowing=false
+`;
+
+const SENSITIVE_ACTIVITIES_DUMP = `
+ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)
+Display #0 (activities from top to bottom):
+  RootTask #1: type=standard mode=fullscreen
+    * Task{999 #20 type=standard A=10200:com.nu.production}
+      mResumedActivity: ActivityRecord{def999 u0 com.nu.production/.MainActivity t20}
+      * Hist #0: ActivityRecord{def999 u0 com.nu.production/.MainActivity t20}
+        mVisibleRequested=true mVisible=true
+        state=RESUMED
+  KeyguardController:
+    mKeyguardShowing=false
+    mAodShowing=false
+`;
+
+const FLAG_SECURE_WINDOWS_DUMP = `
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #0 Window{222 u0 com.example.notes/com.example.notes.MainActivity}:
+    mOwnerUid=10123 package=com.example.notes
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(fillxfill) fl=FLAG_SECURE}
+  mCurrentFocus=Window{222 u0 com.example.notes/com.example.notes.MainActivity}
+  mFocusedApp=ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}
+`;
+
+const SCREEN_A_XML = `<hierarchy rotation="0">
+  <node text="Search" class="android.widget.EditText" clickable="true" enabled="true" bounds="[40,100][840,200]" />
+  <node text="Continue" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,400][500,520]" />
+</hierarchy>`;
+
+const SCREEN_B_XML = `<hierarchy rotation="0">
+  <node text="Confirm delete" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,400][500,520]" />
+</hierarchy>`;
+
+function makeNonReentrantTransport(
+  handler: (cmd: string) => Promise<ShellExecResult> | ShellExecResult,
+): {
+  readonly transport: AdbTransport;
+  readonly shellSpy: ReturnType<typeof vi.fn>;
+  readonly enqueueSpy: ReturnType<typeof vi.fn>;
+} {
+  const shellSpy = vi.fn(async (_serial: string, command: string | readonly string[]) => {
+    const cmd = Array.isArray(command) ? command.join(" ") : command;
+    return await handler(cmd);
+  });
+
+  // Deliberately non-reentrant lock: throws immediately if code nests transport.enqueue().
+  let locked = false;
+  const enqueueSpy = vi.fn(async <T>(_serial: string, task: () => Promise<T>): Promise<T> => {
+    if (locked) {
+      throw new Error("DEADLOCK: nested transport.enqueue() detected");
+    }
+    locked = true;
+    try {
+      return await task();
+    } finally {
+      locked = false;
+    }
+  });
+
+  const transport: AdbTransport = {
+    listDevices: vi.fn(async () => [{ serial: "PIX-001", state: "device" as const }]),
+    shell: shellSpy,
+    getDeviceProps: vi.fn(async () => ({})),
+    enqueue: enqueueSpy,
+  };
+
+  return { transport, shellSpy, enqueueSpy };
+}
+
+describe("UiActionSchema validation and shell escaping", () => {
+  it("validates tap, type, swipe, key, and wait schemas strictly", () => {
+    expect(UiActionSchema.safeParse({ type: "tap", ref: "e1" }).success).toBe(true);
+    expect(UiActionSchema.safeParse({ type: "tap", x: 0, y: 120 }).success).toBe(true);
+    expect(UiActionSchema.safeParse({ type: "tap", ref: "e1", x: 10, y: 20 }).success).toBe(false);
+    expect(UiActionSchema.safeParse({ type: "tap", x: 10 }).success).toBe(false);
+    expect(UiActionSchema.safeParse({ type: "tap", x: -1, y: 10 }).success).toBe(false);
+    expect(UiActionSchema.safeParse({ type: "tap", ref: "e0" }).success).toBe(false);
+    expect(UiActionSchema.safeParse({ type: "tap", ref: "e1;rm" }).success).toBe(false);
+
+    expect(UiActionSchema.safeParse({ type: "type", text: "hello world", ref: "e1" }).success).toBe(
+      true,
+    );
+    expect(UiActionSchema.safeParse({ type: "type", text: "" }).success).toBe(false);
+    expect(UiActionSchema.safeParse({ type: "type", text: "line1\nline2" }).success).toBe(false);
+    expect(UiActionSchema.safeParse({ type: "type", text: "bad\rtext" }).success).toBe(false);
+    expect(UiActionSchema.safeParse({ type: "type", text: "bad\0text" }).success).toBe(false);
+    expect(UiActionSchema.safeParse({ type: "type", text: "100%safe" }).success).toBe(false);
+    expect(UiActionSchema.safeParse({ type: "type", text: "50% off" }).success).toBe(true);
+
+    expect(
+      UiActionSchema.safeParse({ type: "swipe", x1: 100, y1: 800, x2: 100, y2: 200, durationMs: 300 })
+        .success,
+    ).toBe(true);
+    expect(
+      UiActionSchema.safeParse({ type: "swipe", x1: 0, y1: 0, x2: 10, y2: 10, durationMs: 0 })
+        .success,
+    ).toBe(false);
+
+    expect(UiActionSchema.safeParse({ type: "key", key: "KEYCODE_BACK" }).success).toBe(true);
+    expect(UiActionSchema.safeParse({ type: "key", key: "ENTER" }).success).toBe(true);
+    expect(UiActionSchema.safeParse({ type: "key", key: "66" }).success).toBe(true);
+    expect(UiActionSchema.safeParse({ type: "key", key: 4 }).success).toBe(true);
+    expect(UiActionSchema.safeParse({ type: "key", key: "999" }).success).toBe(true);
+    expect(UiActionSchema.safeParse({ type: "key", key: "1000" }).success).toBe(false);
+    expect(UiActionSchema.safeParse({ type: "key", key: 1000 }).success).toBe(false);
+    expect(UiActionSchema.safeParse({ type: "key", key: "back" }).success).toBe(false);
+    expect(UiActionSchema.safeParse({ type: "key", key: "BACK; rm -rf /" }).success).toBe(false);
+
+    expect(UiActionSchema.safeParse({ type: "wait", ms: 0 }).success).toBe(true);
+    expect(UiActionSchema.safeParse({ type: "wait", ms: 10_000 }).success).toBe(true);
+    expect(UiActionSchema.safeParse({ type: "wait", ms: 10_001 }).success).toBe(false);
+    expect(UiActionBatchSchema.safeParse([]).success).toBe(false);
+  });
+
+  it("safely encodes spaces as %s, rejects literal %s, and POSIX-escapes shell metacharacters in type commands", () => {
+    expect(encodeInputText("hello world")).toBe("hello%sworld");
+    expect(encodeInputText("50% off")).toBe("50%%soff");
+    expect(() => encodeInputText("100%safe")).toThrowError(/%s/);
+    expect(buildInputTextCommand("a'b; $(id) | `rm`")).toBe(
+      `'input' 'text' 'a'\\''b;%s$(id)%s|%s\`rm\`'`,
+    );
+  });
+});
+
+describe("runUiActions (expectedStateHash, ref invalidation, strict guard)", () => {
+  it("aborts before any action when expectedStateHash does not match (STALE_UI_STATE)", async () => {
+    const inputCommands: string[] = [];
+    const { transport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: SCREEN_A_XML, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        inputCommands.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(transport, undefined, {
+        actions: [{ type: "tap", ref: "e1" }],
+        expectedStateHash: "0000000000000000",
+      }),
+    ).rejects.toMatchObject({
+      code: "STALE_UI_STATE",
+      retryable: true,
+    });
+
+    expect(inputCommands).toEqual([]);
+  });
+
+  it("invalidates subsequent refs when a prior action mutates the screen and aborts at 1st deviation", async () => {
+    let activeXml = SCREEN_A_XML;
+    const inputCommands: string[] = [];
+    const expectedHash = parseUiHierarchyXml(SCREEN_A_XML).stateHash;
+
+    const { transport, enqueueSpy } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: activeXml, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        inputCommands.push(cmd);
+        // Simulate screen transition triggered by tapping e1.
+        activeXml = SCREEN_B_XML;
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(transport, undefined, {
+        actions: [
+          { type: "tap", ref: "e1" },
+          { type: "tap", ref: "e2" },
+        ],
+        expectedStateHash: expectedHash,
+      }),
+    ).rejects.toMatchObject({
+      code: "STALE_UI_STATE",
+      retryable: true,
+    });
+
+    // Only step 1 executed; step 2 (ref=e2) was aborted before sending input tap!
+    expect(inputCommands).toEqual(["'input' 'tap' '440' '150'"]);
+    // Non-reentrant queue entered exactly once (no deadlock).
+    expect(enqueueSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("invalidates snapshot after wait and aborts [wait, tap(ref)] if screen changed asynchronously", async () => {
+    let activeXml = SCREEN_A_XML;
+    const inputCommands: string[] = [];
+
+    const { transport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: activeXml, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        inputCommands.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(transport, undefined, {
+        actions: [
+          { type: "wait", ms: 200 },
+          { type: "tap", ref: "e1" },
+        ],
+        sleep: async () => {
+          // Simulate async UI navigation occurring during wait.
+          activeXml = SCREEN_B_XML;
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "STALE_UI_STATE",
+      retryable: true,
+    });
+
+    expect(inputCommands).toEqual([]);
+  });
+
+  it("aborts non-ref follow-up actions ([tap, key] and [tap, type]) when prior action opens another app, Activity, or unexpected popup (mid-batch screen drift)", async () => {
+    const expectedHash = parseUiHierarchyXml(SCREEN_A_XML).stateHash;
+
+    const deviations = [
+      {
+        label: "other app",
+        activities: OTHER_APP_ACTIVITIES_DUMP,
+        windows: OTHER_APP_WINDOWS_DUMP,
+      },
+      {
+        label: "other Activity in same package",
+        activities: SAME_PKG_OTHER_ACTIVITY_ACTIVITIES_DUMP,
+        windows: SAME_PKG_OTHER_ACTIVITY_WINDOWS_DUMP,
+      },
+      {
+        label: "same-app AlertDialog",
+        activities: SAFE_ACTIVITIES_DUMP,
+        windows: SAME_APP_ALERT_DIALOG_WINDOWS_DUMP,
+      },
+      {
+        label: "unexpected PopupWindow",
+        activities: SAFE_ACTIVITIES_DUMP,
+        windows: SAME_APP_POPUP_WINDOWS_DUMP,
+      },
+    ];
+
+    for (const deviation of deviations) {
+      for (const followUp of [
+        { type: "key" as const, key: "ENTER" },
+        { type: "type" as const, text: "hello" },
+      ]) {
+        let deviated = false;
+        const inputCommands: string[] = [];
+
+        const { transport } = makeNonReentrantTransport((cmd) => {
+          if (cmd.includes("dumpsys activity activities")) {
+            return {
+              stdout: deviated ? deviation.activities : SAFE_ACTIVITIES_DUMP,
+              stderr: "",
+              exitCode: 0,
+              truncated: false,
+            };
+          }
+          if (cmd.includes("dumpsys window windows")) {
+            return {
+              stdout: deviated ? deviation.windows : SAFE_WINDOWS_DUMP,
+              stderr: "",
+              exitCode: 0,
+              truncated: false,
+            };
+          }
+          if (cmd.includes("'cat'")) {
+            return {
+              stdout: deviated ? SCREEN_B_XML : SCREEN_A_XML,
+              stderr: "",
+              exitCode: 0,
+              truncated: false,
+            };
+          }
+          if (cmd.includes("'input'")) {
+            inputCommands.push(cmd);
+            deviated = true;
+          }
+          return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+        });
+
+        await expect(
+          runUiActions(transport, undefined, {
+            actions: [{ type: "tap", x: 100, y: 200 }, followUp],
+            expectedStateHash: expectedHash,
+          }),
+          `expected STALE_UI_STATE on ${deviation.label} before ${followUp.type}`,
+        ).rejects.toMatchObject({
+          code: "STALE_UI_STATE",
+          retryable: true,
+        });
+
+        expect(inputCommands).toEqual(["'input' 'tap' '100' '200'"]);
+      }
+    }
+  });
+
+  it("allows Calculator-style ref batch when display text mutates and preview TextView shifts ref indices", async () => {
+    const buildCalcXml = (display: string, preview: string): string => `<hierarchy rotation="0">
+  <node resource-id="com.example.calc:id/display" text="${display}" class="android.widget.EditText" clickable="true" enabled="true" bounds="[40,100][1040,260]" />
+  <node resource-id="com.example.calc:id/preview" text="${preview}" class="android.widget.TextView" clickable="false" enabled="true" bounds="[40,280][1040,360]" />
+  <node resource-id="com.example.calc:id/btn_2" text="2" content-desc="2" class="android.widget.Button" clickable="true" enabled="true" bounds="[300,800][500,960]" />
+  <node resource-id="com.example.calc:id/btn_plus" text="+" content-desc="Plus" class="android.widget.Button" clickable="true" enabled="true" bounds="[800,800][1000,960]" />
+  <node resource-id="com.example.calc:id/btn_3" text="3" content-desc="3" class="android.widget.Button" clickable="true" enabled="true" bounds="[550,800][750,960]" />
+  <node resource-id="com.example.calc:id/btn_eq" text="=" content-desc="Equals" class="android.widget.Button" clickable="true" enabled="true" bounds="[800,1000][1000,1160]" />
+</hierarchy>`;
+
+    let displayText = "0";
+    let previewText = "";
+    const inputCommands: string[] = [];
+    const initialXml = buildCalcXml(displayText, previewText);
+    const initialSnap = parseUiHierarchyXml(initialXml);
+    // e1=display("0"), preview is empty (pruned), e2="2", e3="+", e4="3", e5="="
+    expect(initialSnap.elements.map((el) => `${el.ref}:${el.text}`)).toEqual([
+      "e1:0",
+      "e2:2",
+      "e3:+",
+      "e4:3",
+      "e5:=",
+    ]);
+
+    const { transport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        return {
+          stdout: buildCalcXml(displayText, previewText),
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("'input' 'tap' '400' '880'")) {
+        inputCommands.push(cmd);
+        displayText = "2";
+      } else if (cmd.includes("'input' 'tap' '900' '880'")) {
+        inputCommands.push(cmd);
+        displayText = "2+";
+      } else if (cmd.includes("'input' 'tap' '650' '880'")) {
+        inputCommands.push(cmd);
+        displayText = "2+3";
+        // Preview TextView becomes non-empty, inserting a new node BEFORE buttons and shifting e5 -> e6!
+        previewText = "5";
+      } else if (cmd.includes("'input' 'tap' '900' '1080'")) {
+        inputCommands.push(cmd);
+        displayText = "5";
+        previewText = "";
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const result = await runUiActions(transport, undefined, {
+      actions: [
+        { type: "tap", ref: "e2" },
+        { type: "tap", ref: "e3" },
+        { type: "tap", ref: "e4" },
+        { type: "tap", ref: "e5" },
+      ],
+      expectedStateHash: initialSnap.stateHash,
+      thenSnapshot: true,
+    });
+
+    expect(result.executedCount).toBe(4);
+    expect(result.snapshot?.elements[0]?.text).toBe("5");
+    expect(inputCommands).toEqual([
+      "'input' 'tap' '400' '880'",
+      "'input' 'tap' '900' '880'",
+      "'input' 'tap' '650' '880'",
+      "'input' 'tap' '900' '1080'",
+    ]);
+  });
+
+  it("allows form batch [tap(ref), type(ref), key ENTER] when EditText focus/text changes and InputMethod opens", async () => {
+    const buildFormXml = (text: string, focused: boolean): string => `<hierarchy rotation="0">
+  <node text="Notes" class="android.widget.TextView" clickable="false" enabled="true" bounds="[40,20][400,80]" />
+  <node resource-id="com.example.notes:id/input" text="${text}" class="android.widget.EditText" clickable="true" editable="true" focused="${focused ? "true" : "false"}" enabled="true" bounds="[40,100][840,200]" />
+  <node resource-id="com.example.notes:id/send" text="Send" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,400][500,520]" />
+</hierarchy>`;
+
+    let fieldText = "Search";
+    let fieldFocused = false;
+    let imeVisible = false;
+    let dumpCount = 0;
+    const inputCommands: string[] = [];
+    const initialSnap = parseUiHierarchyXml(buildFormXml(fieldText, fieldFocused));
+
+    const { transport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return {
+          stdout: imeVisible ? SAFE_WINDOWS_WITH_IME_DUMP : SAFE_WINDOWS_DUMP,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("'uiautomator' 'dump'")) {
+        dumpCount += 1;
+      }
+      if (cmd.includes("'cat'")) {
+        return {
+          stdout: buildFormXml(fieldText, fieldFocused),
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("'input' 'tap'")) {
+        inputCommands.push(cmd);
+        fieldFocused = true;
+        imeVisible = true;
+      } else if (cmd.includes("'input' 'text'")) {
+        inputCommands.push(cmd);
+        fieldText = "hello";
+      } else if (cmd.includes("'input' 'keyevent'")) {
+        inputCommands.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const result = await runUiActions(transport, undefined, {
+      actions: [
+        { type: "tap", ref: "e2" },
+        { type: "type", ref: "e2", text: "hello" },
+        { type: "key", key: "ENTER" },
+      ],
+      expectedStateHash: initialSnap.stateHash,
+    });
+
+    expect(result.executedCount).toBe(3);
+    // 1 initial dump + 1 ref revalidation for step 2; step 3 (key ENTER) does NOT dump!
+    expect(dumpCount).toBe(2);
+    expect(inputCommands).toEqual([
+      "'input' 'tap' '440' '150'",
+      "'input' 'tap' '440' '150'",
+      "'input' 'text' 'hello'",
+      "'input' 'keyevent' 'ENTER'",
+    ]);
+  });
+
+  it("allows coordinate+key batch with initial expectedStateHash without mid-batch uiautomator dumps", async () => {
+    let screenText = "Initial";
+    let dumpCount = 0;
+    const inputCommands: string[] = [];
+
+    const buildXml = (label: string): string => `<hierarchy rotation="0">
+  <node text="${label}" class="android.widget.TextView" clickable="false" enabled="true" bounds="[40,100][840,200]" />
+</hierarchy>`;
+
+    const initialHash = parseUiHierarchyXml(buildXml(screenText)).stateHash;
+
+    const { transport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'uiautomator' 'dump'")) {
+        dumpCount += 1;
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: buildXml(screenText), stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        inputCommands.push(cmd);
+        screenText = `Changed-${inputCommands.length}`;
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const result = await runUiActions(transport, undefined, {
+      actions: [
+        { type: "tap", x: 200, y: 300 },
+        { type: "tap", x: 400, y: 500 },
+        { type: "key", key: "HOME" },
+      ],
+      expectedStateHash: initialHash,
+    });
+
+    expect(result.executedCount).toBe(3);
+    expect(dumpCount).toBe(1);
+    expect(inputCommands).toEqual([
+      "'input' 'tap' '200' '300'",
+      "'input' 'tap' '400' '500'",
+      "'input' 'keyevent' 'HOME'",
+    ]);
+  });
+
+  it("avoids uiautomator dumps and dumpsys overhead in open-mode scrcpy coordinate/key batches", async () => {
+    const events: string[] = [];
+    const manager = new ScrcpySessionManager({
+      dataDir: createTempDataDir(),
+      env: {},
+      sessionFactory: async (opts) => ({
+        serial: opts.serial,
+        isOpen: true,
+        tap: async (x, y) => {
+          events.push(`tap(${x},${y})`);
+        },
+        swipe: async () => undefined,
+        type: async () => undefined,
+        key: async (key) => {
+          events.push(`key(${key})`);
+        },
+        close: async () => undefined,
+      }),
+    });
+
+    const { transport, shellSpy } = makeNonReentrantTransport(() => ({
+      stdout: "",
+      stderr: "",
+      exitCode: 0,
+      truncated: false,
+    }));
+
+    const result = await runUiActions(transport, undefined, {
+      driver: "scrcpy",
+      scrcpyManager: manager,
+      guardOptions: { mode: "open" },
+      actions: [
+        { type: "tap", x: 100, y: 200 },
+        { type: "tap", x: 300, y: 400 },
+        { type: "key", key: "HOME" },
+      ],
+    });
+
+    expect(result.driver).toBe("scrcpy");
+    expect(result.executedCount).toBe(3);
+    expect(events).toEqual(["tap(100,200)", "tap(300,400)", "key(HOME)"]);
+    expect(shellSpy).not.toHaveBeenCalled();
+
+    await manager.closeAll();
+  });
+
+  it("aborts with STALE_UI_STATE when target ref button changes label, shifts position significantly, or rotation changes after step 1", async () => {
+    const baseXml = `<hierarchy rotation="0">
+  <node resource-id="com.example:id/a" text="Open" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,100][300,200]" />
+  <node resource-id="com.example:id/b" text="Save" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,400][300,500]" />
+</hierarchy>`;
+
+    const mutatedCases = [
+      {
+        label: "button label changed",
+        xml: `<hierarchy rotation="0">
+  <node resource-id="com.example:id/a" text="Open" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,100][300,200]" />
+  <node resource-id="com.example:id/b" text="Delete all" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,400][300,500]" />
+</hierarchy>`,
+      },
+      {
+        label: "button shifted position significantly",
+        xml: `<hierarchy rotation="0">
+  <node resource-id="com.example:id/a" text="Open" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,100][300,200]" />
+  <node resource-id="com.example:id/b" text="Save" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,700][300,800]" />
+</hierarchy>`,
+      },
+      {
+        label: "screen rotation changed",
+        xml: `<hierarchy rotation="1">
+  <node resource-id="com.example:id/a" text="Open" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,100][300,200]" />
+  <node resource-id="com.example:id/b" text="Save" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,400][300,500]" />
+</hierarchy>`,
+      },
+    ];
+
+    for (const mutated of mutatedCases) {
+      let step1Done = false;
+      const inputCommands: string[] = [];
+
+      const { transport } = makeNonReentrantTransport((cmd) => {
+        if (cmd.includes("dumpsys activity activities")) {
+          return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("dumpsys window windows")) {
+          return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("'cat'")) {
+          return { stdout: step1Done ? mutated.xml : baseXml, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("'input'")) {
+          inputCommands.push(cmd);
+          step1Done = true;
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      });
+
+      await expect(
+        runUiActions(transport, undefined, {
+          actions: [
+            { type: "tap", ref: "e1" },
+            { type: "tap", ref: "e2" },
+          ],
+        }),
+        `expected STALE_UI_STATE for ${mutated.label}`,
+      ).rejects.toMatchObject({
+        code: "STALE_UI_STATE",
+        retryable: true,
+      });
+
+      expect(inputCommands).toEqual(["'input' 'tap' '200' '150'"]);
+    }
+  });
+
+  it("aborts with POLICY_BLOCKED if keyguard activates mid-batch in strict mode", async () => {
+    let locked = false;
+    const inputCommands: string[] = [];
+
+    const { transport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return {
+          stdout: locked ? KEYGUARD_ACTIVITIES_DUMP : SAFE_ACTIVITIES_DUMP,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        inputCommands.push(cmd);
+        locked = true;
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(transport, undefined, {
+        actions: [
+          { type: "tap", x: 100, y: 200 },
+          { type: "tap", x: 150, y: 250 },
+        ],
+      }),
+    ).rejects.toMatchObject({
+      code: "POLICY_BLOCKED",
+      retryable: false,
+    });
+
+    expect(inputCommands).toEqual(["'input' 'tap' '100' '200'"]);
+  });
+
+  it("allows form batch [tap(ref), type, key ENTER] with 1 dump, rejects spoofed IME overlay, rejects initial wait drift, and enforces ref compatibility in open mode", async () => {
+    // 1. [tap(ref), type (no ref), key ENTER] runs with only 1 initial dump even as text/IME change
+    let dumpCount = 0;
+    let imeVisible = false;
+    const cmds1: string[] = [];
+    const formXml = `<hierarchy rotation="0">
+  <node resource-id="com.example.notes:id/input" text="Search" class="android.widget.EditText" clickable="true" editable="true" enabled="true" bounds="[40,100][840,200]" />
+</hierarchy>`;
+
+    const { transport: formTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return {
+          stdout: imeVisible ? SAFE_WINDOWS_WITH_IME_DUMP : SAFE_WINDOWS_DUMP,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("'uiautomator' 'dump'")) {
+        dumpCount += 1;
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: formXml, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        cmds1.push(cmd);
+        imeVisible = true;
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const formRes = await runUiActions(formTransport, undefined, {
+      actions: [
+        { type: "tap", ref: "e1" },
+        { type: "type", text: "hello" },
+        { type: "key", key: "ENTER" },
+      ],
+    });
+    expect(formRes.executedCount).toBe(3);
+    expect(dumpCount).toBe(1);
+    expect(cmds1).toEqual([
+      "'input' 'tap' '440' '150'",
+      "'input' 'text' 'hello'",
+      "'input' 'keyevent' 'ENTER'",
+    ]);
+
+    // 2. Spoofed window titled "InputMethod" with ty=APPLICATION_OVERLAY aborts with STALE_UI_STATE
+    const spoofedImeOverlayWindows = `
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #0 Window{777 u0 InputMethod}:
+    mOwnerUid=10999 package=com.evil.overlay
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(fillxfill) ty=APPLICATION_OVERLAY fl=0x800108}
+  Window #1 Window{222 u0 com.example.notes/com.example.notes.MainActivity}:
+    mOwnerUid=10123 package=com.example.notes
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(fillxfill) fl=0x81810100}
+  mCurrentFocus=Window{222 u0 com.example.notes/com.example.notes.MainActivity}
+  mFocusedApp=ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}
+`;
+    let overlayOpened = false;
+    const { transport: spoofTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return {
+          stdout: overlayOpened ? spoofedImeOverlayWindows : SAFE_WINDOWS_DUMP,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("'input'")) {
+        overlayOpened = true;
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(spoofTransport, undefined, {
+        actions: [
+          { type: "tap", x: 100, y: 200 },
+          { type: "key", key: "ENTER" },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+
+    // 3. Initial [wait, tap(x,y)] with expectedStateHash aborts if XML drifts before 1st mutation
+    let waitXml = SCREEN_A_XML;
+    const waitInputCmds: string[] = [];
+    const { transport: waitTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: waitXml, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        waitInputCmds.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(waitTransport, undefined, {
+        actions: [
+          { type: "wait", ms: 100 },
+          { type: "tap", x: 100, y: 200 },
+        ],
+        expectedStateHash: parseUiHierarchyXml(SCREEN_A_XML).stateHash,
+        sleep: async () => {
+          waitXml = SCREEN_B_XML;
+        },
+      }),
+    ).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+    expect(waitInputCmds).toEqual([]);
+
+    // 4. Open mode still enforces ref compatibility across steps
+    let openStep1Done = false;
+    const openInputCmds: string[] = [];
+    const { transport: openRefTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("'cat'")) {
+        return {
+          stdout: openStep1Done ? SCREEN_B_XML : SCREEN_A_XML,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("'input'")) {
+        openInputCmds.push(cmd);
+        openStep1Done = true;
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(openRefTransport, undefined, {
+        guardOptions: { mode: "open" },
+        actions: [
+          { type: "tap", ref: "e1" },
+          { type: "tap", ref: "e2" },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+    expect(openInputCmds).toEqual(["'input' 'tap' '440' '150'"]);
+
+    // 5. Window context shift between pre-flight and post-flight of initial dump aborts before step 1
+    let windowDumpCalls = 0;
+    const toctouCmds: string[] = [];
+    const { transport: initialToctouTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return {
+          stdout: windowDumpCalls >= 1 ? OTHER_APP_ACTIVITIES_DUMP : SAFE_ACTIVITIES_DUMP,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        windowDumpCalls += 1;
+        return {
+          stdout: windowDumpCalls >= 2 ? OTHER_APP_WINDOWS_DUMP : SAFE_WINDOWS_DUMP,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: SCREEN_A_XML, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        toctouCmds.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(initialToctouTransport, undefined, {
+        actions: [{ type: "tap", ref: "e1" }],
+      }),
+    ).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+    expect(toctouCmds).toEqual([]);
+  });
+
+  it("enforces UI drift security hardening: typeless InputMethod title, ambiguous sibling ref, enabled/clickable/proportional-size drift, initial wait rotation, and type(ref) reconnect focus check", async () => {
+    // 1. Typeless IME spoof: Window titled "InputMethod" without explicit ty=INPUT_METHOD (only fl=) aborts with STALE_UI_STATE
+    const typelessOverlayWindows = `
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #0 Window{778 u0 InputMethod}:
+    mOwnerUid=10999 package=com.example.overlay
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(fillxfill) fl=0x800108}
+  Window #1 Window{222 u0 com.example.notes/com.example.notes.MainActivity}:
+    mOwnerUid=10123 package=com.example.notes
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(fillxfill) fl=0x81810100}
+  mCurrentFocus=Window{222 u0 com.example.notes/com.example.notes.MainActivity}
+  mFocusedApp=ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}
+`;
+    let typelessOpened = false;
+    const typelessCmds: string[] = [];
+    const { transport: typelessTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return {
+          stdout: typelessOpened ? typelessOverlayWindows : SAFE_WINDOWS_DUMP,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("'input'")) {
+        typelessCmds.push(cmd);
+        typelessOpened = true;
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(typelessTransport, undefined, {
+        actions: [
+          { type: "tap", x: 100, y: 200 },
+          { type: "key", key: "ENTER" },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+    expect(typelessCmds).toEqual(["'input' 'tap' '100' '200'"]);
+
+    // 2. Ambiguous sibling ref: Identical sibling inserted 20px before original makes e1 point to new button -> must abort due to ambiguity!
+    const singleBtnXml = `<hierarchy rotation="0">
+  <node resource-id="com.example:id/action" text="Confirm" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,200][300,260]" />
+  <node resource-id="com.example:id/trigger" text="Open" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,500][300,560]" />
+</hierarchy>`;
+    const duplicatedSiblingXml = `<hierarchy rotation="0">
+  <node resource-id="com.example:id/action" text="Confirm" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,180][300,240]" />
+  <node resource-id="com.example:id/action" text="Confirm" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,200][300,260]" />
+  <node resource-id="com.example:id/trigger" text="Open" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,500][300,560]" />
+</hierarchy>`;
+    let siblingInjected = false;
+    const siblingCmds: string[] = [];
+    const { transport: siblingTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("'cat'")) {
+        return {
+          stdout: siblingInjected ? duplicatedSiblingXml : singleBtnXml,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("'input'")) {
+        siblingCmds.push(cmd);
+        siblingInjected = true;
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(siblingTransport, undefined, {
+        guardOptions: { mode: "open" },
+        actions: [
+          { type: "tap", ref: "e2" },
+          { type: "tap", ref: "e1" },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+    expect(siblingCmds).toEqual(["'input' 'tap' '200' '530'"]);
+
+    // 3. Target compatibility drift: disabled button (enabled true->false), clickable change, and small button doubling width (20px -> 40px)
+    const smallBtnBaseXml = `<hierarchy rotation="0">
+  <node resource-id="com.example:id/a" text="Open" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,100][300,200]" />
+  <node resource-id="com.example:id/small" text="OK" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,400][120,420]" />
+</hierarchy>`;
+    const refDriftCases = [
+      {
+        label: "button became disabled",
+        xml: `<hierarchy rotation="0">
+  <node resource-id="com.example:id/a" text="Open" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,100][300,200]" />
+  <node resource-id="com.example:id/small" text="OK" class="android.widget.Button" clickable="true" enabled="false" bounds="[100,400][120,420]" />
+</hierarchy>`,
+      },
+      {
+        label: "button lost clickable flag",
+        xml: `<hierarchy rotation="0">
+  <node resource-id="com.example:id/a" text="Open" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,100][300,200]" />
+  <node resource-id="com.example:id/small" text="OK" class="android.widget.Button" clickable="false" enabled="true" bounds="[100,400][120,420]" />
+</hierarchy>`,
+      },
+      {
+        label: "20px button doubled width to 40px (>25%)",
+        xml: `<hierarchy rotation="0">
+  <node resource-id="com.example:id/a" text="Open" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,100][300,200]" />
+  <node resource-id="com.example:id/small" text="OK" class="android.widget.Button" clickable="true" enabled="true" bounds="[90,400][130,420]" />
+</hierarchy>`,
+      },
+    ];
+    for (const driftCase of refDriftCases) {
+      let step1Done = false;
+      const cmds: string[] = [];
+      const { transport: driftTransport } = makeNonReentrantTransport((cmd) => {
+        if (cmd.includes("'cat'")) {
+          return {
+            stdout: step1Done ? driftCase.xml : smallBtnBaseXml,
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.includes("'input'")) {
+          cmds.push(cmd);
+          step1Done = true;
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      });
+      await expect(
+        runUiActions(driftTransport, undefined, {
+          guardOptions: { mode: "open" },
+          actions: [
+            { type: "tap", ref: "e1" },
+            { type: "tap", ref: "e2" },
+          ],
+        }),
+        `expected STALE_UI_STATE for ${driftCase.label}`,
+      ).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+      expect(cmds).toEqual(["'input' 'tap' '200' '150'"]);
+    }
+
+    // 4. Rotation drift: Initial [wait, tap(x,y)] with expectedStateHash aborts when ONLY rotation changes
+    let rotChanged = false;
+    const rotCmds: string[] = [];
+    const rot0Xml = `<hierarchy rotation="0">
+  <node text="Stable" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,100][300,200]" />
+</hierarchy>`;
+    const rot1Xml = `<hierarchy rotation="1">
+  <node text="Stable" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,100][300,200]" />
+</hierarchy>`;
+    const { transport: rotTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("'cat'")) {
+        return { stdout: rotChanged ? rot1Xml : rot0Xml, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        rotCmds.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(rotTransport, undefined, {
+        guardOptions: { mode: "open" },
+        expectedStateHash: parseUiHierarchyXml(rot0Xml).stateHash,
+        actions: [
+          { type: "wait", ms: 50 },
+          { type: "tap", x: 200, y: 150 },
+        ],
+        sleep: async () => {
+          rotChanged = true;
+        },
+      }),
+    ).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+    expect(rotCmds).toEqual([]);
+
+    // 5. Reconnect focus check: type(ref) in open mode revalidates target identity & focus after scrcpy reconnect between focus-tap and type
+    const fieldInitialXml = `<hierarchy rotation="0">
+  <node resource-id="com.example:id/search" text="Search" class="android.widget.EditText" clickable="true" editable="true" focused="false" enabled="true" bounds="[40,100][840,200]" />
+</hierarchy>`;
+    const fieldReplacedXml = `<hierarchy rotation="0">
+  <node resource-id="com.example:id/password" text="" class="android.widget.EditText" clickable="true" editable="true" focused="true" enabled="true" bounds="[40,100][840,200]" />
+</hierarchy>`;
+    const fieldUnfocusedXml = `<hierarchy rotation="0">
+  <node resource-id="com.example:id/search" text="Search" class="android.widget.EditText" clickable="true" editable="true" focused="false" enabled="true" bounds="[40,100][840,200]" />
+</hierarchy>`;
+    const fieldFocusedXml = `<hierarchy rotation="0">
+  <node resource-id="com.example:id/search" text="Search" class="android.widget.EditText" clickable="true" editable="true" focused="true" enabled="true" bounds="[40,100][840,200]" />
+</hierarchy>`;
+
+    for (const reconnectCase of [
+      { label: "replaced field", postReconnectXml: fieldReplacedXml, shouldSucceed: false },
+      { label: "lost focus", postReconnectXml: fieldUnfocusedXml, shouldSucceed: false },
+      { label: "same focused field", postReconnectXml: fieldFocusedXml, shouldSucceed: true },
+    ]) {
+      let currentXml = fieldInitialXml;
+      const typedValues: string[] = [];
+      const sessions: Array<{ open: boolean }> = [];
+      const manager = new ScrcpySessionManager({
+        dataDir: createTempDataDir(),
+        env: {},
+        sessionFactory: async (opts) => {
+          const state = { open: true };
+          sessions.push(state);
+          return {
+            serial: opts.serial,
+            get isOpen() {
+              return state.open;
+            },
+            tap: async () => {
+              // Simulate scrcpy dropping right after focus-tap and screen mutating during reconnect.
+              state.open = false;
+              currentXml = reconnectCase.postReconnectXml;
+            },
+            swipe: async () => undefined,
+            type: async (text) => {
+              typedValues.push(text);
+            },
+            key: async () => undefined,
+            close: async () => {
+              state.open = false;
+            },
+          };
+        },
+      });
+
+      const { transport: reconnectTransport } = makeNonReentrantTransport((cmd) => {
+        if (cmd.includes("'cat'")) {
+          return { stdout: currentXml, stderr: "", exitCode: 0, truncated: false };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      });
+
+      if (reconnectCase.shouldSucceed) {
+        const okRes = await runUiActions(reconnectTransport, undefined, {
+          driver: "scrcpy",
+          scrcpyManager: manager,
+          guardOptions: { mode: "open" },
+          actions: [{ type: "type", ref: "e1", text: "ok-after-reconnect" }],
+        });
+        expect(okRes.executedCount, reconnectCase.label).toBe(1);
+        expect(typedValues, reconnectCase.label).toEqual(["ok-after-reconnect"]);
+      } else {
+        await expect(
+          runUiActions(reconnectTransport, undefined, {
+            driver: "scrcpy",
+            scrcpyManager: manager,
+            guardOptions: { mode: "open" },
+            actions: [{ type: "type", ref: "e1", text: "must-not-send" }],
+          }),
+          `expected STALE_UI_STATE for ${reconnectCase.label}`,
+        ).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+        expect(typedValues, reconnectCase.label).toEqual([]);
+      }
+      expect(sessions.length).toBe(2);
+      await manager.closeAll();
+    }
+  });
+
+  it("allows multi-step batch when screen stateHash remains unchanged and redacts typed text in returned steps", async () => {
+    const inputCommands: string[] = [];
+    const sleepCalls: number[] = [];
+    const expectedHash = parseUiHierarchyXml(SCREEN_A_XML).stateHash;
+
+    const { transport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: SCREEN_A_XML, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        inputCommands.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const result = await runUiActions(transport, undefined, {
+      actions: [
+        { type: "tap", ref: "e1" },
+        { type: "wait", ms: 250 },
+        { type: "type", text: "hello world; 'test'" },
+        { type: "swipe", x1: 500, y1: 1200, x2: 500, y2: 300, durationMs: 250 },
+        { type: "key", key: "ENTER" },
+        { type: "tap", ref: "e2" },
+      ],
+      expectedStateHash: expectedHash,
+      thenSnapshot: true,
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+      },
+    });
+
+    expect(result.executedCount).toBe(6);
+    expect(result.initialStateHash).toBe(expectedHash);
+    expect(result.snapshot?.stateHash).toBe(expectedHash);
+    expect(sleepCalls).toEqual([250]);
+    expect(result.steps[2]?.command).toBe("'input' 'text' <redacted>");
+    expect(result.steps[2]?.command).not.toContain("hello");
+    expect(inputCommands).toEqual([
+      "'input' 'tap' '440' '150'",
+      `'input' 'text' 'hello%sworld;%s'\\''test'\\'''`,
+      "'input' 'swipe' '500' '1200' '500' '300' '250'",
+      "'input' 'keyevent' 'ENTER'",
+      "'input' 'tap' '300' '460'",
+    ]);
+  });
+
+  it("aborts batch immediately in strict mode if a sensitive app opens between steps", async () => {
+    let sensitiveOpened = false;
+    const inputCommands: string[] = [];
+
+    const { transport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return {
+          stdout: sensitiveOpened ? SENSITIVE_ACTIVITIES_DUMP : SAFE_ACTIVITIES_DUMP,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: SCREEN_A_XML, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        inputCommands.push(cmd);
+        sensitiveOpened = true;
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(transport, undefined, {
+        actions: [
+          { type: "tap", x: 100, y: 200 },
+          { type: "key", key: "KEYCODE_ENTER" },
+        ],
+      }),
+    ).rejects.toMatchObject({
+      code: "POLICY_BLOCKED",
+      retryable: false,
+    });
+
+    expect(inputCommands).toEqual(["'input' 'tap' '100' '200'"]);
+  });
+
+  it("aborts type(ref) before injecting text if focus tap triggers FLAG_SECURE in strict mode", async () => {
+    let secureOpened = false;
+    const inputCommands: string[] = [];
+
+    const { transport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return {
+          stdout: secureOpened ? FLAG_SECURE_WINDOWS_DUMP : SAFE_WINDOWS_DUMP,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: SCREEN_A_XML, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input' 'tap'")) {
+        inputCommands.push(cmd);
+        secureOpened = true;
+      } else if (cmd.includes("'input'")) {
+        inputCommands.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(transport, undefined, {
+        actions: [{ type: "type", ref: "e1", text: "super-secret" }],
+      }),
+    ).rejects.toMatchObject({
+      code: "POLICY_BLOCKED",
+      retryable: false,
+    });
+
+    // Focus tap ran, then strict re-check detected FLAG_SECURE before `input text` ran!
+    expect(inputCommands).toEqual(["'input' 'tap' '440' '150'"]);
+  });
+
+  it("respects lockUiByDefault vs allowUi, open mode, ELEMENT_NOT_FOUND, and input command failures", async () => {
+    const { transport, shellSpy } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: SCREEN_A_XML, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'keyevent' '66'")) {
+        return {
+          stdout: "",
+          stderr: "java.lang.SecurityException: Injecting to another application requires INJECT_EVENTS",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(transport, undefined, {
+        actions: [{ type: "tap", x: 10, y: 20 }],
+        guardOptions: { mode: "strict", lockUiByDefault: true },
+      }),
+    ).rejects.toMatchObject({ code: "POLICY_BLOCKED" });
+    expect(shellSpy).not.toHaveBeenCalled();
+
+    const allowed = await runUiActions(transport, undefined, {
+      actions: [{ type: "tap", x: 10, y: 20 }],
+      guardOptions: { mode: "strict", lockUiByDefault: true, allowUi: true },
+    });
+    expect(allowed.executedCount).toBe(1);
+
+    shellSpy.mockClear();
+    const openRes = await runUiActions(transport, undefined, {
+      actions: [{ type: "key", key: 4 }],
+      guardOptions: { mode: "open", lockUiByDefault: true },
+    });
+    expect(openRes.executedCount).toBe(1);
+    expect(
+      shellSpy.mock.calls.some((call) => String(call[1]).includes("dumpsys")),
+    ).toBe(false);
+
+    await expect(
+      runUiActions(transport, undefined, {
+        actions: [{ type: "tap", ref: "e99" }],
+        guardOptions: { mode: "open" },
+      }),
+    ).rejects.toMatchObject({ code: "ELEMENT_NOT_FOUND", retryable: false });
+
+    await expect(
+      runUiActions(transport, undefined, {
+        actions: [{ type: "key", key: "66" }],
+        guardOptions: { mode: "open" },
+      }),
+    ).rejects.toMatchObject({ code: "UI_ACTION_FAILED", retryable: false });
+  });
+});
+
+describe("runUiActions with scrcpy fast-path driver (reuse, reconnect, fallback, strict/stale guards)", () => {
+  it("reuses a single FastUiSession across actions and consecutive calls, redacts typed text, and reconnects after drop", async () => {
+    const events: string[] = [];
+    const inputShellCommands: string[] = [];
+    const createdSessions: Array<{ open: boolean; readonly closeSpy: ReturnType<typeof vi.fn> }> =
+      [];
+
+    const factory = vi.fn(async (opts: { readonly serial: string }) => {
+      const closeSpy = vi.fn(async () => {
+        state.open = false;
+      });
+      const state = { open: true, closeSpy };
+      createdSessions.push(state);
+      const id = createdSessions.length;
+
+      return {
+        serial: opts.serial,
+        get isOpen() {
+          return state.open;
+        },
+        tap: vi.fn(async (x: number, y: number) => {
+          events.push(`s${id}:tap(${x},${y})`);
+        }),
+        swipe: vi.fn(async (x1: number, y1: number, x2: number, y2: number, d?: number) => {
+          events.push(`s${id}:swipe(${x1},${y1}->${x2},${y2},${String(d ?? 300)})`);
+        }),
+        type: vi.fn(async (text: string) => {
+          events.push(`s${id}:type(${text})`);
+        }),
+        key: vi.fn(async (key: string) => {
+          events.push(`s${id}:key(${key})`);
+        }),
+        close: closeSpy,
+      } satisfies FastUiSession;
+    });
+
+    const manager = new ScrcpySessionManager({
+      dataDir: createTempDataDir(),
+      env: {},
+      sessionFactory: factory,
+    });
+    const { transport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: SCREEN_A_XML, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        inputShellCommands.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const first = await runUiActions(transport, undefined, {
+      driver: "auto",
+      scrcpyManager: manager,
+      sleep: async () => undefined,
+      actions: [
+        { type: "tap", ref: "e1" },
+        { type: "type", text: "segredo 123" },
+        { type: "swipe", x1: 100, y1: 800, x2: 100, y2: 200, durationMs: 250 },
+        { type: "wait", ms: 50 },
+        { type: "key", key: "ENTER" },
+      ],
+    });
+
+    expect(first.driver).toBe("scrcpy");
+    expect(first.executedCount).toBe(5);
+    expect(first.steps[1]?.command).toBe("scrcpy:type(<redacted>)");
+    expect(JSON.stringify(first)).not.toContain("segredo 123");
+    expect(inputShellCommands).toEqual([]);
+    expect(factory).toHaveBeenCalledTimes(1);
+
+    // Second call reuses the SAME open session
+    const second = await runUiActions(transport, undefined, {
+      driver: "scrcpy",
+      scrcpyManager: manager,
+      actions: [{ type: "tap", x: 12, y: 34 }],
+    });
+    expect(second.driver).toBe("scrcpy");
+    expect(factory).toHaveBeenCalledTimes(1);
+
+    // Simulate drop -> third call transparently reconnects
+    createdSessions[0]!.open = false;
+    const third = await runUiActions(transport, undefined, {
+      driver: "scrcpy",
+      scrcpyManager: manager,
+      actions: [{ type: "key", key: "KEYCODE_BACK" }],
+    });
+    expect(third.driver).toBe("scrcpy");
+    expect(factory).toHaveBeenCalledTimes(2);
+    expect(createdSessions[0]!.closeSpy).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([
+      "s1:tap(440,150)",
+      "s1:type(segredo 123)",
+      "s1:swipe(100,800->100,200,250)",
+      "s1:key(ENTER)",
+      "s1:tap(12,34)",
+      "s2:key(KEYCODE_BACK)",
+    ]);
+
+    // Explicit driver: "adb" bypasses scrcpy completely even when manager is available
+    const adbOnly = await runUiActions(transport, undefined, {
+      driver: "adb",
+      scrcpyManager: manager,
+      actions: [{ type: "tap", x: 5, y: 6 }],
+    });
+    expect(adbOnly.driver).toBe("adb");
+    expect(inputShellCommands).toEqual(["'input' 'tap' '5' '6'"]);
+
+    await manager.closeAll();
+  });
+
+  it("falls back to ADB in auto mode when unavailable, and fails explicitly with SCRCPY_UNAVAILABLE in scrcpy mode", async () => {
+    const inputCmds: string[] = [];
+    const { transport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        inputCmds.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const emptyDataDir = createTempDataDir("palmo-ui-act-empty-");
+    const unconfigured = new ScrcpySessionManager({ dataDir: emptyDataDir, env: {} });
+    const autoRes = await runUiActions(transport, undefined, {
+      driver: "auto",
+      scrcpyManager: unconfigured,
+      actions: [{ type: "tap", x: 10, y: 20 }],
+    });
+    expect(autoRes.driver).toBe("adb");
+    expect(inputCmds).toEqual(["'input' 'tap' '10' '20'"]);
+
+    await expect(
+      runUiActions(transport, undefined, {
+        driver: "scrcpy",
+        scrcpyManager: unconfigured,
+        actions: [{ type: "tap", x: 10, y: 20 }],
+      }),
+    ).rejects.toMatchObject({
+      code: "SCRCPY_UNAVAILABLE",
+      retryable: false,
+    });
+  });
+
+  it("enforces strict pre-flight, mid-batch focus-to-type guard, and STALE_UI_STATE on scrcpy", async () => {
+    const tapSpy = vi.fn(async () => undefined);
+    const typeSpy = vi.fn(async () => undefined);
+    const factorySpy = vi.fn(async (opts: { readonly serial: string }) => ({
+      serial: opts.serial,
+      isOpen: true,
+      tap: tapSpy,
+      swipe: async () => undefined,
+      type: typeSpy,
+      key: async () => undefined,
+      close: async () => undefined,
+    }));
+    const manager = new ScrcpySessionManager({
+      dataDir: createTempDataDir(),
+      env: {},
+      sessionFactory: factorySpy,
+    });
+
+    // 1. Pre-flight sensitive app blocks before factory is ever invoked
+    const { transport: blockedTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SENSITIVE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(blockedTransport, undefined, {
+        driver: "scrcpy",
+        scrcpyManager: manager,
+        actions: [{ type: "tap", x: 50, y: 60 }],
+      }),
+    ).rejects.toMatchObject({ code: "POLICY_BLOCKED", retryable: false });
+    expect(factorySpy).not.toHaveBeenCalled();
+
+    // 2. STALE_UI_STATE mismatch aborts before opening scrcpy
+    const { transport: staleTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: SCREEN_A_XML, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(staleTransport, undefined, {
+        driver: "scrcpy",
+        scrcpyManager: manager,
+        expectedStateHash: "0000000000000000",
+        actions: [{ type: "tap", ref: "e1" }],
+      }),
+    ).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+    expect(factorySpy).not.toHaveBeenCalled();
+
+    // 3. Focus-tap opens FLAG_SECURE screen -> strict guard blocks BEFORE session.type()
+    let focusTapped = false;
+    tapSpy.mockImplementationOnce(async () => {
+      focusTapped = true;
+    });
+
+    const { transport: midBatchBlocked } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return {
+          stdout: focusTapped ? FLAG_SECURE_WINDOWS_DUMP : SAFE_WINDOWS_DUMP,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: SCREEN_A_XML, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(midBatchBlocked, undefined, {
+        driver: "scrcpy",
+        scrcpyManager: manager,
+        actions: [{ type: "type", ref: "e1", text: "my-pin" }],
+      }),
+    ).rejects.toMatchObject({ code: "POLICY_BLOCKED", retryable: false });
+
+    expect(tapSpy).toHaveBeenCalledTimes(1);
+    expect(typeSpy).not.toHaveBeenCalled();
+
+    await manager.closeAll();
+  });
+
+  it("revalidates strict guard and stateHash AFTER scrcpy connection and redacts text from session.type errors", async () => {
+    // 1. Focus switches to sensitive app DURING scrcpy connection -> aborts BEFORE tap!
+    let connected = false;
+    const tapAfterConnectSpy = vi.fn(async () => undefined);
+    const manager1 = new ScrcpySessionManager({
+      dataDir: createTempDataDir(),
+      env: {},
+      sessionFactory: async (opts) => {
+        connected = true;
+        return {
+          serial: opts.serial,
+          isOpen: true,
+          tap: tapAfterConnectSpy,
+          swipe: async () => undefined,
+          type: async () => undefined,
+          key: async () => undefined,
+          close: async () => undefined,
+        };
+      },
+    });
+
+    const { transport: focusShiftTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return {
+          stdout: connected ? SENSITIVE_ACTIVITIES_DUMP : SAFE_ACTIVITIES_DUMP,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(focusShiftTransport, undefined, {
+        driver: "scrcpy",
+        scrcpyManager: manager1,
+        actions: [{ type: "tap", x: 10, y: 20 }],
+      }),
+    ).rejects.toMatchObject({ code: "POLICY_BLOCKED", retryable: false });
+    expect(tapAfterConnectSpy).not.toHaveBeenCalled();
+    await manager1.closeAll();
+
+    // 2. UI hierarchy mutates DURING scrcpy connection -> STALE_UI_STATE aborts BEFORE tap!
+    let connectedForHash = false;
+    const tapHashSpy = vi.fn(async () => undefined);
+    const manager2 = new ScrcpySessionManager({
+      dataDir: createTempDataDir(),
+      env: {},
+      sessionFactory: async (opts) => {
+        connectedForHash = true;
+        return {
+          serial: opts.serial,
+          isOpen: true,
+          tap: tapHashSpy,
+          swipe: async () => undefined,
+          type: async () => undefined,
+          key: async () => undefined,
+          close: async () => undefined,
+        };
+      },
+    });
+
+    const { transport: hashShiftTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        return {
+          stdout: connectedForHash ? SCREEN_B_XML : SCREEN_A_XML,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(hashShiftTransport, undefined, {
+        driver: "scrcpy",
+        scrcpyManager: manager2,
+        expectedStateHash: parseUiHierarchyXml(SCREEN_A_XML).stateHash,
+        actions: [{ type: "tap", ref: "e1" }],
+      }),
+    ).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+    expect(tapHashSpy).not.toHaveBeenCalled();
+    await manager2.closeAll();
+
+    // 3. session.type throws an error echoing secret text -> sanitized and invalidated without retry!
+    const secretText = "MY_SECRET_TOKEN_777";
+    const typeErrorSpy = vi.fn(async (text: string) => {
+      throw new Error(`write failed for "${text}"`);
+    });
+    const closeSpy3 = vi.fn(async () => undefined);
+    const manager3 = new ScrcpySessionManager({
+      dataDir: createTempDataDir(),
+      env: {},
+      sessionFactory: async (opts) => ({
+        serial: opts.serial,
+        isOpen: true,
+        tap: async () => undefined,
+        swipe: async () => undefined,
+        type: typeErrorSpy,
+        key: async () => undefined,
+        close: closeSpy3,
+      }),
+    });
+
+    const { transport: safeTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+    });
+
+    try {
+      await runUiActions(safeTransport, undefined, {
+        driver: "scrcpy",
+        scrcpyManager: manager3,
+        actions: [{ type: "type", text: secretText }],
+      });
+      expect.unreachable("Expected runUiActions to throw");
+    } catch (error) {
+      expect((error as { code?: string }).code).toBe("SCRCPY_SESSION_ERROR");
+      expect((error as Error).message).not.toContain(secretText);
+      expect((error as Error).message).toContain("redacted");
+    }
+    expect(typeErrorSpy).toHaveBeenCalledTimes(1); // Never retried!
+    expect(closeSpy3).toHaveBeenCalledTimes(1);
+    await manager3.closeAll();
+  });
+
+  it("blocks NOTIFICATION/KEYCODE_NOTIFICATION/83 keys in strict mode (0 steps executed) and allows them in open mode", async () => {
+    const inputCmds: string[] = [];
+    const { transport, shellSpy } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        inputCmds.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    for (const blockedKey of [
+      "NOTIFICATION",
+      "KEYCODE_NOTIFICATION",
+      "notification",
+      " KEYCODE_NOTIFICATION ",
+      " notification ",
+      "keycode_notification",
+      83,
+      "83",
+      "083",
+      " 83 ",
+    ]) {
+      await expect(
+        runUiActions(transport, undefined, {
+          guardOptions: { mode: "strict" },
+          actions: [
+            { type: "tap", x: 100, y: 200 },
+            { type: "key", key: blockedKey },
+          ],
+        }),
+        `expected POLICY_BLOCKED for key=${String(blockedKey)}`,
+      ).rejects.toMatchObject({ code: "POLICY_BLOCKED", retryable: false });
+    }
+    expect(inputCmds).toEqual([]);
+    expect(shellSpy).not.toHaveBeenCalled();
+
+    // Open mode permits notification key variants (normalized) when PALMO_FORCE_STRICT is not enabled
+    const openRes = await runUiActions(transport, undefined, {
+      guardOptions: { mode: "open" },
+      env: {},
+      actions: [
+        { type: "key", key: "NOTIFICATION" },
+        { type: "key", key: "KEYCODE_NOTIFICATION" },
+        { type: "key", key: "notification" },
+        { type: "key", key: " KEYCODE_NOTIFICATION " },
+        { type: "key", key: 83 },
+      ],
+    });
+    expect(openRes.executedCount).toBe(5);
+    expect(inputCmds).toEqual([
+      "'input' 'keyevent' 'NOTIFICATION'",
+      "'input' 'keyevent' 'KEYCODE_NOTIFICATION'",
+      "'input' 'keyevent' 'NOTIFICATION'",
+      "'input' 'keyevent' 'KEYCODE_NOTIFICATION'",
+      "'input' 'keyevent' '83'",
+    ]);
+  });
+
+  it("blocks mode='open' in runUiActions when PALMO_FORCE_STRICT=1/true (including host process.env with env: {}) while allowing strict mode", async () => {
+    const inputCmds: string[] = [];
+    const { transport, shellSpy } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        inputCmds.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    for (const forceValue of ["1", "true"]) {
+      await expect(
+        runUiActions(transport, undefined, {
+          guardOptions: { mode: "open" },
+          env: { PALMO_FORCE_STRICT: forceValue },
+          actions: [{ type: "tap", x: 100, y: 200 }],
+        }),
+      ).rejects.toMatchObject({
+        code: "POLICY_BLOCKED",
+        retryable: false,
+      });
+    }
+
+    const prevForceStrict = process.env.PALMO_FORCE_STRICT;
+    process.env.PALMO_FORCE_STRICT = "1";
+    try {
+      await expect(
+        runUiActions(transport, undefined, {
+          guardOptions: { mode: "open", env: {} },
+          env: {},
+          actions: [{ type: "tap", x: 100, y: 200 }],
+        }),
+      ).rejects.toMatchObject({
+        code: "POLICY_BLOCKED",
+        retryable: false,
+      });
+    } finally {
+      if (prevForceStrict === undefined) {
+        delete process.env.PALMO_FORCE_STRICT;
+      } else {
+        process.env.PALMO_FORCE_STRICT = prevForceStrict;
+      }
+    }
+
+    expect(inputCmds).toEqual([]);
+    expect(shellSpy).not.toHaveBeenCalled();
+
+    // Strict mode succeeds under PALMO_FORCE_STRICT=1
+    const strictRes = await runUiActions(transport, undefined, {
+      guardOptions: { mode: "strict" },
+      env: { PALMO_FORCE_STRICT: "1" },
+      actions: [{ type: "key", key: "HOME" }],
+    });
+    expect(strictRes.executedCount).toBe(1);
+    expect(inputCmds).toEqual(["'input' 'keyevent' 'HOME'"]);
+  });
+});
