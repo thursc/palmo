@@ -4,10 +4,12 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type {
-  AdbDeviceSummary,
-  AdbTransport,
-  ShellExecResult,
+import {
+  SerialQueue,
+  type AdbDeviceSummary,
+  type AdbTransport,
+  type ShellExecOptions,
+  type ShellExecResult,
 } from "../../src/core/adb/transport.js";
 import { HistoryStore, undoHistory } from "../../src/core/history/history.js";
 import {
@@ -817,6 +819,334 @@ describe("analyzeStorage & listStorage (read-only metadata)", () => {
       code: "STORAGE_OPERATION_FAILED",
       retryable: false,
     });
+  });
+
+  it("executes probes and read-only scans concurrently with allowConcurrent: true on SerialQueue", async () => {
+    const queue = new SerialQueue();
+    const { transport: baseTransport } = createVirtualStorageTransport({
+      initialNodes: {
+        "/sdcard/Movies": { kind: "dir" },
+        "/sdcard/Movies/clip.mp4": { kind: "file", sizeBytes: 25 * 1024 * 1024 },
+        "/sdcard/Download": { kind: "dir" },
+        "/sdcard/Download/installer.apk": { kind: "file", sizeBytes: 12 * 1024 * 1024 },
+        "/sdcard/.palmo-trash": { kind: "dir" },
+        "/sdcard/.palmo-trash/h1": { kind: "dir" },
+        "/sdcard/.palmo-trash/h1/0_old.bin": { kind: "file", sizeBytes: 2 * 1024 * 1024 },
+      },
+    });
+
+    const recordedOpts: Array<ShellExecOptions | undefined> = [];
+    let activeProbes = 0;
+    let peakProbes = 0;
+    let releaseProbes!: () => void;
+    const allProbesActive = new Promise<void>((resolve) => {
+      releaseProbes = resolve;
+    });
+
+    let activeScans = 0;
+    let peakScans = 0;
+    let releaseScans!: () => void;
+    const allScansActive = new Promise<void>((resolve) => {
+      releaseScans = resolve;
+    });
+
+    const concurrentTransport: AdbTransport = {
+      ...baseTransport,
+      enqueue: (serial, task) => queue.enqueue(serial, task),
+      shell: vi.fn((serial, command, options) => {
+        recordedOpts.push(options);
+        return queue.enqueue(
+          serial,
+          async () => {
+            const cmd = Array.isArray(command) ? command.join(" ") : command;
+            if (cmd.startsWith("if [ -d ") || cmd.startsWith("if [ -L ")) {
+              activeProbes += 1;
+              peakProbes = Math.max(peakProbes, activeProbes);
+              if (activeProbes === 3) {
+                releaseProbes();
+              }
+              await allProbesActive;
+              try {
+                return await baseTransport.shell(serial, command, options);
+              } finally {
+                activeProbes -= 1;
+              }
+            }
+
+            activeScans += 1;
+            peakScans = Math.max(peakScans, activeScans);
+            if (activeScans === 4) {
+              releaseScans();
+            }
+            await allScansActive;
+            try {
+              return await baseTransport.shell(serial, command, options);
+            } finally {
+              activeScans -= 1;
+            }
+          },
+          options?.allowConcurrent === true ? { concurrent: true } : undefined,
+        );
+      }),
+    };
+
+    const result = await analyzeStorage(concurrentTransport, {
+      path: "/sdcard",
+      limit: 10,
+      minSizeMb: 10,
+      timeoutMs: 12_345,
+    });
+
+    expect(peakProbes).toBe(3);
+    expect(peakScans).toBe(4);
+    expect(recordedOpts).toHaveLength(7);
+    for (const opt of recordedOpts) {
+      expect(opt).toEqual({ timeoutMs: 12_345, allowConcurrent: true });
+    }
+    expect(result).toMatchObject({
+      serial: "EMU-STORE",
+      path: "/sdcard",
+      topDirectories: [
+        { path: "/sdcard/Movies", sizeMb: 25 },
+        { path: "/sdcard/Download", sizeMb: 12 },
+      ],
+      largestFiles: [
+        { path: "/sdcard/Movies/clip.mp4", sizeMb: 25 },
+        { path: "/sdcard/Download/installer.apk", sizeMb: 12 },
+      ],
+      cleanupCandidates: {
+        staleApks: [{ path: "/sdcard/Download/installer.apk", sizeMb: 12 }],
+        trashPath: STORAGE_TRASH_ROOT,
+        trashSizeMb: 2,
+      },
+    });
+  });
+
+  it("enforces deterministic probe error priority and aborts before launching scans", async () => {
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly targetPath: string;
+      readonly initialNodes: Readonly<Record<string, VirtualNode>>;
+      readonly failTargetProbe?: boolean;
+      readonly expectedCode: string;
+      readonly expectedMessage: string;
+    }> = [
+      {
+        label: "symlink target",
+        targetPath: "/sdcard/Link",
+        initialNodes: { "/sdcard/Link": { kind: "symlink", target: "/data" } },
+        expectedCode: "POLICY_BLOCKED",
+        expectedMessage: 'Refusing to analyze symlink path "/sdcard/Link".',
+      },
+      {
+        label: "missing target",
+        targetPath: "/sdcard/Missing",
+        initialNodes: {},
+        expectedCode: "STORAGE_NOT_FOUND",
+        expectedMessage: 'Storage path "/sdcard/Missing" does not exist.',
+      },
+      {
+        label: "file (not-dir) target",
+        targetPath: "/sdcard/note.txt",
+        initialNodes: { "/sdcard/note.txt": { kind: "file", sizeBytes: 128 } },
+        expectedCode: "STORAGE_NOT_DIRECTORY",
+        expectedMessage: 'Storage path "/sdcard/note.txt" is not a directory.',
+      },
+      {
+        label: "target probe rejection",
+        targetPath: "/sdcard",
+        initialNodes: {},
+        failTargetProbe: true,
+        expectedCode: "ADB_COMMAND_FAILED",
+        expectedMessage: "target-probe-boom",
+      },
+    ];
+
+    for (const tc of cases) {
+      const isProbeCmd = (c: string): boolean =>
+        c.startsWith("if [ -d ") || c.startsWith("if [ -L ");
+      const { transport, commands } = createVirtualStorageTransport({
+        initialNodes: tc.initialNodes,
+        onShell: (cmd) => {
+          if (isProbeCmd(cmd)) {
+            if (tc.failTargetProbe === true && cmd.includes(`'${tc.targetPath}'`)) {
+              throw new PalmoError({
+                code: "ADB_COMMAND_FAILED",
+                message: "target-probe-boom",
+                retryable: false,
+              });
+            }
+            if (cmd.includes("'/sdcard/Download'")) {
+              throw new PalmoError({
+                code: "ADB_COMMAND_FAILED",
+                message: "download-probe-boom",
+                retryable: false,
+              });
+            }
+            if (cmd.includes("'/sdcard/.palmo-trash'")) {
+              throw new PalmoError({
+                code: "ADB_COMMAND_FAILED",
+                message: "trash-probe-boom",
+                retryable: false,
+              });
+            }
+          }
+          return undefined;
+        },
+      });
+
+      await expect(
+        analyzeStorage(transport, { path: tc.targetPath }),
+        tc.label,
+      ).rejects.toMatchObject({
+        code: tc.expectedCode,
+        message: tc.expectedMessage,
+      });
+
+      const scanCommands = commands.filter((c) => !isProbeCmd(c));
+      expect(scanCommands, `${tc.label} must not launch scans`).toEqual([]);
+    }
+
+    // Valid target dir + both Download and Trash probes failing -> Download error wins, zero scans
+    const isProbeCmd = (c: string): boolean =>
+      c.startsWith("if [ -d ") || c.startsWith("if [ -L ");
+    const { transport: dlFailTransport, commands: dlFailCommands } = createVirtualStorageTransport({
+      initialNodes: {},
+      onShell: (cmd) => {
+        if (isProbeCmd(cmd) && cmd.includes("'/sdcard/Download'")) {
+          throw new PalmoError({
+            code: "ADB_COMMAND_FAILED",
+            message: "download-probe-failed",
+            retryable: false,
+          });
+        }
+        if (isProbeCmd(cmd) && cmd.includes("'/sdcard/.palmo-trash'")) {
+          throw new PalmoError({
+            code: "ADB_COMMAND_FAILED",
+            message: "trash-probe-failed",
+            retryable: false,
+          });
+        }
+        return undefined;
+      },
+    });
+    await expect(analyzeStorage(dlFailTransport, { path: "/sdcard" })).rejects.toMatchObject({
+      code: "ADB_COMMAND_FAILED",
+      message: "download-probe-failed",
+    });
+    expect(dlFailCommands.filter((c) => !isProbeCmd(c))).toEqual([]);
+  });
+
+  it("enforces deterministic scan error priority (du -> find -> apk -> trashDu)", async () => {
+    const baseNodes: Readonly<Record<string, VirtualNode>> = {
+      "/sdcard/Download": { kind: "dir" },
+      "/sdcard/.palmo-trash": { kind: "dir" },
+    };
+
+    const failSet = async (failures: {
+      readonly du?: boolean;
+      readonly find?: boolean;
+      readonly apk?: boolean;
+      readonly trashDu?: boolean;
+    }): Promise<void> => {
+      const { transport } = createVirtualStorageTransport({
+        initialNodes: baseNodes,
+        onShell: (cmd) => {
+          if (failures.du === true && cmd.startsWith("'du' '-k' '-H' '-d' '1'")) {
+            return { stdout: "", stderr: "du-failed\n", exitCode: 1, truncated: false };
+          }
+          if (
+            failures.find === true &&
+            cmd.startsWith("'find' '-H' '/sdcard'") &&
+            !cmd.includes("*.apk")
+          ) {
+            throw new PalmoError({
+              code: "ADB_COMMAND_FAILED",
+              message: "find-failed",
+              retryable: false,
+            });
+          }
+          if (failures.apk === true && cmd.includes("'*.apk'")) {
+            throw new PalmoError({
+              code: "ADB_COMMAND_FAILED",
+              message: "apk-failed",
+              retryable: false,
+            });
+          }
+          if (failures.trashDu === true && cmd.startsWith("'du' '-k' '-s'")) {
+            throw new PalmoError({
+              code: "ADB_COMMAND_FAILED",
+              message: "trash-du-failed",
+              retryable: false,
+            });
+          }
+          return undefined;
+        },
+      });
+      await analyzeStorage(transport, { path: "/sdcard" });
+    };
+
+    await expect(
+      failSet({ du: true, find: true, apk: true, trashDu: true }),
+    ).rejects.toMatchObject({
+      code: "STORAGE_OPERATION_FAILED",
+      message: expect.stringContaining("du-failed"),
+    });
+
+    await expect(
+      failSet({ find: true, apk: true, trashDu: true }),
+    ).rejects.toMatchObject({
+      code: "ADB_COMMAND_FAILED",
+      message: "find-failed",
+    });
+
+    await expect(failSet({ apk: true, trashDu: true })).rejects.toMatchObject({
+      code: "ADB_COMMAND_FAILED",
+      message: "apk-failed",
+    });
+
+    await expect(failSet({ trashDu: true })).rejects.toMatchObject({
+      code: "ADB_COMMAND_FAILED",
+      message: "trash-du-failed",
+    });
+  });
+
+  it("keeps default analyze (limit=20) and list (limit=50) JSON payloads comfortably under 8 KB", async () => {
+    const initialNodes: Record<string, VirtualNode> = {
+      "/sdcard/Download": { kind: "dir", mtime: 1_700_000_000 },
+      "/sdcard/.palmo-trash": { kind: "dir", mtime: 1_700_000_000 },
+    };
+    for (let i = 1; i <= 20; i += 1) {
+      const idx = String(i).padStart(2, "0");
+      initialNodes[`/sdcard/Folder_${idx}`] = { kind: "dir", mtime: 1_700_000_000 + i };
+      initialNodes[`/sdcard/Folder_${idx}/video_${idx}.mp4`] = {
+        kind: "file",
+        sizeBytes: (10 + i) * 1024 * 1024,
+        mtime: 1_700_000_000 + i,
+      };
+    }
+    for (let i = 1; i <= 50; i += 1) {
+      const idx = String(i).padStart(2, "0");
+      initialNodes[`/sdcard/Download/package_${idx}.apk`] = {
+        kind: "file",
+        sizeBytes: (1 + i) * 1024 * 1024,
+        mtime: 1_700_000_100 + i,
+      };
+    }
+
+    const { transport } = createVirtualStorageTransport({ initialNodes });
+    const analyzed = await analyzeStorage(transport, { path: "/sdcard" });
+    const listed = await listStorage(transport, { path: "/sdcard/Download" });
+
+    expect(analyzed.topDirectories).toHaveLength(20);
+    expect(analyzed.largestFiles).toHaveLength(20);
+    expect(analyzed.cleanupCandidates.staleApks).toHaveLength(20);
+    expect(listed.entries).toHaveLength(50);
+
+    const analyzeBytes = Buffer.byteLength(JSON.stringify(analyzed), "utf8");
+    const listBytes = Buffer.byteLength(JSON.stringify(listed), "utf8");
+    expect(analyzeBytes).toBeLessThan(8192);
+    expect(listBytes).toBeLessThan(8192);
   });
 });
 

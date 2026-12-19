@@ -18,6 +18,8 @@ import {
 import { PalmoError } from "../types.js";
 
 export const DEFAULT_MAX_UI_NODES = 200;
+export const DEFAULT_UI_SNAPSHOT_CACHE_TTL_MS = 15_000;
+const DEFAULT_UI_SNAPSHOT_CACHE_MAX_ENTRIES = 16;
 const MAX_UI_XML_BYTES = 4 * 1024 * 1024;
 const DEFAULT_UI_CLEANUP_TIMEOUT_MS = 10_000;
 
@@ -80,6 +82,8 @@ export interface ParsedUiHierarchy {
   readonly stateHash: string;
 }
 
+export type UiSnapshotFormat = "compact" | "full";
+
 export interface UiSnapshot {
   readonly serial: string;
   readonly stateHash: string;
@@ -91,6 +95,132 @@ export interface UiSnapshot {
   readonly elements: readonly UiElement[];
 }
 
+export interface CompactUiSnapshot {
+  readonly format: "compact";
+  readonly serial: string;
+  readonly stateHash: string;
+  readonly capturedAt: string;
+  readonly rotation: number | null;
+  readonly totalNodes: number;
+  readonly elementCount: number;
+  readonly truncated: boolean;
+  readonly elements: readonly string[];
+}
+
+export interface CachedUiSnapshotEntry {
+  readonly snapshot: UiSnapshot;
+  readonly windowContext?: UiWindowContext;
+  readonly maxNodes: number;
+  readonly capturedAtMs: number;
+  readonly guardMode: GuardMode;
+}
+
+export interface UiSnapshotCacheOptions {
+  readonly ttlMs?: number;
+  readonly maxEntries?: number;
+  readonly now?: () => number;
+}
+
+export class UiSnapshotCache {
+  readonly #ttlMs: number;
+  readonly #maxEntries: number;
+  readonly #now: () => number;
+  readonly #entries = new Map<string, CachedUiSnapshotEntry>();
+  #closed = false;
+
+  constructor(options: UiSnapshotCacheOptions = {}) {
+    const ttlMs = options.ttlMs ?? DEFAULT_UI_SNAPSHOT_CACHE_TTL_MS;
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: `Invalid snapshot cache ttlMs value: ${String(ttlMs)}.`,
+        retryable: false,
+      });
+    }
+    const maxEntries = options.maxEntries ?? DEFAULT_UI_SNAPSHOT_CACHE_MAX_ENTRIES;
+    if (!Number.isInteger(maxEntries) || maxEntries < 1) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: `Invalid snapshot cache maxEntries value: ${String(maxEntries)}.`,
+        retryable: false,
+      });
+    }
+    this.#ttlMs = ttlMs;
+    this.#maxEntries = maxEntries;
+    this.#now = options.now ?? Date.now;
+  }
+
+  get(serial: string): CachedUiSnapshotEntry | undefined {
+    if (this.#closed) {
+      return undefined;
+    }
+    const entry = this.#entries.get(serial);
+    if (entry === undefined) {
+      return undefined;
+    }
+    const ageMs = this.#now() - entry.capturedAtMs;
+    if (ageMs < 0 || ageMs > this.#ttlMs) {
+      this.#entries.delete(serial);
+      return undefined;
+    }
+    return entry;
+  }
+
+  set(
+    serial: string,
+    entry: Omit<CachedUiSnapshotEntry, "capturedAtMs"> & { readonly capturedAtMs?: number },
+  ): void {
+    if (this.#closed) {
+      return;
+    }
+    const capturedAtMs = entry.capturedAtMs ?? this.#now();
+    this.#entries.delete(serial);
+    if (this.#entries.size >= this.#maxEntries) {
+      const oldestKey = this.#entries.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.#entries.delete(oldestKey);
+      }
+    }
+    const stored: {
+      snapshot: UiSnapshot;
+      windowContext?: UiWindowContext;
+      maxNodes: number;
+      capturedAtMs: number;
+      guardMode: GuardMode;
+    } = {
+      snapshot: entry.snapshot,
+      maxNodes: entry.maxNodes,
+      capturedAtMs,
+      guardMode: entry.guardMode,
+    };
+    if (entry.windowContext !== undefined) {
+      stored.windowContext = entry.windowContext;
+    }
+    this.#entries.set(serial, stored);
+  }
+
+  invalidate(serial: string): void {
+    this.#entries.delete(serial);
+  }
+
+  clear(): void {
+    this.#entries.clear();
+  }
+
+  close(): void {
+    this.#closed = true;
+    this.#entries.clear();
+  }
+
+  get isClosed(): boolean {
+    return this.#closed;
+  }
+
+  get size(): number {
+    return this.#entries.size;
+  }
+}
+
 export interface ParseUiHierarchyOptions {
   readonly maxNodes?: number;
 }
@@ -99,6 +229,7 @@ export interface CaptureUiSnapshotOptions {
   readonly guardOptions?: UiGuardOptions;
   readonly maxNodes?: number;
   readonly timeoutMs?: number;
+  readonly snapshotCache?: UiSnapshotCache;
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -229,6 +360,71 @@ export function simplifyAndroidClassName(rawClass: string): string {
   }
   const dotIdx = trimmed.lastIndexOf(".");
   return dotIdx >= 0 ? trimmed.slice(dotIdx + 1) : trimmed;
+}
+
+function shortenResourceId(resourceId: string): string {
+  const trimmed = resourceId.trim();
+  if (trimmed.length === 0) {
+    return "";
+  }
+  const markerIdx = trimmed.indexOf(":id/");
+  if (markerIdx >= 0) {
+    const suffix = trimmed.slice(markerIdx + 4);
+    if (suffix.length > 0) {
+      return suffix;
+    }
+  }
+  return trimmed;
+}
+
+export function formatCompactUiElement(el: UiElement): string {
+  const parts: string[] = [el.ref, el.class.length > 0 ? el.class : "Node"];
+
+  if (el.text.length > 0) {
+    parts.push(JSON.stringify(el.text));
+  }
+  if (el.contentDesc.length > 0) {
+    parts.push(`desc=${JSON.stringify(el.contentDesc)}`);
+  }
+  const shortId = shortenResourceId(el.resourceId);
+  if (shortId.length > 0) {
+    parts.push(`#${shortId}`);
+  }
+
+  parts.push(`@(${el.center.x},${el.center.y})`);
+  if (el.scrollable) {
+    parts.push(`[${el.bounds.left},${el.bounds.top},${el.bounds.right},${el.bounds.bottom}]`);
+  }
+
+  const flags: string[] = [];
+  if (el.clickable) flags.push("click");
+  if (el.longClickable) flags.push("longClick");
+  if (el.editable) flags.push("edit");
+  if (el.scrollable) flags.push("scroll");
+  if (el.checkable) flags.push("check");
+  if (el.checked) flags.push("checked");
+  if (el.focused) flags.push("focus");
+  if (el.selected) flags.push("selected");
+  if (!el.enabled) flags.push("disabled");
+  if (flags.length > 0) {
+    parts.push(`[${flags.join(",")}]`);
+  }
+
+  return parts.join(" ");
+}
+
+export function formatCompactUiSnapshot(snapshot: UiSnapshot): CompactUiSnapshot {
+  return {
+    format: "compact",
+    serial: snapshot.serial,
+    stateHash: snapshot.stateHash,
+    capturedAt: snapshot.capturedAt,
+    rotation: snapshot.rotation,
+    totalNodes: snapshot.totalNodes,
+    elementCount: snapshot.elementCount,
+    truncated: snapshot.truncated,
+    elements: snapshot.elements.map(formatCompactUiElement),
+  };
 }
 
 export function computeUiStateHash(elements: readonly UiElement[]): string {
@@ -684,6 +880,26 @@ export async function captureUiSnapshotWithContextInQueue(
   const remotePath = `/data/local/tmp/palmo-ui-${randomBytes(8).toString("hex")}.xml`;
   let rawXml: string;
   let postFlightWindowContext: UiWindowContext | undefined;
+  let cleanupPromise: Promise<unknown> | null = null;
+  const startCleanup = (allowConcurrent = false): Promise<unknown> => {
+    if (cleanupPromise === null) {
+      const rmCmd = buildShellCommand(["rm", "-f", remotePath]);
+      try {
+        cleanupPromise = Promise.resolve(
+          transport.shell(
+            serial,
+            rmCmd,
+            allowConcurrent
+              ? { timeoutMs: DEFAULT_UI_CLEANUP_TIMEOUT_MS, allowConcurrent: true }
+              : { timeoutMs: DEFAULT_UI_CLEANUP_TIMEOUT_MS },
+          ),
+        ).catch(() => undefined);
+      } catch {
+        cleanupPromise = Promise.resolve(undefined);
+      }
+    }
+    return cleanupPromise;
+  };
 
   try {
     const dumpCmd = buildShellCommand(["uiautomator", "dump", remotePath]);
@@ -737,17 +953,21 @@ export async function captureUiSnapshotWithContextInQueue(
     }
 
     // Post-flight TOCTOU guard in strict mode: discard captured XML if a sensitive screen opened mid-dump.
+    // Start remote temp XML cleanup concurrently once cat has finished reading it.
     if (accessOptions.mode === "strict") {
-      const postFlight = await assertUiAllowed(transport, serial, accessOptions);
-      postFlightWindowContext = postFlight.windowContext;
+      const postFlightPromise = assertUiAllowed(transport, serial, accessOptions);
+      const cleanup = startCleanup(true);
+      try {
+        const postFlight = await postFlightPromise;
+        postFlightWindowContext = postFlight.windowContext;
+      } finally {
+        await cleanup;
+      }
     }
 
     rawXml = catRes.stdout;
   } finally {
-    const rmCmd = buildShellCommand(["rm", "-f", remotePath]);
-    await transport
-      .shell(serial, rmCmd, { timeoutMs: DEFAULT_UI_CLEANUP_TIMEOUT_MS })
-      .catch(() => undefined);
+    await startCleanup();
   }
 
   const parsed = parseUiHierarchyXml(rawXml, { maxNodes });
@@ -801,11 +1021,38 @@ export async function captureUiSnapshot(
   serial?: string,
   options: CaptureUiSnapshotOptions = {},
 ): Promise<UiSnapshot> {
-  validateMaxNodes(options.maxNodes);
+  const maxNodes = validateMaxNodes(options.maxNodes);
   validateOptionalTimeout(options.timeoutMs);
 
+  const accessOptions = resolveUiAccessOptions(options.guardOptions, options.env);
   const device = await resolveDevice(transport, serial);
-  return transport.enqueue(device.serial, () =>
-    captureUiSnapshotInQueue(transport, device.serial, options),
-  );
+  return transport.enqueue(device.serial, async () => {
+    try {
+      const captured = await captureUiSnapshotWithContextInQueue(
+        transport,
+        device.serial,
+        options,
+      );
+      if (options.snapshotCache !== undefined) {
+        if (
+          !captured.contextChangedDuringCapture &&
+          accessOptions.mode === "strict" &&
+          captured.windowContext !== undefined
+        ) {
+          options.snapshotCache.set(device.serial, {
+            snapshot: captured.snapshot,
+            windowContext: captured.windowContext,
+            maxNodes,
+            guardMode: accessOptions.mode,
+          });
+        } else {
+          options.snapshotCache.invalidate(device.serial);
+        }
+      }
+      return captured.snapshot;
+    } catch (error) {
+      options.snapshotCache?.invalidate(device.serial);
+      throw error;
+    }
+  });
 }

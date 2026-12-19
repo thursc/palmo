@@ -15,6 +15,7 @@ import {
   type ShellExecResult,
 } from "../../src/core/adb/transport.js";
 import {
+  formatCompactAppsList,
   installApp,
   isSystemApkPath,
   launchApp,
@@ -230,6 +231,73 @@ describe("listApps", () => {
     await expect(listApps(garbage.transport)).rejects.toMatchObject({
       code: "ADB_COMMAND_FAILED",
     });
+  });
+
+  it("supports case-insensitive query filtering and compact MCP formatting", async () => {
+    const { transport, shellSpy } = makeMockTransport({
+      shellImpl: () => ({
+        stdout: [
+          "package:/data/app/~~a==/br.com.example.delivery/base.apk=br.com.example.delivery",
+          "package:/data/app/~~b==/com.example.notes/base.apk=com.example.notes",
+          "package:/system/priv-app/Settings/Settings.apk=com.android.settings",
+        ].join("\n"),
+        stderr: "",
+        exitCode: 0,
+        truncated: false,
+      }),
+    });
+
+    const matched = await listApps(transport, undefined, { filter: "user", query: "DELIVERY" });
+    expect(matched.query).toBe("DELIVERY");
+    expect(matched.count).toBe(1);
+    expect(matched.apps.map((app) => app.packageName)).toEqual(["br.com.example.delivery"]);
+
+    const compactMatched = formatCompactAppsList(matched);
+    expect(compactMatched).toEqual({
+      serial: "PIX-001",
+      filter: "user",
+      query: "DELIVERY",
+      count: 1,
+      packages: ["br.com.example.delivery"],
+    });
+    expect(JSON.stringify(compactMatched).length).toBeLessThan(160);
+
+    const noMatch = await listApps(transport, undefined, { query: "nonexistent" });
+    expect(noMatch.count).toBe(0);
+    expect(noMatch.apps).toEqual([]);
+    expect(noMatch.query).toBe("nonexistent");
+
+    // Blank / NUL query rejected before touching ADB
+    shellSpy.mockClear();
+    await expect(listApps(transport, undefined, { query: "   " })).rejects.toMatchObject({
+      code: "INVALID_ARGUMENTS",
+    });
+    await expect(listApps(transport, undefined, { query: "abc\0def" })).rejects.toMatchObject({
+      code: "INVALID_ARGUMENTS",
+    });
+    expect(shellSpy).not.toHaveBeenCalled();
+
+    // Unrecognized ADB output still fails even when query is provided
+    const garbage = makeMockTransport({
+      shellImpl: () => ({ stdout: "unexpected banner\n", stderr: "", exitCode: 0, truncated: false }),
+    });
+    await expect(listApps(garbage.transport, undefined, { query: "demo" })).rejects.toMatchObject({
+      code: "ADB_COMMAND_FAILED",
+    });
+
+    // 200 packages formatted compactly stays well under 8 KB
+    const manyApps = Array.from({ length: 200 }, (_, i) => ({
+      packageName: `com.example.app${String(i).padStart(3, "0")}`,
+      codePath: `/data/app/~~hash==/com.example.app${i}/base.apk`,
+      isSystemPath: i % 2 === 0,
+    }));
+    const compactMany = formatCompactAppsList({
+      serial: "PIX-001",
+      filter: "all",
+      count: manyApps.length,
+      apps: manyApps,
+    });
+    expect(JSON.stringify(compactMany).length).toBeLessThan(8_000);
   });
 });
 

@@ -16,7 +16,11 @@ import {
   ScrcpySessionManager,
   type FastUiSession,
 } from "../../src/core/ui/scrcpy.js";
-import { parseUiHierarchyXml } from "../../src/core/ui/snapshot.js";
+import {
+  UiSnapshotCache,
+  captureUiSnapshot,
+  parseUiHierarchyXml,
+} from "../../src/core/ui/snapshot.js";
 
 const tempDirs: string[] = [];
 
@@ -400,15 +404,68 @@ describe("runUiActions (expectedStateHash, ref invalidation, strict guard)", () 
     expect(inputCommands).toEqual([]);
   });
 
-  it("aborts non-ref follow-up actions ([tap, key] and [tap, type]) when prior action opens another app, Activity, or unexpected popup (mid-batch screen drift)", async () => {
+  it("aborts coordinate/swipe follow-ups on any window/activity drift, and aborts type/key on cross-package hijacks (mid-batch screen drift)", async () => {
     const expectedHash = parseUiHierarchyXml(SCREEN_A_XML).stateHash;
 
-    const deviations = [
-      {
-        label: "other app",
-        activities: OTHER_APP_ACTIVITIES_DUMP,
-        windows: OTHER_APP_WINDOWS_DUMP,
-      },
+    // 1. Cross-package switch MUST abort every follow-up type (tap, swipe, key, type)
+    for (const followUp of [
+      { type: "tap" as const, x: 200, y: 300 },
+      { type: "swipe" as const, x1: 100, y1: 500, x2: 100, y2: 200 },
+      { type: "key" as const, key: "ENTER" },
+      { type: "type" as const, text: "hello" },
+    ]) {
+      let deviated = false;
+      const inputCommands: string[] = [];
+
+      const { transport } = makeNonReentrantTransport((cmd) => {
+        if (cmd.includes("dumpsys activity activities")) {
+          return {
+            stdout: deviated ? OTHER_APP_ACTIVITIES_DUMP : SAFE_ACTIVITIES_DUMP,
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.includes("dumpsys window windows")) {
+          return {
+            stdout: deviated ? OTHER_APP_WINDOWS_DUMP : SAFE_WINDOWS_DUMP,
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.includes("'cat'")) {
+          return {
+            stdout: deviated ? SCREEN_B_XML : SCREEN_A_XML,
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.includes("'input'")) {
+          inputCommands.push(cmd);
+          deviated = true;
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      });
+
+      await expect(
+        runUiActions(transport, undefined, {
+          actions: [{ type: "tap", x: 100, y: 200 }, followUp],
+          expectedStateHash: expectedHash,
+        }),
+        `expected STALE_UI_STATE on other app before ${followUp.type}`,
+      ).rejects.toMatchObject({
+        code: "STALE_UI_STATE",
+        retryable: true,
+      });
+
+      expect(inputCommands).toEqual(["'input' 'tap' '100' '200'"]);
+    }
+
+    // 2. Same-package Activity / AlertDialog / PopupWindow STILL abort coordinate tap and swipe follow-ups
+    // (and pre-mutation type/key after wait) so button coordinates cannot silently click the wrong screen!
+    const sameAppDeviations = [
       {
         label: "other Activity in same package",
         activities: SAME_PKG_OTHER_ACTIVITY_ACTIVITIES_DUMP,
@@ -426,10 +483,10 @@ describe("runUiActions (expectedStateHash, ref invalidation, strict guard)", () 
       },
     ];
 
-    for (const deviation of deviations) {
+    for (const deviation of sameAppDeviations) {
       for (const followUp of [
-        { type: "key" as const, key: "ENTER" },
-        { type: "type" as const, text: "hello" },
+        { type: "tap" as const, x: 200, y: 300 },
+        { type: "swipe" as const, x1: 100, y1: 500, x2: 100, y2: 200 },
       ]) {
         let deviated = false;
         const inputCommands: string[] = [];
@@ -479,6 +536,46 @@ describe("runUiActions (expectedStateHash, ref invalidation, strict guard)", () 
 
         expect(inputCommands).toEqual(["'input' 'tap' '100' '200'"]);
       }
+
+      // Pre-mutation [wait, type] and [wait, key] STILL enforce strict context equivalence
+      let waited = false;
+      const preMutationCmds: string[] = [];
+      const { transport: waitTransport } = makeNonReentrantTransport((cmd) => {
+        if (cmd.includes("dumpsys activity activities")) {
+          return {
+            stdout: waited ? deviation.activities : SAFE_ACTIVITIES_DUMP,
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.includes("dumpsys window windows")) {
+          return {
+            stdout: waited ? deviation.windows : SAFE_WINDOWS_DUMP,
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.includes("'input'")) {
+          preMutationCmds.push(cmd);
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      });
+
+      await expect(
+        runUiActions(waitTransport, undefined, {
+          actions: [
+            { type: "wait", ms: 50 },
+            { type: "type", text: "must-abort" },
+          ],
+          sleep: async () => {
+            waited = true;
+          },
+        }),
+        `expected pre-mutation STALE_UI_STATE on ${deviation.label}`,
+      ).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+      expect(preMutationCmds).toEqual([]);
     }
   });
 
@@ -1991,5 +2088,418 @@ describe("runUiActions with scrcpy fast-path driver (reuse, reconnect, fallback,
     });
     expect(strictRes.executedCount).toBe(1);
     expect(inputCmds).toEqual(["'input' 'keyevent' 'HOME'"]);
+  });
+});
+
+describe("Same-package IME / autocomplete transitions & guard-verified snapshot cache", () => {
+  it("allows tap -> wait -> type -> key(ENTER) and type(ref) when IME + same-package PopupWindow or SearchActivity opens", async () => {
+    const popupWithImeWindows = `
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #0 Window{333 u0 InputMethod}:
+    mOwnerUid=10150 package=com.google.android.inputmethod.latin
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(fillxwrap) ty=INPUT_METHOD fl=0x800108}
+  Window #1 Window{888 u0 PopupWindow:a1b2c3}:
+    mOwnerUid=10123 package=com.example.notes
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(wrapxwrap) ty=APPLICATION_SUB_PANEL fl=0x1820008}
+  Window #2 Window{222 u0 com.example.notes/com.example.notes.MainActivity}:
+    mOwnerUid=10123 package=com.example.notes
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(fillxfill) fl=0x81810100}
+  mCurrentFocus=Window{888 u0 PopupWindow:a1b2c3}
+  mFocusedApp=ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}
+`;
+
+    // 1. tap(ref) -> wait -> type -> key(ENTER) with autocomplete PopupWindow + IME
+    let stage = 0;
+    const cmds1: string[] = [];
+    const expectedHash = parseUiHierarchyXml(SCREEN_A_XML).stateHash;
+    const { transport: t1 } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return {
+          stdout: stage >= 1 ? SAME_PKG_OTHER_ACTIVITY_ACTIVITIES_DUMP : SAFE_ACTIVITIES_DUMP,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return {
+          stdout:
+            stage === 0
+              ? SAFE_WINDOWS_DUMP
+              : stage === 1
+                ? SAME_PKG_OTHER_ACTIVITY_WINDOWS_DUMP
+                : popupWithImeWindows.replace("MainActivity", "DetailActivity"),
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: SCREEN_A_XML, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input' 'tap'")) {
+        cmds1.push(cmd);
+        stage = 1;
+      } else if (cmd.includes("'input' 'text'")) {
+        cmds1.push(cmd);
+        stage = 2;
+      } else if (cmd.includes("'input' 'keyevent'")) {
+        cmds1.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const res1 = await runUiActions(t1, undefined, {
+      actions: [
+        { type: "tap", ref: "e1" },
+        { type: "wait", ms: 200 },
+        { type: "type", text: "Big Mac" },
+        { type: "key", key: "ENTER" },
+      ],
+      expectedStateHash: expectedHash,
+      sleep: async () => undefined,
+    });
+    expect(res1.executedCount).toBe(4);
+    expect(cmds1).toEqual([
+      "'input' 'tap' '440' '150'",
+      "'input' 'text' 'Big%sMac'",
+      "'input' 'keyevent' 'ENTER'",
+    ]);
+
+    // 2. type(ref="e1", text="Big Mac") + key(ENTER) when focus tap opens same-package PopupWindow + IME
+    let focusedPopup = false;
+    const cmds2: string[] = [];
+    const { transport: t2 } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return {
+          stdout: focusedPopup ? popupWithImeWindows : SAFE_WINDOWS_DUMP,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: SCREEN_A_XML, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input' 'tap'")) {
+        cmds2.push(cmd);
+        focusedPopup = true;
+      } else if (cmd.includes("'input'")) {
+        cmds2.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const res2 = await runUiActions(t2, undefined, {
+      actions: [
+        { type: "type", ref: "e1", text: "Big Mac" },
+        { type: "key", key: "ENTER" },
+      ],
+      expectedStateHash: expectedHash,
+    });
+    expect(res2.executedCount).toBe(2);
+    expect(cmds2).toEqual([
+      "'input' 'tap' '440' '150'",
+      "'input' 'text' 'Big%sMac'",
+      "'input' 'keyevent' 'ENTER'",
+    ]);
+  });
+
+  it("fails closed on cross-package hijacks, rotation changes, sensitive apps, FLAG_SECURE, keyguard, and notification shade during type/key", async () => {
+    const permissionActivities = `
+ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)
+Display #0:
+  mResumedActivity: ActivityRecord{prm u0 com.android.permissioncontroller/.GrantPermissionsActivity t15}
+  KeyguardController:
+    mKeyguardShowing=false
+    mAodShowing=false
+`;
+    const permissionWindows = `
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #0 Window{901 u0 com.android.permissioncontroller/.GrantPermissionsActivity}:
+    mOwnerUid=10200 package=com.android.permissioncontroller
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(wrapxwrap) ty=BASE_APPLICATION fl=0x1820002}
+  mCurrentFocus=Window{901 u0 com.android.permissioncontroller/.GrantPermissionsActivity}
+  mFocusedApp=ActivityRecord{prm u0 com.android.permissioncontroller/.GrantPermissionsActivity t15}
+`;
+    const notificationShadeWindows = `
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #0 Window{700 u0 NotificationShade}:
+    mOwnerUid=10042 package=com.android.systemui
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(fillxfill) ty=NOTIFICATION_SHADE fl=0x81840048}
+  Window #1 Window{222 u0 com.example.notes/com.example.notes.MainActivity}:
+    mOwnerUid=10123 package=com.example.notes
+    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true
+    mAttrs={(0,0)(fillxfill) fl=0x81810100}
+  mCurrentFocus=Window{700 u0 NotificationShade}
+  mFocusedApp=ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}
+`;
+    const rotatedWindows = `${SAFE_WINDOWS_DUMP}\n  mCurrentRotation=ROTATION_90\n`;
+    const portraitWindows = `${SAFE_WINDOWS_DUMP}\n  mCurrentRotation=ROTATION_0\n`;
+
+    const hijackCases: readonly {
+      readonly label: string;
+      readonly baseWindows?: string;
+      readonly hijackActivities: string;
+      readonly hijackWindows: string;
+      readonly expectedCode: "STALE_UI_STATE" | "POLICY_BLOCKED";
+    }[] = [
+      {
+        label: "permission controller",
+        hijackActivities: permissionActivities,
+        hijackWindows: permissionWindows,
+        expectedCode: "STALE_UI_STATE",
+      },
+      {
+        label: "different app activity",
+        hijackActivities: OTHER_APP_ACTIVITIES_DUMP,
+        hijackWindows: OTHER_APP_WINDOWS_DUMP,
+        expectedCode: "STALE_UI_STATE",
+      },
+      {
+        label: "rotation changed",
+        baseWindows: portraitWindows,
+        hijackActivities: SAFE_ACTIVITIES_DUMP,
+        hijackWindows: rotatedWindows,
+        expectedCode: "STALE_UI_STATE",
+      },
+      {
+        label: "banking sensitive app",
+        hijackActivities: SENSITIVE_ACTIVITIES_DUMP,
+        hijackWindows: SAFE_WINDOWS_DUMP,
+        expectedCode: "POLICY_BLOCKED",
+      },
+      {
+        label: "same-package FLAG_SECURE screen",
+        hijackActivities: SAFE_ACTIVITIES_DUMP,
+        hijackWindows: FLAG_SECURE_WINDOWS_DUMP,
+        expectedCode: "POLICY_BLOCKED",
+      },
+      {
+        label: "keyguard active",
+        hijackActivities: KEYGUARD_ACTIVITIES_DUMP,
+        hijackWindows: SAFE_WINDOWS_DUMP,
+        expectedCode: "POLICY_BLOCKED",
+      },
+      {
+        label: "notification shade expanded",
+        hijackActivities: SAFE_ACTIVITIES_DUMP,
+        hijackWindows: notificationShadeWindows,
+        expectedCode: "POLICY_BLOCKED",
+      },
+    ];
+
+    for (const hijack of hijackCases) {
+      let hijacked = false;
+      const cmds: string[] = [];
+      const { transport } = makeNonReentrantTransport((cmd) => {
+        if (cmd.includes("dumpsys activity activities")) {
+          return {
+            stdout: hijacked ? hijack.hijackActivities : SAFE_ACTIVITIES_DUMP,
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.includes("dumpsys window windows")) {
+          return {
+            stdout: hijacked ? hijack.hijackWindows : (hijack.baseWindows ?? SAFE_WINDOWS_DUMP),
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.includes("'cat'")) {
+          return { stdout: SCREEN_A_XML, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("'input' 'tap'")) {
+          cmds.push(cmd);
+          hijacked = true;
+        } else if (cmd.includes("'input'")) {
+          cmds.push(cmd);
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      });
+
+      await expect(
+        runUiActions(transport, undefined, {
+          actions: [{ type: "type", ref: "e1", text: "secret-text" }],
+        }),
+        `expected ${hijack.expectedCode} on ${hijack.label}`,
+      ).rejects.toMatchObject({ code: hijack.expectedCode });
+      expect(cmds).toEqual(["'input' 'tap' '440' '150'"]);
+    }
+  });
+
+  it("reuses guard-verified UiSnapshotCache to skip redundant pre-action dump, still runs live strict guard, and falls back on miss/expiry/drift", async () => {
+    let nowMs = 1_000;
+    const cache = new UiSnapshotCache({ ttlMs: 15_000, now: () => nowMs });
+    let dumpCount = 0;
+    let dumpsysActivitiesCount = 0;
+    let currentActivities = SAFE_ACTIVITIES_DUMP;
+    let currentWindows = SAFE_WINDOWS_DUMP;
+    let currentXml = SCREEN_A_XML;
+    let failInput = false;
+
+    const { transport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        dumpsysActivitiesCount += 1;
+        return { stdout: currentActivities, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: currentWindows, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'uiautomator' 'dump'")) {
+        dumpCount += 1;
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: currentXml, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'") && failInput) {
+        return { stdout: "", stderr: "Error: injection failed", exitCode: 1, truncated: false };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    // 1. Initial captureUiSnapshot populates cache (1 dump)
+    const snap1 = await captureUiSnapshot(transport, undefined, { snapshotCache: cache });
+    expect(dumpCount).toBe(1);
+    expect(cache.get("PIX-001")?.snapshot.stateHash).toBe(snap1.stateHash);
+
+    // 2. ui_act with ref + expectedStateHash + thenSnapshot=true hits cache (0 pre-action dumps, 1 post-action dump)
+    const dumpsysBeforeAct = dumpsysActivitiesCount;
+    const act1 = await runUiActions(transport, undefined, {
+      actions: [{ type: "tap", ref: "e1" }],
+      expectedStateHash: snap1.stateHash,
+      thenSnapshot: true,
+      snapshotCache: cache,
+    });
+    expect(act1.executedCount).toBe(1);
+    expect(dumpCount).toBe(2); // 1 initial capture + 1 thenSnapshot (NO redundant pre-action dump!)
+    expect(dumpsysActivitiesCount).toBeGreaterThan(dumpsysBeforeAct); // live strict guard ran!
+    expect(cache.get("PIX-001")?.snapshot.stateHash).toBe(act1.snapshot?.stateHash);
+
+    // 3. Second ui_act with thenSnapshot=false hits cache warmed by thenSnapshot (0 dumps!) and invalidates cache
+    const act2 = await runUiActions(transport, undefined, {
+      actions: [{ type: "tap", ref: "e2" }],
+      expectedStateHash: act1.snapshot?.stateHash,
+      snapshotCache: cache,
+    });
+    expect(act2.executedCount).toBe(1);
+    expect(dumpCount).toBe(2); // still 2!
+    expect(cache.get("PIX-001")).toBeUndefined(); // invalidated because thenSnapshot=false!
+
+    // 4. Warm cache again, then sensitive screen opens -> live strict guard MUST still block with POLICY_BLOCKED!
+    await captureUiSnapshot(transport, undefined, { snapshotCache: cache });
+    expect(dumpCount).toBe(3);
+    currentActivities = SENSITIVE_ACTIVITIES_DUMP;
+    await expect(
+      runUiActions(transport, undefined, {
+        actions: [{ type: "tap", ref: "e1" }],
+        expectedStateHash: snap1.stateHash,
+        snapshotCache: cache,
+      }),
+    ).rejects.toMatchObject({ code: "POLICY_BLOCKED", retryable: false });
+    expect(dumpCount).toBe(3);
+    expect(cache.get("PIX-001")).toBeUndefined();
+
+    // 5. WindowContext drift falls back transparently to fresh dump (and throws STALE_UI_STATE when XML changed)
+    currentActivities = SAFE_ACTIVITIES_DUMP;
+    await captureUiSnapshot(transport, undefined, { snapshotCache: cache });
+    expect(dumpCount).toBe(4);
+    currentActivities = OTHER_APP_ACTIVITIES_DUMP;
+    currentWindows = OTHER_APP_WINDOWS_DUMP;
+    currentXml = SCREEN_B_XML;
+    await expect(
+      runUiActions(transport, undefined, {
+        actions: [{ type: "tap", ref: "e1" }],
+        expectedStateHash: snap1.stateHash,
+        snapshotCache: cache,
+      }),
+    ).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+    expect(dumpCount).toBe(5); // fresh dump executed on context drift!
+
+    // 6. TTL expiry (before AND during assertUiAllowed), maxNodes mismatch, missing ref, and mid-batch failure
+    currentActivities = SAFE_ACTIVITIES_DUMP;
+    currentWindows = SAFE_WINDOWS_DUMP;
+    currentXml = SCREEN_A_XML;
+    await captureUiSnapshot(transport, undefined, { snapshotCache: cache });
+    expect(dumpCount).toBe(6);
+
+    // 6a. maxNodes mismatch falls back to fresh dump
+    const maxNodesRes = await runUiActions(transport, undefined, {
+      actions: [{ type: "tap", ref: "e1" }],
+      maxNodes: 1,
+      snapshotCache: cache,
+    });
+    expect(maxNodesRes.executedCount).toBe(1);
+    expect(dumpCount).toBe(7);
+
+    // 6b. Missing ref in cache falls back to fresh dump and still throws ELEMENT_NOT_FOUND
+    await captureUiSnapshot(transport, undefined, { snapshotCache: cache });
+    expect(dumpCount).toBe(8);
+    await expect(
+      runUiActions(transport, undefined, {
+        actions: [{ type: "tap", ref: "e99" }],
+        snapshotCache: cache,
+      }),
+    ).rejects.toMatchObject({ code: "ELEMENT_NOT_FOUND", retryable: false });
+    expect(dumpCount).toBe(9);
+
+    // 6c. Entry valid right before assertUiAllowed (14.9s) expires DURING assertUiAllowed (+200ms -> 15.1s) -> fresh dump!
+    let advanceDuringGuard = false;
+    const { transport: slowGuardTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        if (advanceDuringGuard) {
+          nowMs += 200;
+          advanceDuringGuard = false;
+        }
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'uiautomator' 'dump'")) {
+        dumpCount += 1;
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: SCREEN_A_XML, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+    await captureUiSnapshot(slowGuardTransport, undefined, { snapshotCache: cache });
+    expect(dumpCount).toBe(10);
+    nowMs += 14_900; // still valid before guard check
+    advanceDuringGuard = true; // crosses 15_000 ms TTL while awaiting assertUiAllowed
+    const expiredMidGuardRes = await runUiActions(slowGuardTransport, undefined, {
+      actions: [{ type: "tap", ref: "e1" }],
+      expectedStateHash: snap1.stateHash,
+      snapshotCache: cache,
+    });
+    expect(expiredMidGuardRes.executedCount).toBe(1);
+    expect(dumpCount).toBe(11); // fell back to fresh dump instead of reusing expired entry!
+
+    // 6d. TTL already expired before check + mid-batch failure invalidates cache
+    await captureUiSnapshot(transport, undefined, { snapshotCache: cache });
+    expect(dumpCount).toBe(12);
+    nowMs += 15_001;
+    failInput = true;
+    await expect(
+      runUiActions(transport, undefined, {
+        actions: [{ type: "tap", ref: "e1" }],
+        expectedStateHash: snap1.stateHash,
+        snapshotCache: cache,
+      }),
+    ).rejects.toMatchObject({ code: "UI_ACTION_FAILED" });
+    expect(dumpCount).toBe(13); // fresh dump on TTL expiry
+    expect(cache.get("PIX-001")).toBeUndefined(); // invalidated on mid-batch error
   });
 });

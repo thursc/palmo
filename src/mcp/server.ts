@@ -14,12 +14,14 @@ import {
 } from "../core/adb/transport.js";
 import {
   APP_LIST_FILTERS,
+  formatCompactAppsList,
   installApp,
   launchApp,
   listApps,
   openUrl,
   stopApp,
   type AppListFilter,
+  type ListAppsOptions,
 } from "../core/apps/apps.js";
 import {
   DEBLOAT_ACTIONS,
@@ -79,9 +81,12 @@ import {
   type UiDriver,
 } from "../core/ui/scrcpy.js";
 import {
+  UiSnapshotCache,
   captureUiSnapshot,
+  formatCompactUiSnapshot,
   type CaptureUiSnapshotOptions,
   type UiGuardOptions,
+  type UiSnapshotFormat,
 } from "../core/ui/snapshot.js";
 
 export const PALMO_MCP_SERVER_NAME = "palmo";
@@ -107,6 +112,7 @@ export interface PalmoMcpServerDeps {
   readonly scrcpyManager?: ScrcpySessionManager;
   readonly createScrcpyManager?: () => ScrcpySessionManager;
   readonly historyStore?: HistoryStore;
+  readonly snapshotCache?: UiSnapshotCache;
   readonly dataDir?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly fetchImpl?: typeof fetch;
@@ -129,6 +135,7 @@ const OptionalNonEmptyStringSchema = NonEmptyStringSchema.optional();
 
 const GuardModeSchema = z.enum(["strict", "open"]);
 const UiDriverSchema = z.enum(UI_DRIVERS);
+const UiSnapshotFormatSchema = z.enum(["compact", "full"]);
 
 const DeviceListInputSchema = z
   .object({
@@ -164,6 +171,9 @@ const AppManageInputSchema = z
       .enum(APP_LIST_FILTERS)
       .optional()
       .describe('Filter for action="list": "all", "user", "system", or "disabled".'),
+    query: OptionalNonEmptyStringSchema.describe(
+      'Optional case-insensitive packageName substring filter for action="list" (e.g. "maps" or "delivery").',
+    ),
     apkPath: OptionalNonEmptyStringSchema.describe(
       'Local .apk file path required when action="install".',
     ),
@@ -316,6 +326,9 @@ const UiSnapshotInputSchema = z
       .min(1, "maxNodes must be an integer >= 1.")
       .optional()
       .describe('Maximum UI nodes to include when mode="snapshot" (default: 200).'),
+    format: UiSnapshotFormatSchema.optional().describe(
+      'Output format when mode="snapshot": "compact" (default, concise element lines < 4 KB) or "full" (complete UiElement objects).',
+    ),
     maxDimension: z
       .number()
       .int()
@@ -366,6 +379,9 @@ const UiActInputSchema = z
       .describe(
         "Maximum UI nodes to include when validating expectedStateHash, resolving refs, or capturing thenSnapshot (default: 200; must match ui_snapshot maxNodes when set).",
       ),
+    format: UiSnapshotFormatSchema.optional().describe(
+      'Snapshot format when thenSnapshot=true: "compact" (default, concise element lines < 4 KB) or "full" (complete UiElement objects).',
+    ),
     driver: UiDriverSchema.optional().describe(
       'Input driver: "auto" (default, uses scrcpy when configured), "adb", or "scrcpy".',
     ),
@@ -552,10 +568,19 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
 
   let activeTransport: AdbTransport | undefined = deps.transport;
   let activeScrcpyManager: ScrcpySessionManager | undefined = deps.scrcpyManager;
+  const snapshotCache = deps.snapshotCache ?? new UiSnapshotCache();
   let closed = false;
   const inFlightCalls = new Set<Promise<unknown>>();
   let drainPromise: Promise<boolean> | undefined;
   let transportClosePromise: Promise<void> | undefined;
+
+  const invalidateSnapshotCache = (serial?: string): void => {
+    if (serial !== undefined) {
+      snapshotCache.invalidate(serial);
+    } else {
+      snapshotCache.clear();
+    }
+  };
 
   const getTransport = (): AdbTransport => {
     if (closed) {
@@ -643,6 +668,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
     transportClosePromise = (async () => {
       const pendingBeforeDrain = [...inFlightCalls];
       const timedOut = await waitForInFlightCalls();
+      snapshotCache.close();
 
       const scrcpyToClose = activeScrcpyManager;
       activeScrcpyManager = undefined;
@@ -665,6 +691,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
       // so any late scrcpy or ADB session opened during shutdown cannot leak.
       if (timedOut && pendingBeforeDrain.length > 0) {
         void Promise.allSettled(pendingBeforeDrain).then(async () => {
+          snapshotCache.close();
           if (scrcpyToClose !== undefined) {
             await Promise.resolve()
               .then(() => scrcpyToClose.closeAll())
@@ -810,14 +837,24 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
             packageName: args.packageName,
             url: args.url,
           });
-          const listOpts: { filter?: AppListFilter } | undefined =
-            args.filter !== undefined ? { filter: args.filter } : undefined;
-          const result = await listApps(getTransport(), args.device, listOpts);
-          return formatJsonResult(result);
+          const listOpts: { filter?: AppListFilter; query?: string } = {};
+          if (args.filter !== undefined) {
+            listOpts.filter = args.filter;
+          }
+          if (args.query !== undefined) {
+            listOpts.query = args.query;
+          }
+          const result = await listApps(
+            getTransport(),
+            args.device,
+            listOpts as ListAppsOptions,
+          );
+          return formatJsonResult(formatCompactAppsList(result));
         }
         case "install": {
           assertDisallowedFields('app_manage action="install"', {
             filter: args.filter,
+            query: args.query,
             packageName: args.packageName,
             url: args.url,
           });
@@ -834,6 +871,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
         case "launch": {
           assertDisallowedFields('app_manage action="launch"', {
             filter: args.filter,
+            query: args.query,
             apkPath: args.apkPath,
             url: args.url,
           });
@@ -844,12 +882,19 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
               retryable: false,
             });
           }
-          const result = await launchApp(getTransport(), args.device, args.packageName);
-          return formatJsonResult(result);
+          try {
+            const result = await launchApp(getTransport(), args.device, args.packageName);
+            snapshotCache.invalidate(result.serial);
+            return formatJsonResult(result);
+          } catch (error) {
+            invalidateSnapshotCache(args.device);
+            throw error;
+          }
         }
         case "stop": {
           assertDisallowedFields('app_manage action="stop"', {
             filter: args.filter,
+            query: args.query,
             apkPath: args.apkPath,
             url: args.url,
           });
@@ -860,12 +905,19 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
               retryable: false,
             });
           }
-          const result = await stopApp(getTransport(), args.device, args.packageName);
-          return formatJsonResult(result);
+          try {
+            const result = await stopApp(getTransport(), args.device, args.packageName);
+            snapshotCache.invalidate(result.serial);
+            return formatJsonResult(result);
+          } catch (error) {
+            invalidateSnapshotCache(args.device);
+            throw error;
+          }
         }
         case "open-url": {
           assertDisallowedFields('app_manage action="open-url"', {
             filter: args.filter,
+            query: args.query,
             apkPath: args.apkPath,
             packageName: args.packageName,
           });
@@ -876,8 +928,14 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
               retryable: false,
             });
           }
-          const result = await openUrl(getTransport(), args.device, args.url);
-          return formatJsonResult(result);
+          try {
+            const result = await openUrl(getTransport(), args.device, args.url);
+            snapshotCache.invalidate(result.serial);
+            return formatJsonResult(result);
+          } catch (error) {
+            invalidateSnapshotCache(args.device);
+            throw error;
+          }
         }
       }
     },
@@ -939,13 +997,23 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
         debloatOpts.packages = args.packages;
       }
 
-      const result = await runDebloat(
-        getTransport(),
-        catalog,
-        store,
-        debloatOpts as RunDebloatOptions,
-      );
-      return formatJsonResult(result);
+      try {
+        const result = await runDebloat(
+          getTransport(),
+          catalog,
+          store,
+          debloatOpts as RunDebloatOptions,
+        );
+        if (!debloatOpts.dryRun) {
+          snapshotCache.invalidate(result.serial);
+        }
+        return formatJsonResult(result);
+      } catch (error) {
+        if (!debloatOpts.dryRun) {
+          invalidateSnapshotCache(args.device);
+        }
+        throw error;
+      }
     },
   });
 
@@ -984,13 +1052,23 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
         applyOpts.serial = args.device;
       }
 
-      const result = await applyProfile(
-        getTransport(),
-        profile,
-        store,
-        applyOpts as ApplyProfileOptions,
-      );
-      return formatJsonResult(result);
+      try {
+        const result = await applyProfile(
+          getTransport(),
+          profile,
+          store,
+          applyOpts as ApplyProfileOptions,
+        );
+        if (!applyOpts.dryRun) {
+          snapshotCache.invalidate(result.serial);
+        }
+        return formatJsonResult(result);
+      } catch (error) {
+        if (!applyOpts.dryRun) {
+          invalidateSnapshotCache(args.device);
+        }
+        throw error;
+      }
     },
   });
 
@@ -1101,12 +1179,22 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
           if (deps.env !== undefined) {
             trashOpts.env = deps.env;
           }
-          const result = await trashStorage(
-            getTransport(),
-            store,
-            trashOpts as TrashStorageOptions,
-          );
-          return formatJsonResult(result);
+          try {
+            const result = await trashStorage(
+              getTransport(),
+              store,
+              trashOpts as TrashStorageOptions,
+            );
+            if (!trashOpts.dryRun) {
+              snapshotCache.invalidate(result.serial);
+            }
+            return formatJsonResult(result);
+          } catch (error) {
+            if (!trashOpts.dryRun) {
+              invalidateSnapshotCache(args.device);
+            }
+            throw error;
+          }
         }
         case "move": {
           assertDisallowedFields('storage_manage action="move"', {
@@ -1143,12 +1231,22 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
           if (deps.env !== undefined) {
             moveOpts.env = deps.env;
           }
-          const result = await moveStorage(
-            getTransport(),
-            store,
-            moveOpts as MoveStorageOptions,
-          );
-          return formatJsonResult(result);
+          try {
+            const result = await moveStorage(
+              getTransport(),
+              store,
+              moveOpts as MoveStorageOptions,
+            );
+            if (!moveOpts.dryRun) {
+              snapshotCache.invalidate(result.serial);
+            }
+            return formatJsonResult(result);
+          } catch (error) {
+            if (!moveOpts.dryRun) {
+              invalidateSnapshotCache(args.device);
+            }
+            throw error;
+          }
         }
       }
     },
@@ -1167,13 +1265,19 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
     },
     execute: async (args) => {
       const store = buildHistoryStore(deps);
-      const result = await undoHistory(
-        getTransport(),
-        store,
-        args.historyId,
-        args.device,
-      );
-      return formatJsonResult(result);
+      try {
+        const result = await undoHistory(
+          getTransport(),
+          store,
+          args.historyId,
+          args.device,
+        );
+        snapshotCache.invalidate(result.serial);
+        return formatJsonResult(result);
+      } catch (error) {
+        invalidateSnapshotCache(args.device);
+        throw error;
+      }
     },
   });
 
@@ -1194,6 +1298,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
       if (args.mode === "screenshot") {
         assertDisallowedFields('ui_snapshot mode="screenshot"', {
           maxNodes: args.maxNodes,
+          format: args.format,
         });
         const screenshotOpts: {
           guardOptions: UiGuardOptions;
@@ -1267,9 +1372,11 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
       const snapshotOpts: {
         guardOptions: UiGuardOptions;
         maxNodes?: number;
+        snapshotCache: UiSnapshotCache;
         env?: NodeJS.ProcessEnv;
       } = {
         guardOptions,
+        snapshotCache,
       };
       if (args.maxNodes !== undefined) {
         snapshotOpts.maxNodes = args.maxNodes;
@@ -1283,7 +1390,8 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
         args.device,
         snapshotOpts as CaptureUiSnapshotOptions,
       );
-      return formatJsonResult(result);
+      const format: UiSnapshotFormat = args.format ?? "compact";
+      return formatJsonResult(format === "full" ? result : formatCompactUiSnapshot(result));
     },
   });
 
@@ -1308,11 +1416,13 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
         maxNodes?: number;
         driver?: UiDriver;
         scrcpyManager: ScrcpySessionManager;
+        snapshotCache: UiSnapshotCache;
         env?: NodeJS.ProcessEnv;
       } = {
         actions: args.actions,
         guardOptions,
         scrcpyManager: getScrcpyManager(),
+        snapshotCache,
       };
       if (deps.env !== undefined) {
         actOpts.env = deps.env;
@@ -1335,6 +1445,13 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
         args.device,
         actOpts as RunUiActionsOptions,
       );
+      const format: UiSnapshotFormat = args.format ?? "compact";
+      if (result.snapshot !== undefined && format === "compact") {
+        return formatJsonResult({
+          ...result,
+          snapshot: formatCompactUiSnapshot(result.snapshot),
+        });
+      }
       return formatJsonResult(result);
     },
   });
@@ -1381,6 +1498,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   const originalClose = mcpServer.close.bind(mcpServer);
   mcpServer.close = async (): Promise<void> => {
     closed = true;
+    snapshotCache.close();
     try {
       await waitForInFlightCalls();
       await originalClose();
@@ -1391,6 +1509,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
 
   mcpServer.server.onclose = () => {
     closed = true;
+    snapshotCache.close();
     void closeTransport();
   };
 

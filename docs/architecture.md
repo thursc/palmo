@@ -20,17 +20,17 @@ src/
 │   │   └── diagnostics.ts    # Enriched device listing, info, and structured diagnostics
 │   ├── apps/
 │   │   ├── uad.ts            # External UAD-ng catalog sync/load (zod-validated, outside Git)
-│   │   ├── apps.ts           # listApps (--user 0), installApp, launchApp, stopApp, openUrl
+│   │   ├── apps.ts           # listApps (--user 0, query), compact list, install/launch/stop/openUrl
 │   │   └── debloat.ts        # Safe UAD-ng debloat planner/executor with anti-bootloop & undo
 │   ├── profiles/
 │   │   └── profiles.ts       # Strict YAML ProfileSchema, loadProfile, applyProfile, verifyProfile
 │   ├── storage/
 │   │   └── storage.ts        # Sandboxed /sdcard analysis, listing, reversible trash & move
 │   └── ui/
-│       ├── snapshot.ts       # Compact XML UI pruner (e1..eN + stateHash) + TOCTOU guard
+│       ├── snapshot.ts       # XML UI pruner, compact formatter, UiSnapshotCache & TOCTOU guard
 │       ├── scrcpy.ts         # Optional scrcpy v3 fast-path, pinned SHA-256 sync, ffmpeg decoder
 │       ├── screenshot.ts     # On-demand PNG capture (scrcpy+ffmpeg or screencap) + native zlib resize
-│       └── actions.ts        # Batched UI actions, expectedStateHash, UiWindowContext & ref checks
+│       └── actions.ts        # Batched UI actions, cache reuse, same-package transitions & ref checks
 ├── cli/
 │   └── index.ts              # Thin CLI adapter ("palmo")
 └── mcp/
@@ -46,14 +46,14 @@ Static policy lists live in `policies/` (`sensitive-apps.yaml` and `oem-protecte
 
 - **Protocol:** `TangoAdbTransport` uses `@yume-chan/adb` and `@yume-chan/adb-server-node-tcp` (MIT) to talk over TCP to the official local Google ADB server (`127.0.0.1:5037`). This eliminates repeated `adb` process spawns and works identically on Windows, Linux, and macOS without native compilation.
 - **Bootstrap:** if `127.0.0.1:5037` is not running, Palmo attempts to start `PALMO_ADB_PATH` (or `adb` on `PATH`) and returns a structured `PalmoError` if unavailable.
-- **Concurrency & Bounds:** mutating operations targeting the same device serial are serialized through an in-process `SerialQueue`. Shell invocations enforce timeouts and bounded output (`maxOutputBytes`). Binary streams (`screencap`) use `shellBinary` to avoid CRLF corruption, and APK installation transfers via ADB sync with temporary file cleanup in `finally`.
+- **Concurrency & Bounds:** mutating operations targeting the same device serial are serialized through an in-process `SerialQueue` (while explicit read-only/cleanup `allowConcurrent: true` calls—such as parallel `dumpsys` checks, `analyzeStorage` probes/scans, and post-flight temp XML `rm -f`—can overlap between sequential barriers on a coalesced ADB session). Shell invocations enforce timeouts and bounded output (`maxOutputBytes`). Binary streams (`screencap`) use `shellBinary` to avoid CRLF corruption, and APK installation transfers via ADB sync with temporary file cleanup in `finally`.
 - **Validation & Escaping:** `src/core/adb/escape.ts` enforces strict package name, `settings` namespace/key, and `http://`/`https://` URL validation (rejecting `tel:`, `sms:`, `ussd:`, and `intent://`) and applies POSIX single-quote escaping (`escapePosixArg`, `buildShellCommand`) to all shell arguments.
 
 ---
 
 ## Privacy Guard (`strict` / `open`) & `UiWindowContext`
 
-- **`strict` mode (default):** fail-closed protection for personal devices. Before and after UI reads/captures, `assertUiAllowed` inspects `dumpsys activity activities` and `dumpsys window windows` to block execution with `POLICY_BLOCKED` whenever:
+- **`strict` mode (default):** fail-closed protection for personal devices. Before and after UI reads/captures, `assertUiAllowed` inspects `dumpsys activity activities` and `dumpsys window windows` concurrently (`Promise.allSettled` with deterministic error priority) to block execution with `POLICY_BLOCKED` whenever:
   - A foreground or visible app matches `policies/sensitive-apps.yaml` (banking, wallets, 2FA authenticators, password managers).
   - Any visible window sets `FLAG_SECURE`.
   - The lock screen is active (`KEYGUARD_ACTIVE`).
@@ -62,7 +62,7 @@ Static policy lists live in `policies/` (`sensitive-apps.yaml` and `oem-protecte
   - System dumpsys output is malformed or cannot be reliably parsed (fail-closed).
 - Reading notifications and clipboard is prohibited in `strict` mode (`assertPrivacySafeCommand`), and `runUiActions` refuses `NOTIFICATION` / `KEYCODE_NOTIFICATION` / `83` key events (including trimmed/case-insensitive notification key variants) in `strict` mode to prevent key-triggered shade expansion (arbitrary swipe gestures are not blocked by key filtering, but `NOTIFICATION_SHADE_ACTIVE` blocks subsequent UI operations as soon as the shade opens).
 - **`open` mode & `PALMO_FORCE_STRICT`:** `open` allows unrestricted UI control on dedicated test, kiosk, or automation devices without personal accounts. When `PALMO_FORCE_STRICT=1` (or `true`) is set in the host process environment or an explicit `env`, `checkUiAccess` unconditionally rejects `mode: "open"` with `FORCE_STRICT_ENFORCED` (`POLICY_BLOCKED`) even if a caller passes an empty `env`.
-- **`UiWindowContext`:** reuses the already-fetched dumpsys state to snapshot visible activities, `mFocusedApp`, `mCurrentFocus` (including window token), and visible non-IME windows. Only legitimate input method windows (`ty=INPUT_METHOD` outside `InsetsFrameProvider`) are excluded from mid-batch drift comparisons—never from security checks.
+- **`UiWindowContext`:** reuses the already-fetched dumpsys state to snapshot visible activities, resumed package(s), `mFocusedApp`, `mCurrentFocus` (token + resolved owning package), display rotation, and visible non-IME windows. Only legitimate input method windows (`ty=INPUT_METHOD` / `2011` outside `InsetsFrameProvider`) are excluded from mid-batch drift comparisons—never from security checks. `isSamePackageUiTransitionAllowed` permits same-package window/activity/popup/SystemUI-bar transitions only for post-mutation `type`/`key` steps (and `type(ref)` text injection after its own focus tap), while still blocking cross-package changes, missing/ambiguous resumed packages, null focus, rotation changes, or any non-IME/non-system-bar/non-same-app visible window.
 
 ---
 
@@ -89,7 +89,7 @@ Static policy lists live in `policies/` (`sensitive-apps.yaml` and `oem-protecte
 ## Sandboxed Shared Storage (`src/core/storage/storage.ts`)
 
 - **Strict `/sdcard` sandbox:** `normalizeStoragePath` and `validateStoragePath` restrict every storage operation to shared Android user storage (`/sdcard` or `/storage/emulated/0`, canonicalized to `/sdcard`), rejecting NUL/control characters, backslashes, relative dot segments (`.` / `..`), non-`/sdcard` paths, and mutations targeting `/sdcard` itself or `/sdcard/.palmo-trash`. Every shell path is single-quote escaped via `escapePosixArg` / `buildShellCommand`, and all four operations (`analyzeStorage`, `listStorage`, `trashStorage`, `moveStorage`) serialize per device through `transport.enqueue`.
-- **Portable read-only inspection:** `analyzeStorage` and `listStorage` inspect metadata only (never file contents) using Android toybox-compatible `du -k`, `find`, and `stat -c`, tolerating Android 11–16 permission-denied warnings on restricted subdirectories while refusing symlinks inside `/sdcard`.
+- **Portable read-only inspection:** `analyzeStorage` and `listStorage` inspect metadata only (never file contents) using Android toybox-compatible `du -k`, `find`, and `stat -c`, tolerating Android 11–16 permission-denied warnings on restricted subdirectories while refusing symlinks inside `/sdcard`. Inside `analyzeStorage`'s `transport.enqueue` barrier, independent read-only probes (`targetPath`, `Download`, `.palmo-trash`) and independent read-only scans (`du`, `find`, APK scan, trash `du`) run concurrently via `allowConcurrent: true` + `Promise.allSettled` with deterministic error priority.
 - **Reversible quarantine & protected-path guard:** `trashStorage` and `moveStorage` default to `dryRun: true` and `guardMode: "strict"`, never execute `rm -rf`, verify source/destination non-symlink and non-overwrite invariants, and in `strict` mode block mutations targeting `/sdcard/DCIM` (including `DCIM/Camera`), `/sdcard/Android/data`, `/sdcard/Android/obb`, WhatsApp `Databases`/`Backups`, or any ancestor directory containing them. `PALMO_FORCE_STRICT=1` unconditionally blocks `guardMode: "open"` (`FORCE_STRICT_ENFORCED` / `POLICY_BLOCKED`). `trashStorage` moves items into `/sdcard/.palmo-trash/<historyId>/<index>_<sanitizedBasename>`, and both `trashStorage` and `moveStorage` record `storage_trash` / `storage_move` entries in `HistoryStore` for exact reverse replay via `undo`.
 
 ---
@@ -97,10 +97,12 @@ Static policy lists live in `policies/` (`sensitive-apps.yaml` and `oem-protecte
 ## UI Automation & `scrcpy` v3 Fast-Path
 
 ### Snapshot & Action Batching
-- `captureUiSnapshot` parses `uiautomator` XML into a compact list of actionable elements (`e1..eN`) with bounds and a deterministic `stateHash`, guarded by pre- and post-flight `strict` checks against TOCTOU races.
+- `captureUiSnapshot` parses `uiautomator` XML into a compact list of actionable elements (`e1..eN`) with bounds and a deterministic `stateHash`, guarded by pre- and post-flight `strict` checks against TOCTOU races while cleaning up the temporary remote XML concurrently with the post-flight check (and unconditionally in `finally`).
+- `formatCompactUiSnapshot` projects `UiSnapshot` into a concise `< 4 KB` representation (retaining `stateHash`, truthy flags, short `#id` suffixes, `@(x,y)` centers, and scrollable bounds). MCP `ui_snapshot` and `ui_act` (`thenSnapshot`) default to `format: "compact"` (with `format: "full"` available on demand), while CLI `palmo snap --json` preserves the full `UiElement[]` schema by default (`--compact` opt-in).
+- `UiSnapshotCache` (bounded, default 15 s TTL, managed by `src/mcp/server.ts`) lets `runUiActions` reuse a freshly captured `strict` snapshot when `(serial, maxNodes, expectedStateHash)` match **after** executing a live `assertUiAllowed` check and confirming `areUiWindowContextsEquivalent`; any miss, expiry, drift, or mutation falls back to a fresh dump or invalidates the cache.
 - `runUiActions` validates `expectedStateHash` before step 1 (aborting with `STALE_UI_STATE` and zero executed steps on mismatch).
-- During multi-step batches, legitimate same-screen updates (such as typing digits or opening the keyboard) do not trigger false positives:
-  - In `strict` mode, `UiWindowContext` catches unexpected app switches, Activity transitions, focus changes, or non-IME popups without running redundant `uiautomator dump` calls between coordinate or key steps.
+- During multi-step batches, legitimate same-screen and same-package typing transitions do not trigger false positives:
+  - In `strict` mode, `tap` and `swipe` steps enforce full `areUiWindowContextsEquivalent`, while post-mutation `type`/`key` steps (and `type(ref)` text injection after its own focus tap) allow same-package IME, autocomplete `PopupWindow`, and in-app search transitions under `isSamePackageUiTransitionAllowed` after a fresh `assertUiAllowed` check.
   - Subsequent steps targeting a `ref` (`e1..eN`) after a mutation, `wait`, or driver reconnect re-capture the XML tree, check screen rotation, and require a single unambiguous compatible match (`class`, `resourceId`, `editable`, `clickable`, `enabled`, non-editable text/desc, and position/dimension tolerances).
 
 ### `scrcpy` v3 Fast-Path & Screenshots
@@ -123,12 +125,12 @@ Static policy lists live in `policies/` (`sensitive-apps.yaml` and `oem-protecte
 | `device_list` | `palmo devices` | List connected devices |
 | `device_info` | `palmo info` | Device summary |
 | `device_diag` | `palmo diag` | Battery, wakelocks, RAM, and storage diagnostics |
-| `app_manage` | `palmo apps` / `install` / `launch` / `stop` / `open-url` | App lifecycle and safe URL opening |
+| `app_manage` | `palmo apps` / `install` / `launch` / `stop` / `open-url` | App lifecycle (`list` supports `query` + compact package list) and safe URL opening |
 | `debloat` | `palmo uad sync` / `palmo debloat` | UAD-ng catalog sync, dry-run, and safe debloat |
 | `profile_apply` | `palmo apply` / `palmo verify` | Dry-run, idempotent apply, and compliance check |
 | `storage_manage` | `palmo storage analyze` / `list` / `trash` / `move` | Sandboxed `/sdcard` analysis, listing, quarantine, and move |
 | `undo` | `palmo undo <id>` | Reverse recorded changes by history ID |
-| `ui_snapshot` | `palmo snap` / `palmo screenshot` | Compact UI tree (`e1..eN`) or on-demand PNG |
-| `ui_act` | `palmo act` | Batched UI input with drift and guard checks |
+| `ui_snapshot` | `palmo snap` / `palmo screenshot` | Compact UI tree (`format: "compact" \| "full"`, default `"compact"`) or on-demand PNG |
+| `ui_act` | `palmo act` | Batched UI input with guard-verified cache, drift checks, and optional `thenSnapshot` |
 
 On shutdown, the MCP server drains and closes active `ScrcpySessionManager` sessions and the ADB transport cleanly.

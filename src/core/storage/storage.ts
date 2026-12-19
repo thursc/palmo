@@ -203,6 +203,25 @@ function buildShellOptions(timeoutMs: number | undefined): ShellExecOptions | un
   return timeoutMs !== undefined ? { timeoutMs } : undefined;
 }
 
+function buildConcurrentShellOptions(timeoutMs: number | undefined): ShellExecOptions {
+  return timeoutMs !== undefined
+    ? { timeoutMs, allowConcurrent: true }
+    : { allowConcurrent: true };
+}
+
+function callShellSafely(
+  transport: AdbTransport,
+  serial: string,
+  command: string | readonly string[],
+  options?: ShellExecOptions,
+): Promise<ShellExecResult> {
+  try {
+    return Promise.resolve(transport.shell(serial, command, options));
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
 function validatePositiveLimit(limit: number | undefined, defaultValue: number): number {
   const value = limit ?? defaultValue;
   if (!Number.isInteger(value) || value < 1 || value > MAX_STORAGE_LIST_LIMIT) {
@@ -663,12 +682,25 @@ export async function analyzeStorage(
   const limit = validatePositiveLimit(opts.limit, DEFAULT_ANALYZE_LIMIT);
   const minSizeMb = validateMinSizeMb(opts.minSizeMb);
   const minSizeBytes = Math.floor(minSizeMb * BYTES_PER_MIB);
-  const shellOpts = buildShellOptions(opts.timeoutMs);
+  const concurrentShellOpts = buildConcurrentShellOptions(opts.timeoutMs);
 
   const device = await resolveDevice(transport, opts.serial);
 
   return transport.enqueue(device.serial, async () => {
-    const targetKind = await probeStoragePath(transport, device.serial, targetPath, shellOpts);
+    const [targetProbeSettled, downloadProbeSettled, trashProbeSettled] = await Promise.allSettled([
+      probeStoragePath(transport, device.serial, targetPath, concurrentShellOpts),
+      targetPath === STORAGE_DOWNLOAD_ROOT
+        ? Promise.resolve<StorageProbeKind | null>(null)
+        : probeStoragePath(transport, device.serial, STORAGE_DOWNLOAD_ROOT, concurrentShellOpts),
+      targetPath === STORAGE_TRASH_ROOT
+        ? Promise.resolve<StorageProbeKind | null>(null)
+        : probeStoragePath(transport, device.serial, STORAGE_TRASH_ROOT, concurrentShellOpts),
+    ]);
+
+    if (targetProbeSettled.status === "rejected") {
+      throw targetProbeSettled.reason;
+    }
+    const targetKind = targetProbeSettled.value;
     if (targetKind === "symlink") {
       throw new PalmoError({
         code: "POLICY_BLOCKED",
@@ -691,10 +723,19 @@ export async function analyzeStorage(
       });
     }
 
+    if (downloadProbeSettled.status === "rejected") {
+      throw downloadProbeSettled.reason;
+    }
+    const downloadKind =
+      targetPath === STORAGE_DOWNLOAD_ROOT ? targetKind : downloadProbeSettled.value;
+
+    if (trashProbeSettled.status === "rejected") {
+      throw trashProbeSettled.reason;
+    }
+    const trashKind =
+      targetPath === STORAGE_TRASH_ROOT ? targetKind : trashProbeSettled.value;
+
     const duCmd = buildShellCommand(["du", "-k", "-H", "-d", "1", targetPath]);
-    const duRes = await transport.shell(device.serial, duCmd, shellOpts);
-    assertReadOnlyScanResult(duRes, `du "${targetPath}"`);
-    const topDirectories = parseDuDirectoriesOutput(duRes.stdout, targetPath, limit);
 
     const findArgs: string[] = ["find", "-H", targetPath, "-type", "f"];
     if (minSizeBytes > 0) {
@@ -702,57 +743,81 @@ export async function analyzeStorage(
     }
     findArgs.push("-exec", "stat", "-c", "%s %n", "{}", "+");
     const findCmd = buildShellCommand(findArgs);
-    const findRes = await transport.shell(device.serial, findCmd, shellOpts);
-    assertReadOnlyScanResult(findRes, `find "${targetPath}"`);
-    const largestFiles = parseStatFilesOutput(findRes.stdout, targetPath, {
+
+    const apkCmd =
+      downloadKind === "dir"
+        ? buildShellCommand([
+            "find",
+            STORAGE_DOWNLOAD_ROOT,
+            "-type",
+            "f",
+            "-iname",
+            "*.apk",
+            "-exec",
+            "stat",
+            "-c",
+            "%s %n",
+            "{}",
+            "+",
+          ])
+        : null;
+
+    const trashDuCmd =
+      trashKind === "dir"
+        ? buildShellCommand(["du", "-k", "-s", STORAGE_TRASH_ROOT])
+        : null;
+
+    const [duSettled, findSettled, apkSettled, trashDuSettled] = await Promise.allSettled([
+      callShellSafely(transport, device.serial, duCmd, concurrentShellOpts),
+      callShellSafely(transport, device.serial, findCmd, concurrentShellOpts),
+      apkCmd !== null
+        ? callShellSafely(transport, device.serial, apkCmd, concurrentShellOpts)
+        : Promise.resolve<ShellExecResult | null>(null),
+      trashDuCmd !== null
+        ? callShellSafely(transport, device.serial, trashDuCmd, concurrentShellOpts)
+        : Promise.resolve<ShellExecResult | null>(null),
+    ]);
+
+    if (duSettled.status === "rejected") {
+      throw duSettled.reason;
+    }
+    assertReadOnlyScanResult(duSettled.value, `du "${targetPath}"`);
+    const topDirectories = parseDuDirectoriesOutput(duSettled.value.stdout, targetPath, limit);
+
+    if (findSettled.status === "rejected") {
+      throw findSettled.reason;
+    }
+    assertReadOnlyScanResult(findSettled.value, `find "${targetPath}"`);
+    const largestFiles = parseStatFilesOutput(findSettled.value.stdout, targetPath, {
       minSizeBytes,
       limit,
     });
 
     let staleApks: readonly StorageFileEntry[] = [];
-    const downloadKind = await probeStoragePath(
-      transport,
-      device.serial,
-      STORAGE_DOWNLOAD_ROOT,
-      shellOpts,
-    );
-    if (downloadKind === "dir") {
-      const apkCmd = buildShellCommand([
-        "find",
-        STORAGE_DOWNLOAD_ROOT,
-        "-type",
-        "f",
-        "-iname",
-        "*.apk",
-        "-exec",
-        "stat",
-        "-c",
-        "%s %n",
-        "{}",
-        "+",
-      ]);
-      const apkRes = await transport.shell(device.serial, apkCmd, shellOpts);
-      assertReadOnlyScanResult(apkRes, `find APKs in "${STORAGE_DOWNLOAD_ROOT}"`);
-      staleApks = parseStatFilesOutput(apkRes.stdout, STORAGE_DOWNLOAD_ROOT, {
-        minSizeBytes: 0,
-        limit,
-        excludeTrash: true,
-        extensionLower: ".apk",
-      });
+    if (apkCmd !== null) {
+      if (apkSettled.status === "rejected") {
+        throw apkSettled.reason;
+      }
+      if (apkSettled.value !== null) {
+        assertReadOnlyScanResult(apkSettled.value, `find APKs in "${STORAGE_DOWNLOAD_ROOT}"`);
+        staleApks = parseStatFilesOutput(apkSettled.value.stdout, STORAGE_DOWNLOAD_ROOT, {
+          minSizeBytes: 0,
+          limit,
+          excludeTrash: true,
+          extensionLower: ".apk",
+        });
+      }
     }
 
     let trashSizeBytes = 0;
-    const trashKind = await probeStoragePath(
-      transport,
-      device.serial,
-      STORAGE_TRASH_ROOT,
-      shellOpts,
-    );
-    if (trashKind === "dir") {
-      const trashDuCmd = buildShellCommand(["du", "-k", "-s", STORAGE_TRASH_ROOT]);
-      const trashDuRes = await transport.shell(device.serial, trashDuCmd, shellOpts);
-      assertReadOnlyScanResult(trashDuRes, `du "${STORAGE_TRASH_ROOT}"`);
-      trashSizeBytes = parseDuSummaryBytes(trashDuRes.stdout);
+    if (trashDuCmd !== null) {
+      if (trashDuSettled.status === "rejected") {
+        throw trashDuSettled.reason;
+      }
+      if (trashDuSettled.value !== null) {
+        assertReadOnlyScanResult(trashDuSettled.value, `du "${STORAGE_TRASH_ROOT}"`);
+        trashSizeBytes = parseDuSummaryBytes(trashDuSettled.value.stdout);
+      }
     }
 
     return {

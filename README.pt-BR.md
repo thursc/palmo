@@ -87,7 +87,8 @@ palmo diag                          # Diagnóstico estruturado (bateria, wakeloc
 
 ### Aplicativos e URLs
 ```bash
-palmo apps                          # Lista apps do usuário primário (--user, --system ou --disabled)
+palmo apps                          # Lista apps do usuário primário (--user, --system, --disabled, --query <texto>)
+palmo apps --user --query maps      # Filtra pacotes instalados por substring (case-insensitive)
 palmo install ./app.apk             # Instala um APK local no aparelho
 palmo launch com.example.app        # Abre um aplicativo pelo nome do pacote
 palmo stop com.example.app          # Fecha (force-stop) um aplicativo pelo nome do pacote
@@ -134,13 +135,14 @@ palmo undo <historyId>                                             # Restaura ar
 ### Controle de tela (modo `strict` por padrão)
 ```bash
 palmo scrcpy sync                                            # Opcional: baixa e verifica scrcpy-server v3.3.4 (--force para refazer)
-palmo snap                                                   # Árvore compacta de elementos clicáveis (e1..eN) + stateHash
+palmo snap                                                   # Árvore compacta de elementos clicáveis (e1..eN) + stateHash (--compact com --json)
 palmo act --actions '[{"type":"tap","ref":"e1"}]' \
   --expected-hash <stateHash> --then-snapshot                # Executa lote de tap/type/swipe/key/wait
 palmo screenshot --out screen.png                            # Screenshot PNG redimensionado sob demanda
 ```
 
 - **Driver (`--driver auto|adb|scrcpy`):** o padrão `auto` usa `scrcpy` automaticamente quando disponível (`palmo scrcpy sync` e, para screenshots, também `ffmpeg`) e faz fallback para o ADB padrão (`input` / `screencap`) quando ausente. Usar `--driver scrcpy` explicitamente desativa o fallback e exige `scrcpy-server` (e `ffmpeg` em `screenshot`).
+- **Formato de snapshot:** na CLI, `palmo snap --json` mantém o schema completo `UiElement[]` por padrão (use `--compact` para linhas concisas por elemento). No MCP, `ui_snapshot` (`mode: "snapshot"`) e `ui_act` (`thenSnapshot: true`) aceitam `format: "compact" | "full"` com padrão `"compact"` (`< 4 KB` em telas típicas) e usam um cache de snapshot de TTL curto verificado ao vivo pelo guarda para evitar dumps duplicados antes de `ui_act`.
 - **Modo de guarda (`--mode strict|open`):** o padrão é `strict` e é informado por chamada CLI ou MCP (nunca persistido por `palmo apply`). Use `--mode open` apenas em aparelhos dedicados sem contas pessoais. Use `--lock-ui` (`lockUiByDefault`) / `--allow-ui` (`allowUi`) por chamada para restringir o acesso de tela em modo `strict`.
 
 ---

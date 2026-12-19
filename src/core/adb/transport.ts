@@ -48,6 +48,7 @@ export interface AdbDeviceSummary {
 export interface ShellExecOptions {
   readonly timeoutMs?: number;
   readonly maxOutputBytes?: number;
+  readonly allowConcurrent?: boolean;
 }
 
 export interface ShellExecResult {
@@ -142,8 +143,13 @@ export interface TangoAdbTransportOptions {
   readonly startServer?: (adbBin: string, timeoutMs: number) => Promise<void>;
 }
 
+export interface SerialQueueEnqueueOptions {
+  readonly concurrent?: boolean;
+}
+
 interface SerialScope {
   tail: Promise<unknown>;
+  serialTail: Promise<unknown>;
   closed: boolean;
   readonly parent: SerialScope | null;
 }
@@ -151,14 +157,21 @@ interface SerialScope {
 /**
  * Per-serial sequential execution queue with scoped AsyncLocalStorage re-entrancy:
  * nested sequential calls do not deadlock, concurrent inner calls serialize strictly
- * (peak concurrency = 1), and escaped callbacks from closed scopes fall back to the
- * nearest open ancestor or root queue so they never overlap a later turn.
+ * by default (peak concurrency = 1) while explicit `{ concurrent: true }` read-only
+ * calls run concurrently between sequential barriers, and escaped callbacks from
+ * closed scopes fall back to the nearest open ancestor or root queue so they never
+ * overlap a later turn.
  */
 export class SerialQueue {
   readonly #rootScopes = new Map<string, SerialScope>();
   readonly #activeScopes = new AsyncLocalStorage<ReadonlyMap<string, SerialScope>>();
 
-  enqueue<T>(serial: string, task: () => Promise<T>): Promise<T> {
+  enqueue<T>(
+    serial: string,
+    task: () => Promise<T>,
+    options: SerialQueueEnqueueOptions = {},
+  ): Promise<T> {
+    const concurrent = options.concurrent === true;
     const active = this.#activeScopes.getStore();
     let candidate: SerialScope | null = active?.get(serial) ?? null;
     while (candidate !== null && candidate.closed) {
@@ -166,16 +179,21 @@ export class SerialQueue {
     }
 
     if (candidate !== null) {
-      return this.#runOnScope(serial, candidate, active, task, false);
+      return this.#runOnScope(serial, candidate, active, task, false, concurrent);
     }
 
     let rootScope = this.#rootScopes.get(serial);
     if (rootScope === undefined) {
-      rootScope = { tail: Promise.resolve(), closed: false, parent: null };
+      rootScope = {
+        tail: Promise.resolve(),
+        serialTail: Promise.resolve(),
+        closed: false,
+        parent: null,
+      };
       this.#rootScopes.set(serial, rootScope);
     }
 
-    return this.#runOnScope(serial, rootScope, active, task, true);
+    return this.#runOnScope(serial, rootScope, active, task, true, concurrent);
   }
 
   #runOnScope<T>(
@@ -184,10 +202,12 @@ export class SerialQueue {
     active: ReadonlyMap<string, SerialScope> | undefined,
     task: () => Promise<T>,
     isRoot: boolean,
+    concurrent: boolean,
   ): Promise<T> {
-    const previous = scope.tail;
+    const previous = concurrent ? scope.serialTail : scope.tail;
     const childScope: SerialScope = {
       tail: Promise.resolve(),
+      serialTail: Promise.resolve(),
       closed: false,
       parent: isRoot ? null : scope,
     };
@@ -215,12 +235,18 @@ export class SerialQueue {
       () => undefined,
       () => undefined,
     );
-    scope.tail = settled;
+    const nextTail = concurrent
+      ? Promise.all([scope.tail, settled]).then(() => undefined)
+      : settled;
+    scope.tail = nextTail;
+    if (!concurrent) {
+      scope.serialTail = settled;
+    }
 
     if (isRoot) {
-      void settled.finally(() => {
+      void nextTail.finally(() => {
         const current = this.#rootScopes.get(serial);
-        if (current === scope && current.tail === settled) {
+        if (current === scope && current.tail === nextTail) {
           this.#rootScopes.delete(serial);
         }
       });
@@ -799,6 +825,13 @@ function toDeviceSummary(device: AdbServerClient.Device): AdbDeviceSummary {
   return summary;
 }
 
+interface PendingAdbSession {
+  readonly promise: Promise<AdbSessionLike>;
+  readonly closedController: AbortController;
+  waiters: number;
+  abandoned: boolean;
+}
+
 export class TangoAdbTransport implements AdbTransport {
   readonly #host: string;
   readonly #port: number;
@@ -810,6 +843,7 @@ export class TangoAdbTransport implements AdbTransport {
   readonly #startServer: (adbBin: string, timeoutMs: number) => Promise<void>;
   readonly #queue = new SerialQueue();
   readonly #adbSessions = new Map<string, AdbSessionLike>();
+  readonly #pendingSessions = new Map<string, PendingAdbSession>();
   #bootstrapPromise: Promise<void> | null = null;
 
   constructor(options: TangoAdbTransportOptions = {}) {
@@ -880,17 +914,20 @@ export class TangoAdbTransport implements AdbTransport {
       });
     }
 
-    return this.enqueue(serial, () =>
-      this.#withBootstrap(
-        () => this.#execShellAttempt(serial, commandString, timeoutMs, maxOutputBytes),
-        serial,
-        async () => {
-          const cached = this.#adbSessions.get(serial);
-          if (cached !== undefined) {
-            await this.#evictSession(serial, cached);
-          }
-        },
-      ),
+    return this.#queue.enqueue(
+      serial,
+      () =>
+        this.#withBootstrap(
+          () => this.#execShellAttempt(serial, commandString, timeoutMs, maxOutputBytes),
+          serial,
+          async () => {
+            const cached = this.#adbSessions.get(serial);
+            if (cached !== undefined) {
+              await this.#evictSession(serial, cached);
+            }
+          },
+        ),
+      options.allowConcurrent === true ? { concurrent: true } : undefined,
     );
   }
 
@@ -1158,6 +1195,11 @@ export class TangoAdbTransport implements AdbTransport {
   }
 
   async close(): Promise<void> {
+    for (const pending of this.#pendingSessions.values()) {
+      pending.abandoned = true;
+      pending.closedController.abort();
+    }
+    this.#pendingSessions.clear();
     const sessions = [...this.#adbSessions.values()];
     this.#adbSessions.clear();
     await Promise.allSettled(sessions.map((session) => session.close()));
@@ -1187,16 +1229,7 @@ export class TangoAdbTransport implements AdbTransport {
     if (cached !== undefined) {
       return cached;
     }
-
-    const sessionPromise = this.#client.createAdb({ serial });
-    const created = await waitOrAbort(sessionPromise, signal);
-    if (!created.settled) {
-      void sessionPromise.then(
-        (lateSession) => {
-          void lateSession.close().catch(() => undefined);
-        },
-        () => undefined,
-      );
+    if (signal.aborted) {
       throw new PalmoError({
         code: "SHELL_TIMEOUT",
         message: `Shell command timed out after ${timeoutMs}ms while opening ADB session for device "${serial}".`,
@@ -1204,21 +1237,98 @@ export class TangoAdbTransport implements AdbTransport {
       });
     }
 
-    const session = created.value;
-    this.#adbSessions.set(serial, session);
-    void session.disconnected.then(
-      () => {
-        if (this.#adbSessions.get(serial) === session) {
-          this.#adbSessions.delete(serial);
+    let pending = this.#pendingSessions.get(serial);
+    if (pending === undefined) {
+      const sessionPromise = this.#client.createAdb({ serial });
+      const createdPending: PendingAdbSession = {
+        promise: sessionPromise,
+        closedController: new AbortController(),
+        waiters: 1,
+        abandoned: false,
+      };
+      this.#pendingSessions.set(serial, createdPending);
+      void sessionPromise.then(
+        (session) => {
+          if (this.#pendingSessions.get(serial) === createdPending) {
+            this.#pendingSessions.delete(serial);
+          }
+          if (createdPending.abandoned || createdPending.waiters <= 0) {
+            void session.close().catch(() => undefined);
+            return;
+          }
+          this.#adbSessions.set(serial, session);
+          void session.disconnected.then(
+            () => {
+              if (this.#adbSessions.get(serial) === session) {
+                this.#adbSessions.delete(serial);
+              }
+            },
+            () => {
+              if (this.#adbSessions.get(serial) === session) {
+                this.#adbSessions.delete(serial);
+              }
+            },
+          );
+        },
+        () => {
+          if (this.#pendingSessions.get(serial) === createdPending) {
+            this.#pendingSessions.delete(serial);
+          }
+        },
+      );
+      pending = createdPending;
+    } else {
+      pending.waiters += 1;
+    }
+
+    const combinedSignal = AbortSignal.any([signal, pending.closedController.signal]);
+    try {
+      const created = await waitOrAbort(pending.promise, combinedSignal);
+      if (pending.abandoned) {
+        pending.waiters = Math.max(0, pending.waiters - 1);
+        throw new PalmoError({
+          code: "ADB_UNAVAILABLE",
+          message: `ADB transport was closed while opening session for device "${serial}".`,
+          retryable: false,
+        });
+      }
+      if (!created.settled) {
+        pending.waiters = Math.max(0, pending.waiters - 1);
+        if (pending.waiters === 0) {
+          pending.abandoned = true;
+          if (this.#pendingSessions.get(serial) === pending) {
+            this.#pendingSessions.delete(serial);
+          }
         }
-      },
-      () => {
-        if (this.#adbSessions.get(serial) === session) {
-          this.#adbSessions.delete(serial);
-        }
-      },
-    );
-    return session;
+        throw new PalmoError({
+          code: "SHELL_TIMEOUT",
+          message: `Shell command timed out after ${timeoutMs}ms while opening ADB session for device "${serial}".`,
+          retryable: true,
+        });
+      }
+      this.#assertActiveSession(serial, created.value);
+      return created.value;
+    } catch (error) {
+      if (
+        !(
+          error instanceof PalmoError &&
+          (error.code === "SHELL_TIMEOUT" || error.code === "ADB_UNAVAILABLE")
+        )
+      ) {
+        pending.waiters = Math.max(0, pending.waiters - 1);
+      }
+      throw error;
+    }
+  }
+
+  #assertActiveSession(serial: string, session: AdbSessionLike): void {
+    if (this.#adbSessions.get(serial) !== session) {
+      throw new PalmoError({
+        code: "ADB_UNAVAILABLE",
+        message: `ADB transport was closed while opening session for device "${serial}".`,
+        retryable: false,
+      });
+    }
   }
 
   async #evictSession(serial: string, session: AdbSessionLike): Promise<void> {
@@ -1311,6 +1421,7 @@ export class TangoAdbTransport implements AdbTransport {
 
     try {
       adb = await this.#getOrCreateSession(serial, abortController.signal, timeoutMs);
+      this.#assertActiveSession(serial, adb);
 
       const shellProtocol = adb.subprocess.shellProtocol;
       if (shellProtocol?.isSupported) {
@@ -1466,6 +1577,7 @@ export class TangoAdbTransport implements AdbTransport {
 
     try {
       adb = await this.#getOrCreateSession(serial, abortController.signal, timeoutMs);
+      this.#assertActiveSession(serial, adb);
 
       const shellProtocol = adb.subprocess.shellProtocol;
       if (shellProtocol?.isSupported) {
@@ -1689,6 +1801,7 @@ export class TangoAdbTransport implements AdbTransport {
 
     try {
       adb = await this.#getOrCreateSession(serial, abortController.signal, totalTimeoutMs);
+      this.#assertActiveSession(serial, adb);
       if (typeof adb.sync !== "function") {
         throw new PalmoError({
           code: "UNSUPPORTED_TRANSPORT",

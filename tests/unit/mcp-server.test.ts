@@ -15,6 +15,7 @@ import {
   ScrcpySessionManager,
   type FastUiSession,
 } from "../../src/core/ui/scrcpy.js";
+import { UiSnapshotCache } from "../../src/core/ui/snapshot.js";
 import { runStdioMcpServer } from "../../src/mcp/index.js";
 import {
   createPalmoMcpServer,
@@ -612,10 +613,30 @@ describe("Palmo MCP server (stdio tools contract)", () => {
         arguments: { action: "list", filter: "user" },
       });
       expect(listRes.isError).not.toBe(true);
-      expect(getSingleTextJson(listRes)).toMatchObject({
+      const listPayload = getSingleTextJson(listRes) as {
+        serial: string;
+        filter: string;
+        count: number;
+        packages: string[];
+      };
+      expect(listPayload).toEqual({
         serial: "EMU-001",
         filter: "user",
         count: 1,
+        packages: ["com.example.user"],
+      });
+
+      const queryRes = await client.callTool({
+        name: "app_manage",
+        arguments: { action: "list", query: "BLOAT" },
+      });
+      expect(queryRes.isError).not.toBe(true);
+      expect(getSingleTextJson(queryRes)).toEqual({
+        serial: "EMU-001",
+        filter: "all",
+        query: "BLOAT",
+        count: 1,
+        packages: ["com.example.bloat.safe"],
       });
 
       const installRes = await client.callTool({
@@ -899,20 +920,40 @@ describe("Palmo MCP server (stdio tools contract)", () => {
     const { client, close } = await connectTestClient({ transport });
 
     try {
-      // 1. Default snapshot mode returns compact e1..eN + stateHash
+      // 1. Default snapshot mode returns compact e1..eN strings + stateHash (< 4 KB)
       const snapRes = await client.callTool({
         name: "ui_snapshot",
         arguments: { maxNodes: 50 },
       });
       expect(snapRes.isError).not.toBe(true);
       const snapPayload = getSingleTextJson(snapRes) as {
+        format: string;
         serial: string;
         stateHash: string;
-        elements: Array<{ ref: string; text: string }>;
+        elements: string[];
       };
+      expect(snapPayload.format).toBe("compact");
       expect(snapPayload.serial).toBe("EMU-001");
       expect(snapPayload.stateHash).toMatch(/^[0-9a-f]{16}$/);
-      expect(snapPayload.elements.map((el) => el.ref)).toEqual(["e1", "e2"]);
+      expect(snapPayload.elements).toHaveLength(2);
+      expect(snapPayload.elements[0]).toMatch(/^e1\s+Button\b/);
+      expect(snapPayload.elements[1]).toMatch(/^e2\s+EditText\b/);
+
+      // 1b. format="full" returns full UiElement[] objects with identical stateHash
+      const fullSnapRes = await client.callTool({
+        name: "ui_snapshot",
+        arguments: { maxNodes: 50, format: "full" },
+      });
+      expect(fullSnapRes.isError).not.toBe(true);
+      const fullSnapPayload = getSingleTextJson(fullSnapRes) as {
+        serial: string;
+        stateHash: string;
+        elements: Array<{ ref: string; text: string; clickable: boolean }>;
+      };
+      expect(fullSnapPayload.serial).toBe("EMU-001");
+      expect(fullSnapPayload.stateHash).toBe(snapPayload.stateHash);
+      expect(fullSnapPayload.elements.map((el) => el.ref)).toEqual(["e1", "e2"]);
+      expect(fullSnapPayload.elements[0]?.clickable).toBe(true);
 
       // 2. Screenshot mode returns native MCP image block (image/png base64) + short text summary
       const shotRes = await client.callTool({
@@ -946,7 +987,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       });
       expect(summary).not.toHaveProperty("base64");
 
-      // 3. ui_act executes batch with matching expectedStateHash and thenSnapshot
+      // 3. ui_act executes batch with matching expectedStateHash and compact thenSnapshot by default
       const actRes = await client.callTool({
         name: "ui_act",
         arguments: {
@@ -963,12 +1004,61 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       const actPayload = getSingleTextJson(actRes) as {
         executedCount: number;
         steps: Array<{ type: string; command?: string }>;
-        snapshot?: { stateHash: string };
+        snapshot?: { format?: string; stateHash: string; elements: string[] };
       };
       expect(actPayload.executedCount).toBe(3);
       expect(actPayload.steps[1]?.command).toBe("'input' 'text' <redacted>");
       expect(actPayload.steps[1]?.command).not.toContain("secret");
+      expect(actPayload.snapshot?.format).toBe("compact");
       expect(actPayload.snapshot?.stateHash).toBe(snapPayload.stateHash);
+      expect(actPayload.snapshot?.elements[0]).toMatch(/^e1\s+Button\b/);
+
+      // 3b. ui_act with format="full" returns full UiElement[] in thenSnapshot and reuses snapshot cache (only 1 dump!)
+      const dumpsBeforeCachedAct = state.shellCommands.filter((cmd) =>
+        cmd.includes("uiautomator"),
+      ).length;
+      const fullActRes = await client.callTool({
+        name: "ui_act",
+        arguments: {
+          actions: [{ type: "tap", ref: "e1" }],
+          expectedStateHash: snapPayload.stateHash,
+          thenSnapshot: true,
+          format: "full",
+        },
+      });
+      expect(fullActRes.isError).not.toBe(true);
+      const fullActPayload = getSingleTextJson(fullActRes) as {
+        executedCount: number;
+        snapshot?: { stateHash: string; elements: Array<{ ref: string; clickable: boolean }> };
+      };
+      expect(fullActPayload.executedCount).toBe(1);
+      expect(fullActPayload.snapshot?.elements.map((el) => el.ref)).toEqual(["e1", "e2"]);
+      const dumpsAfterCachedAct = state.shellCommands.filter((cmd) =>
+        cmd.includes("uiautomator"),
+      ).length;
+      expect(dumpsAfterCachedAct - dumpsBeforeCachedAct).toBe(1);
+
+      // 3c. app_manage(launch) invalidates the snapshot cache so the next ui_act dumps fresh
+      const launchInvalidation = await client.callTool({
+        name: "app_manage",
+        arguments: { action: "launch", packageName: "com.example.user" },
+      });
+      expect(launchInvalidation.isError).not.toBe(true);
+      const dumpsBeforeUncachedAct = state.shellCommands.filter((cmd) =>
+        cmd.includes("uiautomator"),
+      ).length;
+      const postLaunchAct = await client.callTool({
+        name: "ui_act",
+        arguments: {
+          actions: [{ type: "tap", ref: "e1" }],
+          expectedStateHash: snapPayload.stateHash,
+        },
+      });
+      expect(postLaunchAct.isError).not.toBe(true);
+      const dumpsAfterUncachedAct = state.shellCommands.filter((cmd) =>
+        cmd.includes("uiautomator"),
+      ).length;
+      expect(dumpsAfterUncachedAct - dumpsBeforeUncachedAct).toBe(1);
 
       // 4. ui_act forwards maxNodes to match truncated ui_snapshot hashes without false STALE_UI_STATE
       const truncatedSnapRes = await client.callTool({
@@ -1110,11 +1200,13 @@ describe("Palmo MCP server (stdio tools contract)", () => {
         { name: "app_manage", arguments: { action: "bogus" } },
         { name: "app_manage", arguments: { action: "install" } },
         { name: "app_manage", arguments: { action: "list", url: "https://example.org" } },
+        { name: "app_manage", arguments: { action: "launch", packageName: "com.example.user", query: "user" } },
         { name: "debloat", arguments: { action: "sync", device: "EMU-001" } },
         { name: "profile_apply", arguments: { action: "dry-run" } },
         { name: "undo", arguments: {} },
         { name: "ui_snapshot", arguments: { mode: "snapshot", maxDimension: 640 } },
         { name: "ui_snapshot", arguments: { mode: "screenshot", maxNodes: 10 } },
+        { name: "ui_snapshot", arguments: { mode: "screenshot", format: "compact" } },
         { name: "ui_act", arguments: { actions: [] } },
         { name: "ui_act", arguments: { actions: [{ type: "tap" }] } },
       ];
@@ -1624,16 +1716,26 @@ describe("Palmo MCP server (stdio tools contract)", () => {
     }
   });
 
-  it("executes storage_manage (analyze, list, trash, move + undo), respects injected historyStore, and validates parameters", async () => {
+  it("executes storage_manage (analyze, list, trash, move + undo), respects injected historyStore, invalidates snapshotCache on mutations, and validates parameters", async () => {
     const { transport, state } = createMockTransport();
     const customHistoryStore = new HistoryStore({ dataDir: createTempDir("palmo-mcp-storage-") });
+    const snapshotCache = new UiSnapshotCache();
     const { client, close } = await connectTestClient({
       transport,
       historyStore: customHistoryStore,
+      snapshotCache,
       env: {},
     });
 
     try {
+      // Seed snapshotCache via ui_snapshot
+      const seedSnap = await client.callTool({
+        name: "ui_snapshot",
+        arguments: {},
+      });
+      expect(seedSnap.isError).not.toBe(true);
+      expect(snapshotCache.get("EMU-001")).toBeDefined();
+
       const analyzeRes = await client.callTool({
         name: "storage_manage",
         arguments: { action: "analyze", path: "/sdcard", limit: 10, minSizeMb: 10 },
@@ -1645,6 +1747,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
         topDirectories: [{ path: "/sdcard/Download", sizeMb: 15 }],
         largestFiles: [{ path: "/sdcard/Download/stale.apk", sizeMb: 15 }],
       });
+      expect(snapshotCache.get("EMU-001")).toBeDefined();
 
       const listRes = await client.callTool({
         name: "storage_manage",
@@ -1657,8 +1760,9 @@ describe("Palmo MCP server (stdio tools contract)", () => {
         count: 1,
         entries: [{ name: "stale.apk", kind: "file" }],
       });
+      expect(snapshotCache.get("EMU-001")).toBeDefined();
 
-      // Default dryRun=true on trash
+      // Default dryRun=true on trash preserves snapshotCache
       const dryTrash = await client.callTool({
         name: "storage_manage",
         arguments: { action: "trash", paths: ["/sdcard/Download/stale.apk"] },
@@ -1670,8 +1774,9 @@ describe("Palmo MCP server (stdio tools contract)", () => {
         historyId: null,
         moved: [],
       });
+      expect(snapshotCache.get("EMU-001")).toBeDefined();
 
-      // Strict mode blocks protected path
+      // Strict mode blocks protected path (dryRun=true keeps snapshotCache)
       const blockedProtected = await client.callTool({
         name: "storage_manage",
         arguments: { action: "trash", paths: ["/sdcard/DCIM/Camera"] },
@@ -1680,8 +1785,9 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       expect(getSingleTextJson(blockedProtected)).toMatchObject({
         error: { code: "POLICY_BLOCKED", retryable: false },
       });
+      expect(snapshotCache.get("EMU-001")).toBeDefined();
 
-      // Apply move + undo via injected historyStore
+      // Apply move invalidates snapshotCache + undo via injected historyStore
       const moveRes = await client.callTool({
         name: "storage_manage",
         arguments: {
@@ -1692,6 +1798,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
         },
       });
       expect(moveRes.isError).not.toBe(true);
+      expect(snapshotCache.get("EMU-001")).toBeUndefined();
       const movePayload = getSingleTextJson(moveRes) as {
         moved: boolean;
         historyId: string;
@@ -1707,7 +1814,10 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       expect(undoMove.isError).not.toBe(true);
       expect(state.storageNodes.has("/sdcard/Download/stale.apk")).toBe(true);
 
-      // Apply trash + undo
+      // Re-seed snapshotCache, then apply trash -> invalidates snapshotCache
+      await client.callTool({ name: "ui_snapshot", arguments: {} });
+      expect(snapshotCache.get("EMU-001")).toBeDefined();
+
       const trashRes = await client.callTool({
         name: "storage_manage",
         arguments: {
@@ -1717,6 +1827,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
         },
       });
       expect(trashRes.isError).not.toBe(true);
+      expect(snapshotCache.get("EMU-001")).toBeUndefined();
       const trashPayload = getSingleTextJson(trashRes) as { historyId: string };
       expect(state.storageNodes.has("/sdcard/Download/stale.apk")).toBe(false);
 
@@ -1726,6 +1837,20 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       });
       expect(undoTrash.isError).not.toBe(true);
       expect(state.storageNodes.has("/sdcard/Download/stale.apk")).toBe(true);
+
+      // Failed mutating trash (dryRun: false) also invalidates snapshotCache
+      await client.callTool({ name: "ui_snapshot", arguments: {} });
+      expect(snapshotCache.get("EMU-001")).toBeDefined();
+      const failedApplyTrash = await client.callTool({
+        name: "storage_manage",
+        arguments: {
+          action: "trash",
+          paths: ["/sdcard/DCIM/Camera"],
+          dryRun: false,
+        },
+      });
+      expect(failedApplyTrash.isError).toBe(true);
+      expect(snapshotCache.get("EMU-001")).toBeUndefined();
 
       // Disallowed and missing parameter validation
       const badAnalyze = await client.callTool({
@@ -1757,6 +1882,56 @@ describe("Palmo MCP server (stdio tools contract)", () => {
     } finally {
       await close();
     }
+  });
+
+  it("prevents late in-flight ui_snapshot captures from repopulating snapshotCache after server close", async () => {
+    const snapshotCache = new UiSnapshotCache();
+    let releaseDump!: () => void;
+    let dumpStartedResolve!: () => void;
+    const dumpStarted = new Promise<void>((resolve) => {
+      dumpStartedResolve = resolve;
+    });
+    const dumpGate = new Promise<void>((resolve) => {
+      releaseDump = resolve;
+    });
+
+    const { transport: baseTransport } = createMockTransport();
+    const gatedTransport: AdbTransport = {
+      ...baseTransport,
+      shell: vi.fn(async (serial, command, options) => {
+        const cmd = Array.isArray(command) ? command.join(" ") : command;
+        if (cmd.includes("uiautomator")) {
+          dumpStartedResolve();
+          await dumpGate;
+        }
+        return baseTransport.shell(serial, command, options);
+      }),
+    };
+
+    const mcpServer = createPalmoMcpServer({
+      transport: gatedTransport,
+      snapshotCache,
+      dataDir: createTempDir(),
+      env: {},
+    });
+    const client = new Client({ name: "palmo-close-cache-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    const inFlightSnap = client.callTool({
+      name: "ui_snapshot",
+      arguments: {},
+    });
+    await dumpStarted;
+
+    // Close server while ui_snapshot is still mid-dump; then release the dump to simulate late completion.
+    const closePromise = mcpServer.close();
+    expect(snapshotCache.isClosed).toBe(true);
+    releaseDump();
+
+    await Promise.allSettled([inFlightSnap, closePromise, client.close()]);
+    expect(snapshotCache.size).toBe(0);
+    expect(snapshotCache.get("EMU-001")).toBeUndefined();
   });
 });
 

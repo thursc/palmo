@@ -24,14 +24,17 @@ import {
   resizePngBuffer,
 } from "../../src/core/ui/screenshot.js";
 import {
+  UiSnapshotCache,
   captureUiSnapshot,
   computeUiStateHash,
   decodeXmlEntities,
+  formatCompactUiSnapshot,
   parseUiBounds,
   parseUiHierarchyXml,
   resolveUiAccessOptions,
   simplifyAndroidClassName,
   type UiElement,
+  type UiSnapshot,
 } from "../../src/core/ui/snapshot.js";
 
 const tempDirs: string[] = [];
@@ -954,5 +957,291 @@ describe("captureScreenshot (proportional resize, TOCTOU, disk write safety, PNG
       code: "UNSUPPORTED_TRANSPORT",
       retryable: false,
     });
+  });
+});
+
+describe("formatCompactUiSnapshot, concurrent cleanup, and UiSnapshotCache", () => {
+  it("formats a realistic 60-element screen under 4 KB while preserving stateHash and all actionable fields", () => {
+    const nodes: string[] = [];
+    for (let i = 0; i < 60; i += 1) {
+      const top = i * 80;
+      const bottom = top + 70;
+      if (i === 0) {
+        nodes.push(
+          `<node text="" content-desc="Search restaurants" resource-id="com.example.delivery:id/search_box" class="android.widget.EditText" clickable="true" focused="true" enabled="true" bounds="[40,${top}][1040,${bottom}]" />`,
+        );
+      } else if (i === 1) {
+        nodes.push(
+          `<node text="" content-desc="" resource-id="com.example.delivery:id/results_list" class="androidx.recyclerview.widget.RecyclerView" scrollable="true" enabled="true" bounds="[0,100][1080,2200]" />`,
+        );
+      } else if (i === 2) {
+        nodes.push(
+          `<node text="Free delivery" content-desc="" resource-id="com.example.delivery:id/filter_free" class="android.widget.CheckBox" clickable="true" checkable="true" checked="true" selected="true" long-clickable="true" enabled="false" bounds="[40,${top}][400,${bottom}]" />`,
+        );
+      } else if (i % 3 === 0) {
+        nodes.push(
+          `<node text="Add item ${i}" resource-id="com.example.delivery:id/btn_add" class="android.widget.Button" clickable="true" enabled="true" bounds="[600,${top}][1000,${bottom}]" />`,
+        );
+      } else {
+        nodes.push(
+          `<node text="Item ${i} - R$ 29,90" class="android.widget.TextView" clickable="false" enabled="true" bounds="[40,${top}][560,${bottom}]" />`,
+        );
+      }
+    }
+
+    const parsed = parseUiHierarchyXml(`<hierarchy rotation="0">${nodes.join("\n")}</hierarchy>`);
+    const snapshot: UiSnapshot = {
+      serial: "PIX-001",
+      stateHash: parsed.stateHash,
+      capturedAt: "2026-12-19T18:00:00.000Z",
+      rotation: parsed.rotation,
+      totalNodes: parsed.totalNodes,
+      elementCount: parsed.elementCount,
+      truncated: parsed.truncated,
+      elements: parsed.elements,
+    };
+
+    const fullJson = JSON.stringify(snapshot);
+    const compact = formatCompactUiSnapshot(snapshot);
+    const compactJson = JSON.stringify(compact);
+
+    expect(snapshot.elementCount).toBe(60);
+    expect(fullJson.length).toBeGreaterThan(15_000);
+    expect(compactJson.length).toBeLessThan(4_000);
+    expect(compact.format).toBe("compact");
+    expect(compact.stateHash).toBe(snapshot.stateHash);
+    expect(compact.elementCount).toBe(60);
+    expect(compact.elements).toHaveLength(60);
+
+    // Verify all actionable properties, short resourceId suffix, scrollable bounds, and truthy flags
+    expect(compact.elements[0]).toBe(
+      'e1 EditText desc="Search restaurants" #search_box @(540,35) [click,edit,focus]',
+    );
+    expect(compact.elements[1]).toBe(
+      "e2 RecyclerView #results_list @(540,1150) [0,100,1080,2200] [scroll]",
+    );
+    expect(compact.elements[2]).toBe(
+      'e3 CheckBox "Free delivery" #filter_free @(220,195) [click,longClick,check,checked,selected,disabled]',
+    );
+    expect(compact.elements[3]).toBe('e4 Button "Add item 3" #btn_add @(800,275) [click]');
+    expect(compact.elements[4]).toBe('e5 TextView "Item 4 - R$ 29,90" @(300,355)');
+  });
+
+  it("runs rm -f cleanup concurrently with post-flight assertUiAllowed and only calls rm -f once", async () => {
+    let postFlightActivitiesCalls = 0;
+    let rmStartedBeforePostFlightResolved = false;
+    let rmCalls = 0;
+    let releasePostFlight: (() => void) | undefined;
+    const postFlightGate = new Promise<void>((resolve) => {
+      releasePostFlight = resolve;
+    });
+
+    const { transport } = makeUiMockTransport({
+      shellHandler: async (cmd) => {
+        if (cmd.includes("dumpsys activity activities")) {
+          postFlightActivitiesCalls += 1;
+          if (postFlightActivitiesCalls === 2) {
+            await postFlightGate;
+          }
+          return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("dumpsys window windows")) {
+          return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("uiautomator")) {
+          return { stdout: "UI hierchary dumped", stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("'cat'")) {
+          return { stdout: SAMPLE_XML, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("'rm'")) {
+          rmCalls += 1;
+          rmStartedBeforePostFlightResolved = true;
+          releasePostFlight?.();
+          return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      },
+    });
+
+    const snap = await captureUiSnapshot(transport);
+    expect(snap.elementCount).toBe(4);
+    expect(rmStartedBeforePostFlightResolved).toBe(true);
+    expect(rmCalls).toBe(1);
+  });
+
+  it("achieves real concurrent dumpsys (peak=2) and post-flight dumpsys+rm (peak=3) through real TangoAdbTransport + SerialQueue", async () => {
+    let activeSpawns = 0;
+    let peakPostFlightSpawns = 0;
+    let postFlightEntered = 0;
+    let catDone = false;
+    let releasePostFlight!: () => void;
+    const postFlightBarrier = new Promise<void>((resolve) => {
+      releasePostFlight = resolve;
+    });
+
+    const textStream = (text: string): ReadableStream<Uint8Array> =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (text.length > 0) {
+            controller.enqueue(new TextEncoder().encode(text));
+          }
+          controller.close();
+        },
+      });
+
+    const session: AdbSessionLike = {
+      disconnected: new Promise<void>(() => undefined),
+      subprocess: {
+        shellProtocol: {
+          isSupported: true,
+          spawn: vi.fn(async (command) => {
+            const cmd = Array.isArray(command) ? command.join(" ") : command;
+            activeSpawns += 1;
+            const isPostFlightParallel =
+              catDone &&
+              (cmd.includes("dumpsys") || cmd.includes("'rm'"));
+            if (isPostFlightParallel) {
+              peakPostFlightSpawns = Math.max(peakPostFlightSpawns, activeSpawns);
+              postFlightEntered += 1;
+              if (postFlightEntered === 3) {
+                releasePostFlight();
+              }
+            }
+
+            let stdout = "";
+            if (cmd.includes("activities")) {
+              stdout = SAFE_ACTIVITIES_DUMP;
+            } else if (cmd.includes("windows")) {
+              stdout = SAFE_WINDOWS_DUMP;
+            } else if (cmd.includes("uiautomator")) {
+              stdout = "UI hierchary dumped\n";
+            } else if (cmd.includes("'cat'")) {
+              stdout = SAMPLE_XML;
+              catDone = true;
+            }
+
+            return {
+              stdin: new WritableStream(),
+              stdout: textStream(stdout),
+              stderr: textStream(""),
+              exited: (isPostFlightParallel ? postFlightBarrier : Promise.resolve()).then(() => {
+                activeSpawns -= 1;
+                return 0;
+              }),
+              kill: vi.fn(),
+            } as unknown as AdbShellProtocolProcess;
+          }),
+        },
+        noneProtocol: { spawn: vi.fn() },
+      },
+      close: vi.fn(async () => undefined),
+    };
+
+    const transport = new TangoAdbTransport({
+      client: {
+        getDevices: vi.fn(async () => [
+          {
+            serial: "REAL-Q-1",
+            state: "device",
+            transportId: 1n,
+          } as unknown as import("@yume-chan/adb").AdbServerClient.Device,
+        ]),
+        createAdb: vi.fn(async () => session),
+      },
+    });
+
+    const snap = await captureUiSnapshot(transport, "REAL-Q-1");
+    expect(snap.elementCount).toBe(4);
+    expect(peakPostFlightSpawns).toBe(3);
+
+    await transport.close();
+  });
+
+  it("enforces TTL, negative clock skew, maxEntries LRU eviction, and captureUiSnapshot cache lifecycle", async () => {
+    expect(() => new UiSnapshotCache({ ttlMs: 0 })).toThrowError(/ttlMs/i);
+    expect(() => new UiSnapshotCache({ maxEntries: 0 })).toThrowError(/maxEntries/i);
+
+    let nowMs = 10_000;
+    const cache = new UiSnapshotCache({ ttlMs: 5_000, maxEntries: 2, now: () => nowMs });
+    const parsed = parseUiHierarchyXml(SAMPLE_XML);
+    const makeSnap = (serial: string): UiSnapshot => ({
+      serial,
+      stateHash: parsed.stateHash,
+      capturedAt: "2026-12-19T18:00:00.000Z",
+      rotation: parsed.rotation,
+      totalNodes: parsed.totalNodes,
+      elementCount: parsed.elementCount,
+      truncated: parsed.truncated,
+      elements: parsed.elements,
+    });
+
+    cache.set("S1", { snapshot: makeSnap("S1"), maxNodes: 200, guardMode: "strict" });
+    cache.set("S2", { snapshot: makeSnap("S2"), maxNodes: 200, guardMode: "strict" });
+    expect(cache.size).toBe(2);
+    expect(cache.get("S1")?.snapshot.serial).toBe("S1");
+
+    // Evicts oldest (S1) when inserting S3
+    cache.set("S3", { snapshot: makeSnap("S3"), maxNodes: 200, guardMode: "strict" });
+    expect(cache.get("S1")).toBeUndefined();
+    expect(cache.get("S2")?.snapshot.serial).toBe("S2");
+    expect(cache.get("S3")?.snapshot.serial).toBe("S3");
+
+    // TTL expiration
+    nowMs += 5_001;
+    expect(cache.get("S2")).toBeUndefined();
+
+    // Negative clock skew fails closed
+    cache.set("S4", { snapshot: makeSnap("S4"), maxNodes: 200, guardMode: "strict" });
+    nowMs -= 1;
+    expect(cache.get("S4")).toBeUndefined();
+
+    // captureUiSnapshot populates cache in strict mode and invalidates on error or open mode
+    nowMs = 50_000;
+    let shouldFail = false;
+    const { transport } = makeUiMockTransport({
+      shellHandler: (cmd) => {
+        if (cmd.includes("dumpsys activity activities")) {
+          return {
+            stdout: shouldFail ? SENSITIVE_ACTIVITIES_DUMP : SAFE_ACTIVITIES_DUMP,
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.includes("dumpsys window windows")) {
+          return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("uiautomator")) {
+          return { stdout: "UI hierchary dumped", stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("'cat'")) {
+          return { stdout: SAMPLE_XML, stderr: "", exitCode: 0, truncated: false };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      },
+    });
+
+    const snap = await captureUiSnapshot(transport, undefined, {
+      snapshotCache: cache,
+      maxNodes: 50,
+    });
+    const entry = cache.get("PIX-001");
+    expect(entry?.snapshot.stateHash).toBe(snap.stateHash);
+    expect(entry?.maxNodes).toBe(50);
+    expect(entry?.windowContext).toBeDefined();
+
+    shouldFail = true;
+    await expect(
+      captureUiSnapshot(transport, undefined, { snapshotCache: cache }),
+    ).rejects.toMatchObject({ code: "POLICY_BLOCKED" });
+    expect(cache.get("PIX-001")).toBeUndefined();
+
+    // Closed cache refuses future writes and returns undefined
+    cache.close();
+    expect(cache.isClosed).toBe(true);
+    cache.set("PIX-001", { snapshot: makeSnap("PIX-001"), maxNodes: 200, guardMode: "strict" });
+    expect(cache.get("PIX-001")).toBeUndefined();
+    expect(cache.size).toBe(0);
   });
 });

@@ -325,6 +325,61 @@ describe("SerialQueue", () => {
     await expect(failing).rejects.toThrow("boom");
     expect(await succeeding).toBe("recovered");
   });
+
+  it("allows controlled concurrent inner tasks between sequential barriers without overlapping outer turns", async () => {
+    const queue = new SerialQueue();
+    let inFlight = 0;
+    let peak = 0;
+    const events: string[] = [];
+
+    let releaseBarrier!: () => void;
+    let readyCount = 0;
+    const allThreeEntered = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+
+    const turnA = queue.enqueue("SER-A", async () => {
+      await queue.enqueue("SER-A", async () => {
+        events.push("seq-before");
+      });
+
+      await Promise.all(
+        [1, 2, 3].map((idx) =>
+          queue.enqueue(
+            "SER-A",
+            async () => {
+              inFlight += 1;
+              peak = Math.max(peak, inFlight);
+              events.push(`conc${idx}:start`);
+              readyCount += 1;
+              if (readyCount === 3) {
+                releaseBarrier();
+              }
+              await allThreeEntered;
+              events.push(`conc${idx}:end`);
+              inFlight -= 1;
+            },
+            { concurrent: true },
+          ),
+        ),
+      );
+
+      await queue.enqueue("SER-A", async () => {
+        expect(inFlight).toBe(0);
+        events.push("seq-after");
+      });
+    });
+
+    const turnB = queue.enqueue("SER-A", async () => {
+      expect(inFlight).toBe(0);
+      events.push("turnB");
+    });
+
+    await Promise.all([turnA, turnB]);
+    expect(peak).toBe(3);
+    expect(events[0]).toBe("seq-before");
+    expect(events.slice(-2)).toEqual(["seq-after", "turnB"]);
+  });
 });
 
 describe("TangoAdbTransport", () => {
@@ -789,5 +844,168 @@ describe("TangoAdbTransport", () => {
       "ro.missing": "",
     });
     await expect(transport.getDeviceProps("PIX", ["bad;key"])).rejects.toBeInstanceOf(PalmoError);
+  });
+
+  it("runs allowConcurrent shell calls in parallel inside an enqueued turn while coalescing cold createAdb to a single session", async () => {
+    let activeSpawns = 0;
+    let peakSpawns = 0;
+    let entered = 0;
+    let releaseAll!: () => void;
+    const allEntered = new Promise<void>((resolve) => {
+      releaseAll = resolve;
+    });
+    const sessionCloseSpy = vi.fn(async () => undefined);
+
+    const session: AdbSessionLike = {
+      disconnected: new Promise<void>(() => undefined),
+      subprocess: {
+        shellProtocol: {
+          isSupported: true,
+          spawn: vi.fn(async (command) => {
+            const cmd = Array.isArray(command) ? command.join(" ") : command;
+            activeSpawns += 1;
+            peakSpawns = Math.max(peakSpawns, activeSpawns);
+            entered += 1;
+            if (entered === 3) {
+              releaseAll();
+            }
+            return makeShellProcess({
+              stdout: makeChunkStream([`ok:${cmd}`]),
+              exited: allEntered.then(() => {
+                activeSpawns -= 1;
+                return 0;
+              }),
+            });
+          }),
+        },
+        noneProtocol: { spawn: vi.fn() },
+      },
+      close: sessionCloseSpy,
+    };
+
+    const createAdbSpy = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return session;
+    });
+
+    const transport = new TangoAdbTransport({
+      client: {
+        getDevices: vi.fn(async () => [makeServerDevice("CONC-1")]),
+        createAdb: createAdbSpy,
+      },
+    });
+
+    const results = await transport.enqueue("CONC-1", () =>
+      Promise.all([
+        transport.shell("CONC-1", ["dumpsys", "activity", "activities"], { allowConcurrent: true }),
+        transport.shell("CONC-1", ["dumpsys", "window", "windows"], { allowConcurrent: true }),
+        transport.shell("CONC-1", ["rm", "-f", "/data/local/tmp/t.xml"], { allowConcurrent: true }),
+      ]),
+    );
+
+    expect(createAdbSpy).toHaveBeenCalledTimes(1);
+    expect(peakSpawns).toBe(3);
+    expect(results.every((r) => r.exitCode === 0)).toBe(true);
+
+    await transport.close();
+    expect(sessionCloseSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects pending concurrent callers and closes late session without calling spawn if transport.close() runs during createAdb", async () => {
+    const spawnSpy = vi.fn();
+    const lateCloseSpy = vi.fn(async () => undefined);
+    let resolveCreateAdb!: (session: AdbSessionLike) => void;
+    let createStartedResolve!: () => void;
+    const createStarted = new Promise<void>((resolve) => {
+      createStartedResolve = resolve;
+    });
+
+    const lateSession: AdbSessionLike = {
+      disconnected: new Promise<void>(() => undefined),
+      subprocess: {
+        shellProtocol: { isSupported: true, spawn: spawnSpy },
+        noneProtocol: { spawn: vi.fn() },
+      },
+      close: lateCloseSpy,
+    };
+
+    const transport = new TangoAdbTransport({
+      client: {
+        getDevices: vi.fn(async () => [makeServerDevice("CLOSE-RACE")]),
+        createAdb: vi.fn(
+          () =>
+            new Promise<AdbSessionLike>((resolve) => {
+              resolveCreateAdb = resolve;
+              createStartedResolve();
+            }),
+        ),
+      },
+    });
+
+    const p1 = transport.shell("CLOSE-RACE", ["dumpsys", "activity", "activities"], {
+      allowConcurrent: true,
+    });
+    const p2 = transport.shell("CLOSE-RACE", ["dumpsys", "window", "windows"], {
+      allowConcurrent: true,
+    });
+
+    await createStarted;
+    await transport.close();
+
+    // Pending callers must reject immediately with ADB_UNAVAILABLE (never receive the abandoned session)
+    await expect(p1).rejects.toMatchObject({ code: "ADB_UNAVAILABLE", retryable: false });
+    await expect(p2).rejects.toMatchObject({ code: "ADB_UNAVAILABLE", retryable: false });
+
+    // Late createAdb resolution closes the session immediately and never invokes spawn
+    resolveCreateAdb(lateSession);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(lateCloseSpy).toHaveBeenCalledTimes(1);
+    expect(spawnSpy).not.toHaveBeenCalled();
+
+    // Microtask race: createAdb resolves, then await Promise.resolve(), then transport.close()
+    // runs BEFORE callers resume from await #getOrCreateSession -> must still reject with ADB_UNAVAILABLE and never spawn!
+    const spawnSpy2 = vi.fn();
+    const closeSpy2 = vi.fn(async () => undefined);
+    let resolveCreateAdb2!: (session: AdbSessionLike) => void;
+    let createStartedResolve2!: () => void;
+    const createStarted2 = new Promise<void>((resolve) => {
+      createStartedResolve2 = resolve;
+    });
+    const racedSession: AdbSessionLike = {
+      disconnected: new Promise<void>(() => undefined),
+      subprocess: {
+        shellProtocol: { isSupported: true, spawn: spawnSpy2 },
+        noneProtocol: { spawn: vi.fn() },
+      },
+      close: closeSpy2,
+    };
+    const transport2 = new TangoAdbTransport({
+      client: {
+        getDevices: vi.fn(async () => [makeServerDevice("MICROTASK-RACE")]),
+        createAdb: vi.fn(
+          () =>
+            new Promise<AdbSessionLike>((resolve) => {
+              resolveCreateAdb2 = resolve;
+              createStartedResolve2();
+            }),
+        ),
+      },
+    });
+
+    const r1 = transport2.shell("MICROTASK-RACE", ["dumpsys", "activity", "activities"], {
+      allowConcurrent: true,
+    });
+    const r2 = transport2.shell("MICROTASK-RACE", ["dumpsys", "window", "windows"], {
+      allowConcurrent: true,
+    });
+    await createStarted2;
+    resolveCreateAdb2(racedSession);
+    await Promise.resolve();
+    await transport2.close();
+
+    await expect(r1).rejects.toMatchObject({ code: "ADB_UNAVAILABLE", retryable: false });
+    await expect(r2).rejects.toMatchObject({ code: "ADB_UNAVAILABLE", retryable: false });
+    expect(closeSpy2).toHaveBeenCalledTimes(1);
+    expect(spawnSpy2).not.toHaveBeenCalled();
   });
 });
