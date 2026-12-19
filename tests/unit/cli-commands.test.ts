@@ -1639,12 +1639,14 @@ describe("CLI storage subcommands", () => {
       ["/sdcard/Documents", "dir"],
     ]);
 
+    const shellCommands: string[] = [];
     const transport: AdbTransport = {
       listDevices: vi.fn(async () => [{ serial: "PIX-STO", state: "device" as const }]),
       getDeviceProps: vi.fn(async () => ({})),
       enqueue: vi.fn(async (_serial, task) => task()),
       shell: vi.fn(async (_serial, command) => {
         const cmd = Array.isArray(command) ? command.join(" ") : command;
+        shellCommands.push(cmd);
         if (cmd.includes("mv -n -T ")) {
           const mvMatch = /mv -n -T '([^']+)' '([^']+)'/.exec(cmd);
           const src = mvMatch?.[1] ?? "";
@@ -1666,9 +1668,12 @@ describe("CLI storage subcommands", () => {
           const kind = fsNodes.get(p);
           return { stdout: `${kind ?? "missing"}\n`, stderr: "", exitCode: 0, truncated: false };
         }
-        if (cmd.startsWith("'du' '-k' '-H' '-d' '1'")) {
+        if (
+          cmd ===
+          "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '-exec' 'du' '-k' '-s' '--' '{}' '+'"
+        ) {
           return {
-            stdout: "20480\t/sdcard/Download\n20484\t/sdcard\n",
+            stdout: "20480\t/sdcard/Download\n",
             stderr: "",
             exitCode: 0,
             truncated: false,
@@ -1677,7 +1682,7 @@ describe("CLI storage subcommands", () => {
         if (cmd.startsWith("'du' '-k' '-s'")) {
           return { stdout: "0\t/sdcard/.palmo-trash\n", stderr: "", exitCode: 0, truncated: false };
         }
-        if (cmd.includes("-maxdepth")) {
+        if (cmd.includes("'-maxdepth'") && cmd.includes("'-exec' 'stat'")) {
           return {
             stdout: "regular file|20971520|1734500000|/sdcard/Download/old.apk\n",
             stderr: "",
@@ -1712,6 +1717,10 @@ describe("CLI storage subcommands", () => {
       { createTransport: () => transport, dataDir, env: {} },
     );
     expect(analyzeRes.exitCode).toBe(0);
+    expect(shellCommands).toContain(
+      "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '-exec' 'du' '-k' '-s' '--' '{}' '+'",
+    );
+    expect(shellCommands.some((c) => c.includes("'-d' '1'"))).toBe(false);
     expect(JSON.parse(analyzeRes.stdout)).toMatchObject({
       serial: "PIX-STO",
       path: "/sdcard",

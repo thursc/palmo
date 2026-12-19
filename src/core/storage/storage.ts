@@ -735,7 +735,24 @@ export async function analyzeStorage(
     const trashKind =
       targetPath === STORAGE_TRASH_ROOT ? targetKind : trashProbeSettled.value;
 
-    const duCmd = buildShellCommand(["du", "-k", "-H", "-d", "1", targetPath]);
+    const duCmd = buildShellCommand([
+      "find",
+      "-H",
+      targetPath,
+      "-mindepth",
+      "1",
+      "-maxdepth",
+      "1",
+      "-type",
+      "d",
+      "-exec",
+      "du",
+      "-k",
+      "-s",
+      "--",
+      "{}",
+      "+",
+    ]);
 
     const findArgs: string[] = ["find", "-H", targetPath, "-type", "f"];
     if (minSizeBytes > 0) {

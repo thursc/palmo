@@ -380,9 +380,11 @@ function createMockTransport(options?: {
           truncated: false,
         };
       }
-      if (cmd.startsWith("du -k -H -d 1")) {
+      if (
+        /^find -H \S+ -mindepth 1 -maxdepth 1 -type d -exec du -k -s -- \{\} \+$/.test(cmd)
+      ) {
         return {
-          stdout: "15360\t/sdcard/Download\n15364\t/sdcard\n",
+          stdout: "15360\t/sdcard/Download\n",
           stderr: "",
           exitCode: 0,
           truncated: false,
@@ -396,7 +398,7 @@ function createMockTransport(options?: {
           truncated: false,
         };
       }
-      if (cmd.startsWith("find ") && cmd.includes("-maxdepth")) {
+      if (cmd.startsWith("find ") && cmd.includes("-maxdepth") && cmd.includes("-exec stat")) {
         return {
           stdout: "regular file|15728640|1734500000|/sdcard/Download/stale.apk\n",
           stderr: "",
@@ -1741,6 +1743,10 @@ describe("Palmo MCP server (stdio tools contract)", () => {
         arguments: { action: "analyze", path: "/sdcard", limit: 10, minSizeMb: 10 },
       });
       expect(analyzeRes.isError).not.toBe(true);
+      expect(state.shellCommands).toContain(
+        "find -H /sdcard -mindepth 1 -maxdepth 1 -type d -exec du -k -s -- {} +",
+      );
+      expect(state.shellCommands.some((c) => c.startsWith("du -k -H -d 1"))).toBe(false);
       expect(getSingleTextJson(analyzeRes)).toMatchObject({
         serial: "EMU-001",
         path: "/sdcard",

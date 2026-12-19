@@ -238,7 +238,7 @@ function createVirtualStorageTransport(options: {
       const argv = splitShellArgs(cmd);
       const bin = argv[0];
 
-      // 2. du -k -H -d 1 <target> or du -k -s <target>
+      // 2. du -k -s <target> (trash directory summary)
       if (bin === "du") {
         const target = argv[argv.length - 1] ?? "";
         if (argv.includes("-s")) {
@@ -252,15 +252,10 @@ function createVirtualStorageTransport(options: {
             truncated: false,
           };
         }
-        const prefix = `${target}/`;
-        const directDirs = [...nodes.entries()]
-          .filter(([p, n]) => n.kind === "dir" && p.startsWith(prefix) && !p.slice(prefix.length).includes("/"))
-          .map(([p]) => `${dirSizeKb(p)}\t${p}`);
-        directDirs.push(`${dirSizeKb(target)}\t${target}`);
         return {
-          stdout: `${directDirs.join("\n")}\n`,
-          stderr: "",
-          exitCode: 0,
+          stdout: "",
+          stderr: `unexpected direct du invocation: ${cmd}\n`,
+          exitCode: 1,
           truncated: false,
         };
       }
@@ -270,6 +265,51 @@ function createVirtualStorageTransport(options: {
         const hasH = argv[1] === "-H";
         const target = hasH ? (argv[2] ?? "") : (argv[1] ?? "");
         const prefix = `${target}/`;
+
+        // analyzeStorage immediate subdirectories:
+        // find -H <target> -mindepth 1 -maxdepth 1 -type d -exec du -k -s -- {} +
+        if (argv.includes("-maxdepth") && argv.includes("du")) {
+          const expectedTail = [
+            "-mindepth",
+            "1",
+            "-maxdepth",
+            "1",
+            "-type",
+            "d",
+            "-exec",
+            "du",
+            "-k",
+            "-s",
+            "--",
+            "{}",
+            "+",
+          ];
+          const actualTail = argv.slice(3);
+          if (
+            !hasH ||
+            actualTail.length !== expectedTail.length ||
+            actualTail.some((arg, idx) => arg !== expectedTail[idx])
+          ) {
+            return {
+              stdout: "",
+              stderr: `unexpected find-du flags: ${cmd}\n`,
+              exitCode: 1,
+              truncated: false,
+            };
+          }
+          const directDirs = [...nodes.entries()]
+            .filter(
+              ([p, n]) =>
+                n.kind === "dir" && p.startsWith(prefix) && !p.slice(prefix.length).includes("/"),
+            )
+            .map(([p]) => `${dirSizeKb(p)}\t${p}`);
+          return {
+            stdout: directDirs.length > 0 ? `${directDirs.join("\n")}\n` : "",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
 
         // listStorage: -mindepth 1 -maxdepth 1 -exec stat -c %F|%s|%Y|%n {} +
         if (argv.includes("-maxdepth")) {
@@ -615,14 +655,16 @@ describe("analyzeStorage & listStorage (read-only metadata)", () => {
         "/sdcard/.palmo-trash/batch1/0_old.zip": { kind: "file", sizeBytes: 10 * 1024 * 1024 },
       },
       onShell: (cmd) => {
-        if (cmd.startsWith("'du' '-k' '-H' '-d' '1' '/sdcard'")) {
+        if (
+          cmd ===
+          "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '-exec' 'du' '-k' '-s' '--' '{}' '+'"
+        ) {
           return {
             stdout: [
               "51204\t/sdcard/Movies",
               "27652\t/sdcard/Download",
               "15364\t/sdcard/DCIM",
               "10244\t/sdcard/.palmo-trash",
-              "104464\t/sdcard",
             ].join("\n"),
             stderr: "du: /sdcard/Android/data: Permission denied\n",
             exitCode: 1,
@@ -665,8 +707,129 @@ describe("analyzeStorage & listStorage (read-only metadata)", () => {
     expect(result.cleanupCandidates.trashPath).toBe(STORAGE_TRASH_ROOT);
     expect(result.cleanupCandidates.trashSizeBytes).toBeGreaterThanOrEqual(10 * 1024 * 1024);
 
-    // Never invokes cat/head/tail or destructive rm
+    // Emits Toybox-safe find -exec du -k -s -- {} + (never du -d 1) and never invokes cat/head/tail/rm
+    expect(commands).toContain(
+      "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '-exec' 'du' '-k' '-s' '--' '{}' '+'",
+    );
+    expect(commands.some((c) => c.includes("'-d' '1'"))).toBe(false);
     expect(commands.some((c) => /\b(cat|head|tail|rm)\b/.test(c))).toBe(false);
+  });
+
+  it("uses find -H ... -mindepth 1 -maxdepth 1 -type d -exec du -k -s -- {} + (never du -d 1) and returns all sibling dirs despite Android/data Permission denied", async () => {
+    const expectedDirDuCmd =
+      "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '-exec' 'du' '-k' '-s' '--' '{}' '+'";
+    const { transport, commands } = createVirtualStorageTransport({
+      initialNodes: {
+        "/sdcard/Android": { kind: "dir" },
+        "/sdcard/DCIM": { kind: "dir" },
+        "/sdcard/Download": { kind: "dir" },
+        "/sdcard/Movies": { kind: "dir" },
+        "/sdcard/Music": { kind: "dir" },
+        "/sdcard/Pictures": { kind: "dir" },
+        "/sdcard/WhatsApp": { kind: "dir" },
+      },
+      onShell: (cmd) => {
+        if (cmd === expectedDirDuCmd) {
+          return {
+            stdout: [
+              "12288\t/sdcard/Android",
+              "204800\t/sdcard/DCIM",
+              "102400\t/sdcard/Download",
+              "51200\t/sdcard/Movies",
+              "4096\t/sdcard/Music",
+              "30720\t/sdcard/Pictures",
+              "81920\t/sdcard/WhatsApp",
+            ].join("\n"),
+            stderr: [
+              "find: /sdcard/Android/data: Permission denied",
+              "du: /sdcard/Android/data/com.example.app/files: Permission denied",
+            ].join("\n"),
+            exitCode: 1,
+            truncated: false,
+          };
+        }
+        return undefined;
+      },
+    });
+
+    const result = await analyzeStorage(transport, { path: "/sdcard", limit: 20 });
+
+    expect(commands).toContain(expectedDirDuCmd);
+    expect(commands.some((c) => c.includes("'-d' '1'") || c.startsWith("'du' '-k' '-H'"))).toBe(
+      false,
+    );
+    expect(result.topDirectories).toEqual([
+      { path: "/sdcard/DCIM", sizeBytes: 204800 * 1024, sizeMb: 200 },
+      { path: "/sdcard/Download", sizeBytes: 102400 * 1024, sizeMb: 100 },
+      { path: "/sdcard/WhatsApp", sizeBytes: 81920 * 1024, sizeMb: 80 },
+      { path: "/sdcard/Movies", sizeBytes: 51200 * 1024, sizeMb: 50 },
+      { path: "/sdcard/Pictures", sizeBytes: 30720 * 1024, sizeMb: 30 },
+      { path: "/sdcard/Android", sizeBytes: 12288 * 1024, sizeMb: 12 },
+      { path: "/sdcard/Music", sizeBytes: 4096 * 1024, sizeMb: 4 },
+    ]);
+  });
+
+  it("returns topDirectories: [] cleanly when target directory has 0 subdirectories", async () => {
+    const expectedDirDuCmd =
+      "'find' '-H' '/sdcard/LeafFolder' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '-exec' 'du' '-k' '-s' '--' '{}' '+'";
+    const { transport, commands } = createVirtualStorageTransport({
+      initialNodes: {
+        "/sdcard/LeafFolder": { kind: "dir" },
+        "/sdcard/LeafFolder/archive.zip": { kind: "file", sizeBytes: 15 * 1024 * 1024 },
+      },
+    });
+
+    const result = await analyzeStorage(transport, {
+      path: "/sdcard/LeafFolder",
+      minSizeMb: 10,
+    });
+
+    expect(commands).toContain(expectedDirDuCmd);
+    expect(result.topDirectories).toEqual([]);
+    expect(result.largestFiles).toEqual([
+      { path: "/sdcard/LeafFolder/archive.zip", sizeBytes: 15 * 1024 * 1024, sizeMb: 15 },
+    ]);
+  });
+
+  it("rejects non-permission stderr errors from find or du with STORAGE_OPERATION_FAILED", async () => {
+    const expectedDirDuCmd =
+      "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '-exec' 'du' '-k' '-s' '--' '{}' '+'";
+    const errorCases = [
+      {
+        label: "find invalid option",
+        stderr: "find: unknown option -z\n",
+      },
+      {
+        label: "find mixed permission warning and fatal error",
+        stderr: "find: /sdcard/Android/data: Permission denied\nfind: /sdcard/Broken: I/O error\n",
+      },
+      {
+        label: "du non-permission error",
+        stderr: "du: /sdcard/Download: I/O error\n",
+      },
+    ];
+
+    for (const tc of errorCases) {
+      const { transport } = createVirtualStorageTransport({
+        initialNodes: { "/sdcard/Download": { kind: "dir" } },
+        onShell: (cmd) => {
+          if (cmd === expectedDirDuCmd) {
+            return {
+              stdout: "100\t/sdcard/Download\n",
+              stderr: tc.stderr,
+              exitCode: 1,
+              truncated: false,
+            };
+          }
+          return undefined;
+        },
+      });
+
+      await expect(analyzeStorage(transport, { path: "/sdcard" }), tc.label).rejects.toMatchObject({
+        code: "STORAGE_OPERATION_FAILED",
+        retryable: false,
+      });
+    }
   });
 
   it("lists direct entries cleanly with dirs-first sorting, pipe-in-name safety, symlink filtering, and truncation", async () => {
@@ -803,7 +966,10 @@ describe("analyzeStorage & listStorage (read-only metadata)", () => {
         "/sdcard/Download": { kind: "dir" },
       },
       onShell: (cmd) => {
-        if (cmd.startsWith("'du' '-k' '-H' '-d' '1'")) {
+        if (
+          cmd ===
+          "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '-exec' 'du' '-k' '-s' '--' '{}' '+'"
+        ) {
           return {
             stdout: "100\t/sdcard/Download\n",
             stderr: "du: /sdcard/Broken: I/O error\n",
@@ -1052,12 +1218,16 @@ describe("analyzeStorage & listStorage (read-only metadata)", () => {
       const { transport } = createVirtualStorageTransport({
         initialNodes: baseNodes,
         onShell: (cmd) => {
-          if (failures.du === true && cmd.startsWith("'du' '-k' '-H' '-d' '1'")) {
+          if (
+            failures.du === true &&
+            cmd ===
+              "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '-exec' 'du' '-k' '-s' '--' '{}' '+'"
+          ) {
             return { stdout: "", stderr: "du-failed\n", exitCode: 1, truncated: false };
           }
           if (
             failures.find === true &&
-            cmd.startsWith("'find' '-H' '/sdcard'") &&
+            cmd.startsWith("'find' '-H' '/sdcard' '-type' 'f'") &&
             !cmd.includes("*.apk")
           ) {
             throw new PalmoError({
