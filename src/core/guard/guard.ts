@@ -99,6 +99,8 @@ export interface UiWindowContext {
   readonly visibleWindowDetails: readonly UiVisibleWindowContext[];
   readonly displayRotations: readonly string[];
   readonly hasConflictingRotations: boolean;
+  readonly hasUnresolvedCurrentFocus: boolean;
+  readonly hasUnresolvedFocusedApp: boolean;
 }
 
 export interface UiAccessResult {
@@ -114,8 +116,15 @@ export interface UiAccessResult {
 export interface ParsedActivitiesDump {
   readonly recognized: boolean;
   readonly keyguardActive: boolean;
+  readonly notificationShadeActive: boolean;
   readonly visiblePackages: readonly string[];
   readonly visibleComponents: readonly string[];
+  readonly focusedPackages: readonly string[];
+  readonly focusedComponents: readonly string[];
+  readonly focusedAppComponents: readonly string[];
+  readonly currentFocusWindows: readonly string[];
+  readonly hasUnresolvedCurrentFocus: boolean;
+  readonly hasUnresolvedFocusedApp: boolean;
   readonly resumedPackages: readonly string[];
   readonly displayRotations: readonly string[];
   readonly rotationValues: readonly number[];
@@ -148,6 +157,8 @@ export interface ParsedWindowsDump {
   readonly focusedAppComponents: readonly string[];
   readonly currentFocusWindows: readonly string[];
   readonly currentFocusPackages: readonly (string | null)[];
+  readonly hasUnresolvedCurrentFocus: boolean;
+  readonly hasUnresolvedFocusedApp: boolean;
   readonly displayRotations: readonly string[];
   readonly rotationValues: readonly number[];
 }
@@ -423,6 +434,7 @@ function expandComponentClassName(component: string): {
 
 const COMPONENT_RE =
   /\b([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)\/([A-Za-z0-9_.$]+)(?=$|[\s},;)])/;
+const COMPONENT_GLOBAL_RE = new RegExp(COMPONENT_RE.source, "g");
 
 function extractComponentFromText(text: string): {
   readonly packageName: string;
@@ -440,23 +452,43 @@ function extractComponentFromText(text: string): {
   };
 }
 
+function extractAllComponentsFromText(text: string): readonly {
+  readonly packageName: string;
+  readonly component: string;
+}[] {
+  const results: { readonly packageName: string; readonly component: string }[] = [];
+  for (const match of text.matchAll(COMPONENT_GLOBAL_RE)) {
+    const pkg = match[1];
+    const cls = match[2];
+    if (pkg !== undefined && cls !== undefined) {
+      results.push({
+        packageName: pkg,
+        component: `${pkg}/${cls}`,
+      });
+    }
+  }
+  return results;
+}
+
 const ACTIVITIES_RECOGNIZED_RE =
   /ACTIVITY MANAGER ACTIVITIES|^\s*Display #\d+|^\s*(?:RootTask|Task|Stack)\s*[#{]|\b(?:mResumedActivity|ResumedActivity|topResumedActivity|mFocusedApp)\s*[:=]|\b(?:KeyguardController|mKeyguardShowing|mAodShowing)\b/im;
 
 const KEYGUARD_ACTIVE_RE =
   /\b(?:mKeyguardShowing|KeyguardShowing|mAodShowing|isKeyguardLocked|mShowingLockscreen|mDreamingLockscreen|keyguard)\s*=\s*true\b/i;
 
-const DIRECT_ACTIVE_ACTIVITY_RE =
-  /\b(?:mResumedActivity|ResumedActivity|topResumedActivity|mFocusedApp|mCurrentFocus)\s*[:=]\s*([^\r\n]+)/g;
 const DIRECT_RESUMED_ACTIVITY_RE =
   /\b(?:mResumedActivity|ResumedActivity|topResumedActivity)\s*[:=]\s*([^\r\n]+)/g;
 const ACTIVITIES_DISPLAY_ROTATION_RE =
   /\b(?:mCurrentRotation|curRotation|displayRotation)\s*=\s*(?:ROTATION_)?(0|1|2|3|90|180|270)\b/g;
 
-const ACTIVITY_RECORD_HEADER_RE = /^\s*(?:\*\s*Hist #\d+:\s*)?ActivityRecord\{[^\r\n]*/;
+const ACTIVITY_RECORD_HEADER_RE = /^\s*(?:\*\s*(?:Hist #\d+:\s*)?)?ActivityRecord\{[^\r\n]*/;
 const IGNORED_ACTIVITY_CONTEXT_RE =
-  /\b(?:mLastPausedActivity|mLastNoHistoryActivity|mLastWakeup|mSleepingActivities)\b/;
+  /\b(?:m?LastPausedActivity|mLastNoHistoryActivity|mLastWakeup|mSleepingActivities)\b/;
 const ACTIVITY_BOUNDARY_RE = /^\s*(?:Display #\d+|RootTask\s*#|Task\{|Stack\s*#|KeyguardController:)/;
+const ACTIVITY_FOCUS_SECTION_RESET_RE =
+  /^\s*(?:ACTIVITY MANAGER ACTIVITIES\b|Display #\d+\b)/i;
+const ACTIVITY_IGNORED_FOCUS_SECTION_RE =
+  /^\s*(?:ACTIVITY MANAGER (?!ACTIVITIES\b)|Recent tasks\b|\*\s*Recent #\d+|(?:\S+\s+){0,3}Event Log\b|(?:\S+\s+){0,3}History(?:\s*\([^)]*\))?\s*:|Historical\b|m?LastPausedActivity\s*:\s*$)/i;
 const ACTIVITY_VISIBLE_ATTR_RE =
   /\b(?:mVisible|mVisibleRequested|visible)\s*=\s*true\b|\bstate\s*=\s*RESUMED\b/;
 const ACTIVITY_RESUMED_ATTR_RE = /\bstate\s*=\s*RESUMED\b/;
@@ -521,6 +553,309 @@ function leadingIndent(line: string): number {
   return idx === -1 ? line.length : idx;
 }
 
+const WINDOW_TOKEN_RE = /^([0-9a-fA-F]+)\s+/;
+const WINDOW_TITLE_WITH_USER_RE = /\bu\d+\s+(.+)$/;
+const WINDOW_TITLE_FALLBACK_RE = /^[0-9a-fA-F]+\s+(.+)$/;
+const KEYGUARD_TITLE_RE =
+  /\b(?:Keyguard|StatusBarKeyguard|KeyguardBouncer|KeyguardScrim|Bouncer)\b/i;
+const NOTIFICATION_SHADE_TITLE_RE = /\b(?:NotificationShade|StatusBarExpanded)\b/i;
+const CREDENTIAL_UI_RE =
+  /\b(?:BiometricPrompt|ConfirmDeviceCredential|ConfirmLock(?:Pattern|Password|PIN)|GrantCredentialsPermission)\b/i;
+const STRUCTURAL_CURRENT_FOCUS_LINE_RE = /^\s*mCurrentFocus\s*=\s*(.*)$/;
+const STRUCTURAL_FOCUSED_APP_LINE_RE = /^\s*mFocusedApp\s*=\s*(.*)$/;
+const CURRENT_FOCUS_VALUE_RE = /^Window\{([^}]*)\}$/;
+const EXACT_COMPONENT_RE =
+  /^([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)\/([A-Za-z0-9_.$]+)$/;
+const FOCUSED_APP_RECORD_BODY_RE =
+  /^[0-9A-Za-z]+\s+u-?\d+\s+([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)\/([A-Za-z0-9_.$]+)(?:\s+(?:t-?\d+|d\d+|f))*$/;
+const FOCUSED_APP_ACTIVITY_RECORD_RE = /^ActivityRecord\{([^{}]+)\}$/;
+const FOCUSED_APP_TOKEN_RE = /^Token\{[0-9A-Za-z]+\s+(ActivityRecord\{[^{}]+\})\}$/;
+const FOCUSED_APP_WINDOW_TOKEN_DIRECT_RE = /^AppWindowToken\{([^{}]+)\}$/;
+const FOCUSED_APP_WINDOW_TOKEN_WRAPPED_RE =
+  /^AppWindowToken\{[0-9A-Za-z]+\s+(?:token=)?(ActivityRecord\{[^{}]+\}|Token\{[0-9A-Za-z]+\s+ActivityRecord\{[^{}]+\}\})\}$/;
+
+function extractComponentFromRecordBody(body: string): {
+  readonly packageName: string;
+  readonly component: string;
+} | null {
+  const match = FOCUSED_APP_RECORD_BODY_RE.exec(body.trim());
+  const pkg = match?.[1];
+  const cls = match?.[2];
+  if (pkg === undefined || cls === undefined) {
+    return null;
+  }
+  return {
+    packageName: pkg,
+    component: `${pkg}/${cls}`,
+  };
+}
+
+function parseFocusedAppComponent(rhs: string): {
+  readonly packageName: string;
+  readonly component: string;
+} | null {
+  const exactMatch = EXACT_COMPONENT_RE.exec(rhs);
+  if (exactMatch?.[1] !== undefined && exactMatch[2] !== undefined) {
+    return {
+      packageName: exactMatch[1],
+      component: `${exactMatch[1]}/${exactMatch[2]}`,
+    };
+  }
+
+  const activityRecordMatch = FOCUSED_APP_ACTIVITY_RECORD_RE.exec(rhs);
+  if (activityRecordMatch?.[1] !== undefined) {
+    return extractComponentFromRecordBody(activityRecordMatch[1]);
+  }
+
+  const tokenMatch = FOCUSED_APP_TOKEN_RE.exec(rhs);
+  if (tokenMatch?.[1] !== undefined) {
+    const innerRecordMatch = FOCUSED_APP_ACTIVITY_RECORD_RE.exec(tokenMatch[1]);
+    return innerRecordMatch?.[1] !== undefined
+      ? extractComponentFromRecordBody(innerRecordMatch[1])
+      : null;
+  }
+
+  const appWindowTokenWrappedMatch = FOCUSED_APP_WINDOW_TOKEN_WRAPPED_RE.exec(rhs);
+  if (appWindowTokenWrappedMatch?.[1] !== undefined) {
+    const inner = appWindowTokenWrappedMatch[1];
+    const innerRecordMatch = FOCUSED_APP_ACTIVITY_RECORD_RE.exec(inner);
+    if (innerRecordMatch?.[1] !== undefined) {
+      return extractComponentFromRecordBody(innerRecordMatch[1]);
+    }
+    const innerTokenMatch = FOCUSED_APP_TOKEN_RE.exec(inner);
+    if (innerTokenMatch?.[1] !== undefined) {
+      const nestedRecordMatch = FOCUSED_APP_ACTIVITY_RECORD_RE.exec(innerTokenMatch[1]);
+      return nestedRecordMatch?.[1] !== undefined
+        ? extractComponentFromRecordBody(nestedRecordMatch[1])
+        : null;
+    }
+    return null;
+  }
+
+  const appWindowTokenDirectMatch = FOCUSED_APP_WINDOW_TOKEN_DIRECT_RE.exec(rhs);
+  if (appWindowTokenDirectMatch?.[1] !== undefined) {
+    return extractComponentFromRecordBody(appWindowTokenDirectMatch[1]);
+  }
+
+  return null;
+}
+
+function extractWindowToken(insideBraces: string): string | null {
+  const match = WINDOW_TOKEN_RE.exec(insideBraces.trim());
+  return match?.[1] !== undefined ? match[1].toLowerCase() : null;
+}
+
+function extractWindowTitle(insideBraces: string): string {
+  const trimmed = insideBraces.trim();
+  const withUser = WINDOW_TITLE_WITH_USER_RE.exec(trimmed);
+  if (withUser?.[1] !== undefined) {
+    return withUser[1].trim();
+  }
+  const fallback = WINDOW_TITLE_FALLBACK_RE.exec(trimmed);
+  if (fallback?.[1] !== undefined) {
+    return fallback[1].trim();
+  }
+  return trimmed;
+}
+
+function normalizeComponentKey(component: string): string {
+  const trimmed = component.trim();
+  const expanded = expandComponentClassName(trimmed);
+  if (expanded !== null) {
+    return `${expanded.packageName}/${expanded.fullClassName}`;
+  }
+  return trimmed;
+}
+
+function formatWindowIdentity(windowToken: string | null, title: string): string {
+  const trimmed = title.trim();
+  const extracted = extractComponentFromText(trimmed);
+  const normalizedTitle =
+    extracted !== null && extracted.component === trimmed
+      ? normalizeComponentKey(extracted.component)
+      : trimmed;
+  return windowToken !== null ? `${windowToken}|${normalizedTitle}` : normalizedTitle;
+}
+
+interface ExtractedFocusMetadata {
+  readonly keyguardActive: boolean;
+  readonly notificationShadeActive: boolean;
+  readonly focusedPackages: readonly string[];
+  readonly focusedComponents: readonly string[];
+  readonly extractedPackages: readonly string[];
+  readonly extractedComponents: readonly string[];
+  readonly focusedAppComponents: readonly string[];
+  readonly currentFocusWindows: readonly string[];
+  readonly hasUnresolvedCurrentFocus: boolean;
+  readonly hasUnresolvedFocusedApp: boolean;
+}
+
+function extractFocusMetadataFromLines(lines: readonly string[]): ExtractedFocusMetadata {
+  let keyguardActive = false;
+  let notificationShadeActive = false;
+  let hasUnresolvedCurrentFocus = false;
+  let hasUnresolvedFocusedApp = false;
+  const focusedPackages = new Set<string>();
+  const focusedComponents = new Set<string>();
+  const extractedPackages = new Set<string>();
+  const extractedComponents = new Set<string>();
+  const focusedAppComponents = new Set<string>();
+  const currentFocusWindows = new Set<string>();
+
+  for (const line of lines) {
+    const currentFocusMatch = STRUCTURAL_CURRENT_FOCUS_LINE_RE.exec(line);
+    if (currentFocusMatch?.[1] !== undefined) {
+      const rhs = currentFocusMatch[1].trim();
+      const winMatch = CURRENT_FOCUS_VALUE_RE.exec(rhs);
+      const inside = winMatch?.[1]?.trim() ?? "";
+      if (winMatch === null || inside.length === 0) {
+        hasUnresolvedCurrentFocus = true;
+        continue;
+      }
+      const token = extractWindowToken(inside);
+      const title = extractWindowTitle(inside);
+      if (title.length === 0) {
+        hasUnresolvedCurrentFocus = true;
+        continue;
+      }
+      currentFocusWindows.add(formatWindowIdentity(token, title));
+      if (KEYGUARD_TITLE_RE.test(title)) {
+        keyguardActive = true;
+      }
+      if (NOTIFICATION_SHADE_TITLE_RE.test(title)) {
+        notificationShadeActive = true;
+      }
+      const extracted = extractComponentFromText(title);
+      if (extracted !== null) {
+        focusedPackages.add(extracted.packageName);
+        focusedComponents.add(extracted.component);
+        extractedPackages.add(extracted.packageName);
+        extractedComponents.add(extracted.component);
+      } else if (CREDENTIAL_UI_RE.test(title)) {
+        focusedComponents.add(`com.android.systemui/${title}`);
+      }
+      continue;
+    }
+
+    const focusedAppMatch = STRUCTURAL_FOCUSED_APP_LINE_RE.exec(line);
+    if (focusedAppMatch?.[1] !== undefined) {
+      const rhs = focusedAppMatch[1].trim();
+      const parsed =
+        rhs.length === 0 || /^null\b/i.test(rhs) ? null : parseFocusedAppComponent(rhs);
+      if (parsed === null) {
+        hasUnresolvedFocusedApp = true;
+        for (const fallback of extractAllComponentsFromText(rhs)) {
+          focusedPackages.add(fallback.packageName);
+          focusedComponents.add(fallback.component);
+        }
+        continue;
+      }
+      focusedPackages.add(parsed.packageName);
+      focusedComponents.add(parsed.component);
+      extractedPackages.add(parsed.packageName);
+      extractedComponents.add(parsed.component);
+      focusedAppComponents.add(normalizeComponentKey(parsed.component));
+    }
+  }
+
+  return {
+    keyguardActive,
+    notificationShadeActive,
+    focusedPackages: [...focusedPackages],
+    focusedComponents: [...focusedComponents],
+    extractedPackages: [...extractedPackages],
+    extractedComponents: [...extractedComponents],
+    focusedAppComponents: [...focusedAppComponents],
+    currentFocusWindows: [...currentFocusWindows].sort(),
+    hasUnresolvedCurrentFocus,
+    hasUnresolvedFocusedApp,
+  };
+}
+
+function extractStructuralActivityFocusLines(lines: readonly string[]): readonly string[] {
+  const candidateLines: string[] = [];
+  let inIgnoredSection = false;
+  let ignoredBlockIndent: number | null = null;
+  let activityRecordIndent: number | null = null;
+
+  for (const line of lines) {
+    if (line.trim().length === 0) {
+      continue;
+    }
+
+    if (ACTIVITY_FOCUS_SECTION_RESET_RE.test(line)) {
+      inIgnoredSection = false;
+      ignoredBlockIndent = null;
+      activityRecordIndent = null;
+      continue;
+    }
+
+    if (inIgnoredSection) {
+      continue;
+    }
+
+    const indent = leadingIndent(line);
+
+    if (ignoredBlockIndent !== null) {
+      if (indent > ignoredBlockIndent) {
+        continue;
+      }
+      ignoredBlockIndent = null;
+    }
+
+    if (activityRecordIndent !== null) {
+      if (indent > activityRecordIndent) {
+        continue;
+      }
+      activityRecordIndent = null;
+    }
+
+    if (ACTIVITY_IGNORED_FOCUS_SECTION_RE.test(line)) {
+      inIgnoredSection = true;
+      continue;
+    }
+
+    if (IGNORED_ACTIVITY_CONTEXT_RE.test(line)) {
+      ignoredBlockIndent = indent;
+      continue;
+    }
+
+    if (ACTIVITY_RECORD_HEADER_RE.test(line)) {
+      activityRecordIndent = indent;
+      continue;
+    }
+
+    candidateLines.push(line);
+  }
+
+  return candidateLines;
+}
+
+function resolveCurrentFocusPackages(
+  currentFocusWindows: readonly string[],
+  windows: readonly ParsedWindowEntry[],
+): readonly (string | null)[] {
+  return currentFocusWindows.map((focusIdentity) => {
+    const matched = windows.filter(
+      (win) => win.visible && formatWindowIdentity(win.windowToken, win.title) === focusIdentity,
+    );
+    if (matched.length === 0) {
+      return null;
+    }
+    const pkgs = new Set<string>();
+    for (const win of matched) {
+      if (win.explicitPackageName === null) {
+        return null;
+      }
+      pkgs.add(win.explicitPackageName);
+    }
+    if (pkgs.size !== 1) {
+      return null;
+    }
+    return [...pkgs][0] ?? null;
+  });
+}
+
 export function parseActivitiesDump(stdout: string): ParsedActivitiesDump {
   const normalized = stdout.replaceAll("\r\n", "\n");
   const recognized = ACTIVITIES_RECOGNIZED_RE.test(normalized);
@@ -528,30 +863,28 @@ export function parseActivitiesDump(stdout: string): ParsedActivitiesDump {
     return {
       recognized: false,
       keyguardActive: false,
+      notificationShadeActive: false,
       visiblePackages: [],
       visibleComponents: [],
+      focusedPackages: [],
+      focusedComponents: [],
+      focusedAppComponents: [],
+      currentFocusWindows: [],
+      hasUnresolvedCurrentFocus: false,
+      hasUnresolvedFocusedApp: false,
       resumedPackages: [],
       displayRotations: [],
       rotationValues: [],
     };
   }
 
-  const keyguardActive = KEYGUARD_ACTIVE_RE.test(normalized);
-  const visiblePackages = new Set<string>();
-  const visibleComponents = new Set<string>();
+  const lines = normalized.split("\n");
+  const focusMetadata = extractFocusMetadataFromLines(extractStructuralActivityFocusLines(lines));
+  const keyguardActive = KEYGUARD_ACTIVE_RE.test(normalized) || focusMetadata.keyguardActive;
+  const notificationShadeActive = focusMetadata.notificationShadeActive;
+  const visiblePackages = new Set<string>(focusMetadata.extractedPackages);
+  const visibleComponents = new Set<string>(focusMetadata.extractedComponents);
   const resumedPackages = new Set<string>();
-
-  for (const match of normalized.matchAll(DIRECT_ACTIVE_ACTIVITY_RE)) {
-    const fragment = match[1];
-    if (fragment === undefined) {
-      continue;
-    }
-    const extracted = extractComponentFromText(fragment);
-    if (extracted !== null) {
-      visiblePackages.add(extracted.packageName);
-      visibleComponents.add(extracted.component);
-    }
-  }
 
   for (const match of normalized.matchAll(DIRECT_RESUMED_ACTIVITY_RE)) {
     const fragment = match[1];
@@ -560,11 +893,12 @@ export function parseActivitiesDump(stdout: string): ParsedActivitiesDump {
     }
     const extracted = extractComponentFromText(fragment);
     if (extracted !== null) {
+      visiblePackages.add(extracted.packageName);
+      visibleComponents.add(extracted.component);
       resumedPackages.add(extracted.packageName);
     }
   }
 
-  const lines = normalized.split("\n");
   const parsedRotations = extractScopedDisplayRotations(
     lines,
     "act",
@@ -626,8 +960,15 @@ export function parseActivitiesDump(stdout: string): ParsedActivitiesDump {
   return {
     recognized: true,
     keyguardActive,
+    notificationShadeActive,
     visiblePackages: [...visiblePackages],
     visibleComponents: [...visibleComponents],
+    focusedPackages: focusMetadata.focusedPackages,
+    focusedComponents: focusMetadata.focusedComponents,
+    focusedAppComponents: focusMetadata.focusedAppComponents,
+    currentFocusWindows: focusMetadata.currentFocusWindows,
+    hasUnresolvedCurrentFocus: focusMetadata.hasUnresolvedCurrentFocus,
+    hasUnresolvedFocusedApp: focusMetadata.hasUnresolvedFocusedApp,
     resumedPackages: [...resumedPackages],
     displayRotations: parsedRotations.entries,
     rotationValues: parsedRotations.values,
@@ -637,10 +978,7 @@ export function parseActivitiesDump(stdout: string): ParsedActivitiesDump {
 const WINDOWS_RECOGNIZED_RE =
   /WINDOW MANAGER WINDOWS|^\s*Window #\d+\s+Window\{|\bmCurrentFocus\s*=/im;
 
-const WINDOW_HEADER_RE = /^\s*Window #\d+\s+Window\{([^}]*)\}\s*:?\s*$/i;
-const WINDOW_TOKEN_RE = /^([0-9a-fA-F]+)\s+/;
-const WINDOW_TITLE_WITH_USER_RE = /\bu\d+\s+(.+)$/;
-const WINDOW_TITLE_FALLBACK_RE = /^[0-9a-fA-F]+\s+(.+)$/;
+const WINDOW_HEADER_RE = /^\s*Window #\d+\s+Window\{(.*)\}\s*:?\s*$/i;
 const WINDOW_TYPE_KEY_RE = /(?<![A-Za-z0-9_])(?:ty|type)[ \t]*=[ \t]*/gi;
 const VALID_TYPE_KEY_DELIM_RE = /^[\s,({]$/;
 const VALID_WINDOW_TYPE_VALUE_RE = /^(?:[A-Za-z][A-Za-z0-9_]*|[1-9]\d*)$/;
@@ -699,38 +1037,7 @@ const LOW_INDENT_MATTRS_TAIL_TOKEN_RE =
 const MATTRS_VALUED_MARKER_RE = /(?:^|[\s,({])(?:ty|type|fmt)[ \t]*=[ \t]*[A-Za-z0-9_.-]+/;
 const MATTRS_EMPTY_MARKER_RE =
   /(?:^|[\s,({])(?:ty|type|fmt)[ \t]*=[ \t]*(?=$|[\r\n,)}]|[A-Za-z_][A-Za-z0-9_]*[ \t]*=)/;
-const KEYGUARD_TITLE_RE =
-  /\b(?:Keyguard|StatusBarKeyguard|KeyguardBouncer|KeyguardScrim|Bouncer)\b/i;
 const KEYGUARD_TYPE_RE = /\b(?:ty|type)[ \t]*=[ \t]*(?:TYPE_)?KEYGUARD\b/i;
-const NOTIFICATION_SHADE_TITLE_RE = /\b(?:NotificationShade|StatusBarExpanded)\b/i;
-const CREDENTIAL_UI_RE =
-  /\b(?:BiometricPrompt|ConfirmDeviceCredential|ConfirmLock(?:Pattern|Password|PIN)|GrantCredentialsPermission)\b/i;
-const CURRENT_FOCUS_RE = /\bmCurrentFocus\s*=\s*Window\{([^}]*)\}/g;
-const FOCUSED_APP_RE = /\bmFocusedApp\s*=\s*([^\r\n]+)/g;
-
-function extractWindowToken(insideBraces: string): string | null {
-  const match = WINDOW_TOKEN_RE.exec(insideBraces.trim());
-  return match?.[1] !== undefined ? match[1].toLowerCase() : null;
-}
-
-function normalizeComponentKey(component: string): string {
-  const trimmed = component.trim();
-  const expanded = expandComponentClassName(trimmed);
-  if (expanded !== null) {
-    return `${expanded.packageName}/${expanded.fullClassName}`;
-  }
-  return trimmed;
-}
-
-function formatWindowIdentity(windowToken: string | null, title: string): string {
-  const trimmed = title.trim();
-  const extracted = extractComponentFromText(trimmed);
-  const normalizedTitle =
-    extracted !== null && extracted.component === trimmed
-      ? normalizeComponentKey(extracted.component)
-      : trimmed;
-  return windowToken !== null ? `${windowToken}|${normalizedTitle}` : normalizedTitle;
-}
 
 function extractWindowTypeToken(text: string, valueStartIndex: number): string {
   const rest = text.slice(valueStartIndex);
@@ -796,19 +1103,6 @@ function inspectWindowTypeFields(text: string): {
     hasExplicitNonSystemBarType: sawNonSystemBar,
     isNotificationShadeType,
   };
-}
-
-function extractWindowTitle(insideBraces: string): string {
-  const trimmed = insideBraces.trim();
-  const withUser = WINDOW_TITLE_WITH_USER_RE.exec(trimmed);
-  if (withUser?.[1] !== undefined) {
-    return withUser[1].trim();
-  }
-  const fallback = WINDOW_TITLE_FALLBACK_RE.exec(trimmed);
-  if (fallback?.[1] !== undefined) {
-    return fallback[1].trim();
-  }
-  return trimmed;
 }
 
 function extractFlagTokensFromMatch(text: string, valueStartIndex: number): readonly string[] {
@@ -1262,52 +1556,11 @@ export function parseWindowsDump(stdout: string): ParsedWindowsDump {
       focusedAppComponents: [],
       currentFocusWindows: [],
       currentFocusPackages: [],
+      hasUnresolvedCurrentFocus: false,
+      hasUnresolvedFocusedApp: false,
       displayRotations: [],
       rotationValues: [],
     };
-  }
-
-  let keyguardActive = KEYGUARD_ACTIVE_RE.test(normalized);
-  let notificationShadeActive = false;
-  const focusedPackages = new Set<string>();
-  const focusedComponents = new Set<string>();
-  const focusedAppComponents = new Set<string>();
-  const currentFocusWindows = new Set<string>();
-
-  for (const match of normalized.matchAll(CURRENT_FOCUS_RE)) {
-    const inside = match[1];
-    if (inside === undefined) {
-      continue;
-    }
-    const token = extractWindowToken(inside);
-    const title = extractWindowTitle(inside);
-    currentFocusWindows.add(formatWindowIdentity(token, title));
-    if (KEYGUARD_TITLE_RE.test(title)) {
-      keyguardActive = true;
-    }
-    if (NOTIFICATION_SHADE_TITLE_RE.test(title)) {
-      notificationShadeActive = true;
-    }
-    const extracted = extractComponentFromText(title);
-    if (extracted !== null) {
-      focusedPackages.add(extracted.packageName);
-      focusedComponents.add(extracted.component);
-    } else if (CREDENTIAL_UI_RE.test(title)) {
-      focusedComponents.add(`com.android.systemui/${title}`);
-    }
-  }
-
-  for (const match of normalized.matchAll(FOCUSED_APP_RE)) {
-    const line = match[1];
-    if (line === undefined) {
-      continue;
-    }
-    const extracted = extractComponentFromText(line);
-    if (extracted !== null) {
-      focusedPackages.add(extracted.packageName);
-      focusedComponents.add(extracted.component);
-      focusedAppComponents.add(normalizeComponentKey(extracted.component));
-    }
   }
 
   const lines = normalized.split("\n");
@@ -1360,6 +1613,10 @@ export function parseWindowsDump(stdout: string): ParsedWindowsDump {
       outsideWindowLines.push(line);
     }
   }
+
+  const focusMetadata = extractFocusMetadataFromLines(outsideWindowLines);
+  let keyguardActive = KEYGUARD_ACTIVE_RE.test(normalized) || focusMetadata.keyguardActive;
+  let notificationShadeActive = focusMetadata.notificationShadeActive;
 
   const windows: ParsedWindowEntry[] = [];
   for (const block of rawBlocks) {
@@ -1444,26 +1701,10 @@ export function parseWindowsDump(stdout: string): ParsedWindowsDump {
     });
   }
 
-  const sortedCurrentFocusWindows = [...currentFocusWindows].sort();
-  const currentFocusPackages = sortedCurrentFocusWindows.map((focusIdentity) => {
-    const matched = windows.filter(
-      (win) => win.visible && formatWindowIdentity(win.windowToken, win.title) === focusIdentity,
-    );
-    if (matched.length === 0) {
-      return null;
-    }
-    const pkgs = new Set<string>();
-    for (const win of matched) {
-      if (win.explicitPackageName === null) {
-        return null;
-      }
-      pkgs.add(win.explicitPackageName);
-    }
-    if (pkgs.size !== 1) {
-      return null;
-    }
-    return [...pkgs][0] ?? null;
-  });
+  const currentFocusPackages = resolveCurrentFocusPackages(
+    focusMetadata.currentFocusWindows,
+    windows,
+  );
   const parsedRotations = extractScopedDisplayRotations(
     outsideWindowLines,
     "win",
@@ -1475,11 +1716,13 @@ export function parseWindowsDump(stdout: string): ParsedWindowsDump {
     keyguardActive,
     notificationShadeActive,
     windows,
-    focusedPackages: [...focusedPackages],
-    focusedComponents: [...focusedComponents],
-    focusedAppComponents: [...focusedAppComponents],
-    currentFocusWindows: sortedCurrentFocusWindows,
+    focusedPackages: focusMetadata.focusedPackages,
+    focusedComponents: focusMetadata.focusedComponents,
+    focusedAppComponents: focusMetadata.focusedAppComponents,
+    currentFocusWindows: focusMetadata.currentFocusWindows,
     currentFocusPackages,
+    hasUnresolvedCurrentFocus: focusMetadata.hasUnresolvedCurrentFocus,
+    hasUnresolvedFocusedApp: focusMetadata.hasUnresolvedFocusedApp,
     displayRotations: parsedRotations.entries,
     rotationValues: parsedRotations.values,
   };
@@ -1493,10 +1736,15 @@ export function buildUiWindowContext(
     ...new Set(activities.visibleComponents.map(normalizeComponentKey)),
   ].sort();
   const focusedAppComponents = [
-    ...new Set(windows.focusedAppComponents.map(normalizeComponentKey)),
+    ...new Set([
+      ...activities.focusedAppComponents.map(normalizeComponentKey),
+      ...windows.focusedAppComponents.map(normalizeComponentKey),
+    ]),
   ].sort();
-  const currentFocusWindows = [...windows.currentFocusWindows];
-  const currentFocusPackages = [...windows.currentFocusPackages];
+  const currentFocusWindows = [
+    ...new Set([...activities.currentFocusWindows, ...windows.currentFocusWindows]),
+  ].sort();
+  const currentFocusPackages = resolveCurrentFocusPackages(currentFocusWindows, windows.windows);
   const resumedPackages = [...new Set(activities.resumedPackages)].sort();
   const displayRotations = [...activities.displayRotations, ...windows.displayRotations];
   const distinctRotationValues = new Set<number>([
@@ -1504,6 +1752,10 @@ export function buildUiWindowContext(
     ...windows.rotationValues,
   ]);
   const hasConflictingRotations = distinctRotationValues.size > 1;
+  const hasUnresolvedCurrentFocus =
+    activities.hasUnresolvedCurrentFocus || windows.hasUnresolvedCurrentFocus;
+  const hasUnresolvedFocusedApp =
+    activities.hasUnresolvedFocusedApp || windows.hasUnresolvedFocusedApp;
 
   const visibleWindowMap = new Map<string, UiVisibleWindowContext>();
   for (const win of windows.windows) {
@@ -1550,6 +1802,8 @@ export function buildUiWindowContext(
     visibleWindowDetails,
     displayRotations,
     hasConflictingRotations,
+    hasUnresolvedCurrentFocus,
+    hasUnresolvedFocusedApp,
   };
 }
 
@@ -1608,7 +1862,14 @@ export function areUiWindowContextsEquivalent(
   base: UiWindowContext,
   current: UiWindowContext,
 ): boolean {
-  if (base.hasConflictingRotations || current.hasConflictingRotations) {
+  if (
+    base.hasConflictingRotations ||
+    current.hasConflictingRotations ||
+    base.hasUnresolvedCurrentFocus ||
+    current.hasUnresolvedCurrentFocus ||
+    base.hasUnresolvedFocusedApp ||
+    current.hasUnresolvedFocusedApp
+  ) {
     return false;
   }
   return (
@@ -1630,6 +1891,10 @@ export function isSamePackageUiTransitionAllowed(
   if (
     base.hasConflictingRotations ||
     current.hasConflictingRotations ||
+    base.hasUnresolvedCurrentFocus ||
+    current.hasUnresolvedCurrentFocus ||
+    base.hasUnresolvedFocusedApp ||
+    current.hasUnresolvedFocusedApp ||
     !stringArraysEqual(base.displayRotations, current.displayRotations)
   ) {
     return false;
@@ -1876,10 +2141,12 @@ export async function checkUiAccess(
 
   const visiblePackageSet = new Set<string>([
     ...parsedActivities.visiblePackages,
+    ...parsedActivities.focusedPackages,
     ...parsedWindows.focusedPackages,
   ]);
   const visibleComponentSet = new Set<string>([
     ...parsedActivities.visibleComponents,
+    ...parsedActivities.focusedComponents,
     ...parsedWindows.focusedComponents,
   ]);
 
@@ -1908,7 +2175,7 @@ export async function checkUiAccess(
     };
   }
 
-  if (parsedWindows.notificationShadeActive) {
+  if (parsedActivities.notificationShadeActive || parsedWindows.notificationShadeActive) {
     return {
       allowed: false,
       mode: "strict",

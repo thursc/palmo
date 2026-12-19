@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { AdbTransport, ShellExecResult } from "../../src/core/adb/transport.js";
+import { PalmoError } from "../../src/core/types.js";
 import {
   UiActionBatchSchema,
   UiActionSchema,
@@ -1434,6 +1435,183 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
     ]);
   });
 
+  it("redacts typed text from error messages when ADB input text fails via exitCode, output failure, or transport rejection", async () => {
+    const secretText = "super-secret-pass-42";
+
+    // 1. Non-zero exit code with stderr/stdout echoing the typed secret
+    const { transport: exitErrTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input' 'text'")) {
+        return {
+          stdout: `Failed injecting ${secretText}`,
+          stderr: `Error running input text ${secretText}`,
+          exitCode: 1,
+          truncated: false,
+        };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    let err1: unknown;
+    try {
+      await runUiActions(exitErrTransport, undefined, {
+        driver: "adb",
+        actions: [{ type: "type", text: secretText }],
+      });
+    } catch (error) {
+      err1 = error;
+    }
+    expect(err1).toBeInstanceOf(PalmoError);
+    expect((err1 as PalmoError).code).toBe("UI_ACTION_FAILED");
+    expect((err1 as PalmoError).message).toContain("redacted");
+    expect((err1 as PalmoError).message).not.toContain(secretText);
+
+    // 2. Exit code 0 with INPUT_FAILURE_RE in stdout echoing the typed secret
+    const { transport: stdoutErrTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input' 'text'")) {
+        return {
+          stdout: `SecurityException: INJECT_EVENTS denied for ${secretText}`,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    let err2: unknown;
+    try {
+      await runUiActions(stdoutErrTransport, undefined, {
+        driver: "adb",
+        actions: [{ type: "type", text: secretText }],
+      });
+    } catch (error) {
+      err2 = error;
+    }
+    expect(err2).toBeInstanceOf(PalmoError);
+    expect((err2 as PalmoError).code).toBe("UI_ACTION_FAILED");
+    expect((err2 as PalmoError).message).toContain("redacted");
+    expect((err2 as PalmoError).message).not.toContain(secretText);
+
+    // 3. transport.shell rejects with an error echoing the command/secret text
+    const { transport: rejectTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input' 'text'")) {
+        throw new PalmoError({
+          code: "COMMAND_TIMEOUT",
+          message: `Shell command ${cmd} timed out`,
+          retryable: true,
+        });
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    let err3: unknown;
+    try {
+      await runUiActions(rejectTransport, undefined, {
+        driver: "adb",
+        actions: [{ type: "type", text: secretText }],
+      });
+    } catch (error) {
+      err3 = error;
+    }
+    expect(err3).toBeInstanceOf(PalmoError);
+    expect((err3 as PalmoError).code).toBe("COMMAND_TIMEOUT");
+    expect((err3 as PalmoError).retryable).toBe(true);
+    expect((err3 as PalmoError).message).toContain("redacted");
+    expect((err3 as PalmoError).message).not.toContain(secretText);
+
+    // 4. transport.shell rejects with a plain Error echoing the command/secret text
+    const { transport: plainErrTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input' 'text'")) {
+        throw new Error(`ADB socket error while running ${cmd}`);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    let err4: unknown;
+    try {
+      await runUiActions(plainErrTransport, undefined, {
+        driver: "adb",
+        actions: [{ type: "type", text: secretText }],
+      });
+    } catch (error) {
+      err4 = error;
+    }
+    expect(err4).toBeInstanceOf(PalmoError);
+    expect((err4 as PalmoError).code).toBe("ADB_COMMAND_FAILED");
+    expect((err4 as PalmoError).retryable).toBe(true);
+    expect((err4 as PalmoError).message).toContain("(input text redacted)");
+    expect((err4 as PalmoError).message).not.toContain(secretText);
+  });
+
+  it.each([
+    { code: "INVALID_ARGUMENTS", retryable: false },
+    { code: "POLICY_BLOCKED", retryable: false },
+    { code: "STALE_UI_STATE", retryable: true },
+    { code: "ADB_COMMAND_FAILED", retryable: true },
+    { code: "ADB_COMMAND_FAILED", retryable: false },
+  ])(
+    "preserves code=$code and retryable=$retryable while redacting typed text when ADB input text throws PalmoError",
+    async ({ code, retryable }) => {
+      const secretText = "top-secret-otp-987654";
+      const { transport } = makeNonReentrantTransport((cmd) => {
+        if (cmd.includes("dumpsys activity activities")) {
+          return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("dumpsys window windows")) {
+          return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("'input' 'text'")) {
+          throw new PalmoError({
+            code,
+            message: `Transport failed with ${code} while executing ${cmd} (secret=${secretText})`,
+            retryable,
+          });
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      });
+
+      let caught: unknown;
+      try {
+        await runUiActions(transport, undefined, {
+          driver: "adb",
+          actions: [{ type: "type", text: secretText }],
+        });
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(PalmoError);
+      expect((caught as PalmoError).code).toBe(code);
+      expect((caught as PalmoError).retryable).toBe(retryable);
+      expect((caught as PalmoError).message).toContain("(input text redacted)");
+      expect((caught as PalmoError).message).not.toContain(secretText);
+    },
+  );
+
   it("aborts batch immediately in strict mode if a sensitive app opens between steps", async () => {
     let sensitiveOpened = false;
     const inputCommands: string[] = [];
@@ -1963,6 +2141,479 @@ describe("runUiActions with scrcpy fast-path driver (reuse, reconnect, fallback,
     expect(typeErrorSpy).toHaveBeenCalledTimes(1); // Never retried!
     expect(closeSpy3).toHaveBeenCalledTimes(1);
     await manager3.closeAll();
+  });
+
+  it("falls back cleanly from scrcpy startup SCRCPY_SESSION_ERROR to ADB in auto mode before mutation while preserving strict, stale, scrcpy-explicit, operation, and post-mutation invariants", async () => {
+    const startupFailure = (): Promise<FastUiSession> =>
+      Promise.reject(
+        new PalmoError({
+          code: "SCRCPY_SESSION_ERROR",
+          message: "scrcpy server exited prematurely",
+          retryable: true,
+        }),
+      );
+
+    // 1. Direct pre-mutation SCRCPY_SESSION_ERROR on step 0 in auto mode -> falls back cleanly to ADB (never retries scrcpy on step 2)
+    const inputCmds1: string[] = [];
+    const factory1 = vi.fn(startupFailure);
+    const manager1 = new ScrcpySessionManager({
+      dataDir: createTempDataDir(),
+      env: {},
+      sessionFactory: factory1,
+    });
+    const { transport: transport1 } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        inputCmds1.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const directFallback = await runUiActions(transport1, undefined, {
+      driver: "auto",
+      scrcpyManager: manager1,
+      actions: [
+        { type: "tap", x: 10, y: 20 },
+        { type: "key", key: "ENTER" },
+      ],
+    });
+    expect(directFallback.driver).toBe("adb");
+    expect(directFallback.executedCount).toBe(2);
+    expect(factory1).toHaveBeenCalledTimes(1);
+    expect(inputCmds1).toEqual(["'input' 'tap' '10' '20'", "'input' 'keyevent' 'ENTER'"]);
+    await manager1.closeAll();
+
+    // 2. Leading wait + tap in auto mode (!hasMutated even with executedSteps.length === 1) -> falls back cleanly to ADB
+    const inputCmds2: string[] = [];
+    const factory2 = vi.fn(startupFailure);
+    const manager2 = new ScrcpySessionManager({
+      dataDir: createTempDataDir(),
+      env: {},
+      sessionFactory: factory2,
+    });
+    const { transport: transport2 } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        inputCmds2.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const waitThenTapFallback = await runUiActions(transport2, undefined, {
+      driver: "auto",
+      scrcpyManager: manager2,
+      sleep: async () => undefined,
+      actions: [
+        { type: "wait", ms: 50 },
+        { type: "tap", x: 15, y: 25 },
+      ],
+    });
+    expect(waitThenTapFallback.driver).toBe("adb");
+    expect(waitThenTapFallback.executedCount).toBe(2);
+    expect(factory2).toHaveBeenCalledTimes(1);
+    expect(inputCmds2).toEqual(["'input' 'tap' '15' '25'"]);
+    await manager2.closeAll();
+
+    // 3. ref-target revalidation after SCRCPY_SESSION_ERROR fallback refreshes element bounds before ADB input
+    const shiftedXml = `<hierarchy rotation="0">
+  <node text="Search" class="android.widget.EditText" clickable="true" enabled="true" bounds="[45,105][845,205]" />
+  <node text="Continue" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,400][500,520]" />
+</hierarchy>`;
+    let scrcpyAttempted3 = false;
+    const inputCmds3: string[] = [];
+    const manager3 = new ScrcpySessionManager({
+      dataDir: createTempDataDir(),
+      env: {},
+      sessionFactory: async () => {
+        scrcpyAttempted3 = true;
+        return startupFailure();
+      },
+    });
+    const { transport: transport3 } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        return {
+          stdout: scrcpyAttempted3 ? shiftedXml : SCREEN_A_XML,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("'input'")) {
+        inputCmds3.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const refFallback = await runUiActions(transport3, undefined, {
+      driver: "auto",
+      scrcpyManager: manager3,
+      actions: [{ type: "tap", ref: "e1" }],
+    });
+    expect(refFallback.driver).toBe("adb");
+    expect(refFallback.executedCount).toBe(1);
+    expect(inputCmds3).toEqual(["'input' 'tap' '445' '155'"]);
+    await manager3.closeAll();
+
+    // 4a. Strict guard failure during SCRCPY_SESSION_ERROR fallback aborts with POLICY_BLOCKED before any ADB input
+    let scrcpyAttempted4a = false;
+    const inputCmds4a: string[] = [];
+    const manager4a = new ScrcpySessionManager({
+      dataDir: createTempDataDir(),
+      env: {},
+      sessionFactory: async () => {
+        scrcpyAttempted4a = true;
+        return startupFailure();
+      },
+    });
+    const { transport: transport4a } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return {
+          stdout: scrcpyAttempted4a ? SENSITIVE_ACTIVITIES_DUMP : SAFE_ACTIVITIES_DUMP,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        inputCmds4a.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(transport4a, undefined, {
+        driver: "auto",
+        scrcpyManager: manager4a,
+        actions: [{ type: "tap", x: 10, y: 20 }],
+      }),
+    ).rejects.toMatchObject({ code: "POLICY_BLOCKED", retryable: false });
+    expect(inputCmds4a).toEqual([]);
+    await manager4a.closeAll();
+
+    // 4b. expectedStateHash drift during SCRCPY_SESSION_ERROR fallback aborts with STALE_UI_STATE before any ADB input
+    let scrcpyAttempted4b = false;
+    const inputCmds4b: string[] = [];
+    const manager4b = new ScrcpySessionManager({
+      dataDir: createTempDataDir(),
+      env: {},
+      sessionFactory: async () => {
+        scrcpyAttempted4b = true;
+        return startupFailure();
+      },
+    });
+    const { transport: transport4b } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        return {
+          stdout: scrcpyAttempted4b ? SCREEN_B_XML : SCREEN_A_XML,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("'input'")) {
+        inputCmds4b.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(transport4b, undefined, {
+        driver: "auto",
+        scrcpyManager: manager4b,
+        expectedStateHash: parseUiHierarchyXml(SCREEN_A_XML).stateHash,
+        actions: [{ type: "tap", x: 10, y: 20 }],
+      }),
+    ).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+    expect(inputCmds4b).toEqual([]);
+    await manager4b.closeAll();
+
+    // 4c. ref-based tap with expectedStateHash drift during SCRCPY_SESSION_ERROR fallback also aborts with STALE_UI_STATE before any ADB input
+    let scrcpyAttempted4c = false;
+    const inputCmds4c: string[] = [];
+    const manager4c = new ScrcpySessionManager({
+      dataDir: createTempDataDir(),
+      env: {},
+      sessionFactory: async () => {
+        scrcpyAttempted4c = true;
+        return startupFailure();
+      },
+    });
+    const { transport: transport4c } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        return {
+          stdout: scrcpyAttempted4c ? SCREEN_B_XML : SCREEN_A_XML,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("'input'")) {
+        inputCmds4c.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(transport4c, undefined, {
+        driver: "auto",
+        scrcpyManager: manager4c,
+        expectedStateHash: parseUiHierarchyXml(SCREEN_A_XML).stateHash,
+        actions: [{ type: "tap", ref: "e1" }],
+      }),
+    ).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+    expect(inputCmds4c).toEqual([]);
+    await manager4c.closeAll();
+
+    // 5. Explicit driver: "scrcpy" MUST still reject with SCRCPY_SESSION_ERROR (never fall back)
+    const inputCmds5: string[] = [];
+    const manager5 = new ScrcpySessionManager({
+      dataDir: createTempDataDir(),
+      env: {},
+      sessionFactory: startupFailure,
+    });
+    const { transport: transport5 } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        inputCmds5.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(transport5, undefined, {
+        driver: "scrcpy",
+        scrcpyManager: manager5,
+        actions: [{ type: "tap", x: 10, y: 20 }],
+      }),
+    ).rejects.toMatchObject({ code: "SCRCPY_SESSION_ERROR" });
+    expect(inputCmds5).toEqual([]);
+    await manager5.closeAll();
+
+    // 6. Operation error inside runOnScrcpySession under driver: "auto" MUST still throw SCRCPY_SESSION_ERROR without fallback or retry (with text redaction)
+    const secretText = "AUTO_SECRET_999";
+    const inputCmds6: string[] = [];
+    const typeOpSpy = vi.fn(async (text: string) => {
+      throw new Error(`control stream broke on "${text}"`);
+    });
+    const closeSpy6 = vi.fn(async () => undefined);
+    const manager6 = new ScrcpySessionManager({
+      dataDir: createTempDataDir(),
+      env: {},
+      sessionFactory: async (opts) => ({
+        serial: opts.serial,
+        isOpen: true,
+        tap: async () => undefined,
+        swipe: async () => undefined,
+        type: typeOpSpy,
+        key: async () => undefined,
+        close: closeSpy6,
+      }),
+    });
+    const { transport: transport6 } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        inputCmds6.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    try {
+      await runUiActions(transport6, undefined, {
+        driver: "auto",
+        scrcpyManager: manager6,
+        actions: [{ type: "type", text: secretText }],
+      });
+      expect.unreachable("Expected runUiActions to throw");
+    } catch (error) {
+      expect((error as { code?: string }).code).toBe("SCRCPY_SESSION_ERROR");
+      expect((error as Error).message).not.toContain(secretText);
+      expect((error as Error).message).toContain("redacted");
+    }
+    expect(typeOpSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy6).toHaveBeenCalledTimes(1);
+    expect(inputCmds6).toEqual([]);
+    await manager6.closeAll();
+
+    // 7. Post-mutation getSession error (hasMutated === true) under driver: "auto" MUST still throw SCRCPY_SESSION_ERROR without fallback
+    const inputCmds7: string[] = [];
+    let factoryCalls7 = 0;
+    const sessionState7 = { open: true };
+    const tapSpy7 = vi.fn(async () => {
+      // Drop session immediately after step 0 mutation so step 1 reconnects
+      sessionState7.open = false;
+    });
+    const manager7 = new ScrcpySessionManager({
+      dataDir: createTempDataDir(),
+      env: {},
+      sessionFactory: async (opts) => {
+        factoryCalls7 += 1;
+        if (factoryCalls7 === 1) {
+          return {
+            serial: opts.serial,
+            get isOpen() {
+              return sessionState7.open;
+            },
+            tap: tapSpy7,
+            swipe: async () => undefined,
+            type: async () => undefined,
+            key: async () => undefined,
+            close: async () => {
+              sessionState7.open = false;
+            },
+          };
+        }
+        return startupFailure();
+      },
+    });
+    const { transport: transport7 } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        inputCmds7.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(transport7, undefined, {
+        driver: "auto",
+        scrcpyManager: manager7,
+        actions: [
+          { type: "tap", x: 10, y: 20 },
+          { type: "tap", x: 30, y: 40 },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: "SCRCPY_SESSION_ERROR" });
+    expect(tapSpy7).toHaveBeenCalledTimes(1);
+    expect(factoryCalls7).toBe(2);
+    expect(inputCmds7).toEqual([]);
+    await manager7.closeAll();
+
+    // 8a. type(ref="e1") after SCRCPY_SESSION_ERROR startup fallback succeeds via ADB when screen stays safe
+    const inputCmds8a: string[] = [];
+    const factory8a = vi.fn(startupFailure);
+    const manager8a = new ScrcpySessionManager({
+      dataDir: createTempDataDir(),
+      env: {},
+      sessionFactory: factory8a,
+    });
+    const { transport: transport8a } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: SCREEN_A_XML, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input'")) {
+        inputCmds8a.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const typeRefFallbackOk = await runUiActions(transport8a, undefined, {
+      driver: "auto",
+      scrcpyManager: manager8a,
+      actions: [{ type: "type", ref: "e1", text: "secret-val" }],
+    });
+    expect(typeRefFallbackOk.driver).toBe("adb");
+    expect(typeRefFallbackOk.executedCount).toBe(1);
+    expect(typeRefFallbackOk.steps[0]?.command).toBe("'input' 'text' <redacted>");
+    expect(factory8a).toHaveBeenCalledTimes(1);
+    expect(inputCmds8a).toEqual(["'input' 'tap' '440' '150'", "'input' 'text' 'secret-val'"]);
+    await manager8a.closeAll();
+
+    // 8b. type(ref="e1") after SCRCPY_SESSION_ERROR startup fallback aborts with POLICY_BLOCKED (no input text)
+    // if a sensitive app appears between the ADB focus tap and text injection
+    let sensitiveAfterFocusTap = false;
+    const inputCmds8b: string[] = [];
+    const factory8b = vi.fn(startupFailure);
+    const manager8b = new ScrcpySessionManager({
+      dataDir: createTempDataDir(),
+      env: {},
+      sessionFactory: factory8b,
+    });
+    const { transport: transport8b } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return {
+          stdout: sensitiveAfterFocusTap ? SENSITIVE_ACTIVITIES_DUMP : SAFE_ACTIVITIES_DUMP,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: SCREEN_A_XML, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input' 'tap'")) {
+        inputCmds8b.push(cmd);
+        sensitiveAfterFocusTap = true;
+      } else if (cmd.includes("'input'")) {
+        inputCmds8b.push(cmd);
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(transport8b, undefined, {
+        driver: "auto",
+        scrcpyManager: manager8b,
+        actions: [{ type: "type", ref: "e1", text: "secret-val" }],
+      }),
+    ).rejects.toMatchObject({ code: "POLICY_BLOCKED", retryable: false });
+    expect(factory8b).toHaveBeenCalledTimes(1);
+    expect(inputCmds8b).toEqual(["'input' 'tap' '440' '150'"]);
+    await manager8b.closeAll();
   });
 
   it("blocks NOTIFICATION/KEYCODE_NOTIFICATION/83 keys in strict mode (0 steps executed) and allows them in open mode", async () => {

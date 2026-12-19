@@ -289,6 +289,7 @@ function assertInputCommandSucceeded(
   stepIndex: number,
   actionType: UiAction["type"],
   executedCount: number,
+  redactOutput = false,
 ): void {
   if (
     (res.exitCode !== null && res.exitCode !== 0) ||
@@ -296,9 +297,14 @@ function assertInputCommandSucceeded(
     INPUT_FAILURE_RE.test(res.stderr) ||
     INPUT_FAILURE_RE.test(res.stdout)
   ) {
+    const detail = redactOutput
+      ? res.truncated
+        ? `exit code ${String(res.exitCode)} (output truncated, input text redacted)`
+        : `exit code ${String(res.exitCode)} (input text redacted)`
+      : firstErrorLine(res);
     throw new PalmoError({
       code: "UI_ACTION_FAILED",
-      message: `UI action step ${stepIndex + 1} (${actionType}) failed after ${executedCount} executed step(s): ${firstErrorLine(res)}`,
+      message: `UI action step ${stepIndex + 1} (${actionType}) failed after ${executedCount} executed step(s): ${detail}`,
       retryable: false,
     });
   }
@@ -714,9 +720,9 @@ export async function runUiActions(
       } catch (error) {
         if (
           requestedDriver === "auto" &&
-          executedSteps.length === 0 &&
+          !hasMutated &&
           error instanceof PalmoError &&
-          error.code === "SCRCPY_UNAVAILABLE"
+          (error.code === "SCRCPY_UNAVAILABLE" || error.code === "SCRCPY_SESSION_ERROR")
         ) {
           useScrcpy = false;
           actualDriver = "adb";
@@ -1021,8 +1027,19 @@ export async function runUiActions(
           stepCommand = "scrcpy:type(<redacted>)";
         } else {
           const textCmd = buildInputTextCommand(action.text);
-          const textRes = await transport.shell(device.serial, textCmd, shellOpts);
-          assertInputCommandSucceeded(textRes, i, "type", executedSteps.length);
+          let textRes: ShellExecResult;
+          try {
+            textRes = await transport.shell(device.serial, textCmd, shellOpts);
+          } catch (error) {
+            const code = error instanceof PalmoError ? error.code : "ADB_COMMAND_FAILED";
+            const retryable = error instanceof PalmoError ? error.retryable : true;
+            throw new PalmoError({
+              code,
+              message: `UI action step ${i + 1} (type) failed after ${executedSteps.length} executed step(s) (input text redacted).`,
+              retryable,
+            });
+          }
+          assertInputCommandSucceeded(textRes, i, "type", executedSteps.length, true);
           stepCommand = "'input' 'text' <redacted>";
         }
 

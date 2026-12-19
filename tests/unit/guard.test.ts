@@ -2388,4 +2388,751 @@ describe("UiWindowContext and IME detection", () => {
     expect(areUiWindowContextsEquivalent(baseCtx, mutatedStatusBarCtx)).toBe(false);
     expect(isSamePackageUiTransitionAllowed(baseCtx, mutatedStatusBarCtx)).toBe(false);
   });
+
+  it("supports Android 16 split dumps where mCurrentFocus and mFocusedApp appear only in dumpsys activity activities", () => {
+    // Non-recognized dump stays clean with empty focus fields and notificationShadeActive=false
+    const unrecognized = parseActivitiesDump("unrecognized random stdout");
+    expect(unrecognized).toEqual({
+      recognized: false,
+      keyguardActive: false,
+      notificationShadeActive: false,
+      visiblePackages: [],
+      visibleComponents: [],
+      focusedPackages: [],
+      focusedComponents: [],
+      focusedAppComponents: [],
+      currentFocusWindows: [],
+      hasUnresolvedCurrentFocus: false,
+      hasUnresolvedFocusedApp: false,
+      resumedPackages: [],
+      displayRotations: [],
+      rotationValues: [],
+    });
+
+    // Android 16: dumpsys window windows omits mCurrentFocus= and mFocusedApp= (only mTopFocusedDisplayId=0)
+    const a16BaseActs = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_0",
+      "  mResumedActivity: ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  mCurrentFocus=Window{222 u0 com.example.food/.HomeActivity}",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  KeyguardController:",
+      "    mKeyguardShowing=false",
+      "    mAodShowing=false",
+    ].join("\n"));
+    const a16BaseWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{111 u0 StatusBar}:",
+      "    package=com.android.systemui",
+      "    mAttrs={(0,0)(fillx96) ty=STATUS_BAR fl=81840048}",
+      "    isVisible=true",
+      "  Window #1 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mTopFocusedDisplayId=0",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+
+    const a16BaseCtx = buildUiWindowContext(a16BaseActs, a16BaseWins);
+    expect(a16BaseCtx.focusedAppComponents).toEqual(["com.example.food/com.example.food.HomeActivity"]);
+    expect(a16BaseCtx.currentFocusWindows).toEqual(["222|com.example.food/com.example.food.HomeActivity"]);
+    expect(a16BaseCtx.currentFocusPackages).toEqual(["com.example.food"]);
+
+    // Same-package PopupWindow open and close (with IME) on Android 16 split layout -> ALLOWED
+    const a16PopupActs = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_0",
+      "  mResumedActivity: ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  mCurrentFocus=Window{888 u0 PopupWindow:a1b2c3}",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  KeyguardController:",
+      "    mKeyguardShowing=false",
+      "    mAodShowing=false",
+    ].join("\n"));
+    const a16PopupWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{333 u0 InputMethod}:",
+      "    package=com.google.android.inputmethod.latin",
+      "    mAttrs={(0,0)(fillxwrap) ty=2011 fl=800108}",
+      "    isVisible=true",
+      "  Window #1 Window{888 u0 PopupWindow:a1b2c3}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(wrapxwrap) ty=APPLICATION_SUB_PANEL fl=1820008}",
+      "    isVisible=true",
+      "  Window #2 Window{111 u0 StatusBar}:",
+      "    package=com.android.systemui",
+      "    mAttrs={(0,0)(fillx96) ty=STATUS_BAR fl=81840048}",
+      "    isVisible=true",
+      "  Window #3 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mTopFocusedDisplayId=0",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+
+    const a16PopupCtx = buildUiWindowContext(a16PopupActs, a16PopupWins);
+    expect(a16PopupCtx.currentFocusWindows).toEqual(["888|PopupWindow:a1b2c3"]);
+    expect(a16PopupCtx.currentFocusPackages).toEqual(["com.example.food"]);
+    expect(areUiWindowContextsEquivalent(a16BaseCtx, a16PopupCtx)).toBe(false);
+    expect(isSamePackageUiTransitionAllowed(a16BaseCtx, a16PopupCtx)).toBe(true);
+    expect(isSamePackageUiTransitionAllowed(a16PopupCtx, a16BaseCtx)).toBe(true);
+
+    // Foreign package transition on Android 16 -> BLOCKED
+    const a16ForeignPkgActs = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_0",
+      "  mResumedActivity: ActivityRecord{prm u0 com.android.permissioncontroller/.GrantPermissionsActivity t11}",
+      "  mCurrentFocus=Window{900 u0 com.android.permissioncontroller/.GrantPermissionsActivity}",
+      "  mFocusedApp=ActivityRecord{prm u0 com.android.permissioncontroller/.GrantPermissionsActivity t11}",
+      "  KeyguardController:",
+      "    mKeyguardShowing=false",
+      "    mAodShowing=false",
+    ].join("\n"));
+    const a16ForeignPkgWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{900 u0 com.android.permissioncontroller/com.android.permissioncontroller.GrantPermissionsActivity}:",
+      "    package=com.android.permissioncontroller",
+      "    mAttrs={(0,0)(wrapxwrap) ty=BASE_APPLICATION fl=1820002}",
+      "    isVisible=true",
+      "  mTopFocusedDisplayId=0",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    expect(
+      isSamePackageUiTransitionAllowed(a16BaseCtx, buildUiWindowContext(a16ForeignPkgActs, a16ForeignPkgWins)),
+    ).toBe(false);
+
+    // Foreign focus window only in activities dump (resumed & focusedApp still com.example.food) -> BLOCKED
+    const a16ForeignFocusActs = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_0",
+      "  mResumedActivity: ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  mCurrentFocus=Window{701 u0 com.other.app/com.other.app.Dialog}",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  KeyguardController:",
+      "    mKeyguardShowing=false",
+      "    mAodShowing=false",
+    ].join("\n"));
+    const a16ForeignFocusWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{701 u0 com.other.app/com.other.app.Dialog}:",
+      "    package=com.other.app",
+      "    mAttrs={(0,0)(wrapxwrap) ty=APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  Window #1 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mTopFocusedDisplayId=0",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    const a16ForeignFocusCtx = buildUiWindowContext(a16ForeignFocusActs, a16ForeignFocusWins);
+    expect(a16ForeignFocusCtx.currentFocusPackages).toEqual(["com.other.app"]);
+    expect(isSamePackageUiTransitionAllowed(a16BaseCtx, a16ForeignFocusCtx)).toBe(false);
+
+    // Unresolved focus window (no matching visible window, or window without explicit package=) -> fail-closed (null -> false)
+    const a16UnresolvedFocusActs = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_0",
+      "  mResumedActivity: ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  mCurrentFocus=Window{999 u0 GhostPopup}",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  KeyguardController:",
+      "    mKeyguardShowing=false",
+      "    mAodShowing=false",
+    ].join("\n"));
+    const a16UnresolvedCtx = buildUiWindowContext(a16UnresolvedFocusActs, a16BaseWins);
+    expect(a16UnresolvedCtx.currentFocusWindows).toEqual(["999|GhostPopup"]);
+    expect(a16UnresolvedCtx.currentFocusPackages).toEqual([null]);
+    expect(isSamePackageUiTransitionAllowed(a16BaseCtx, a16UnresolvedCtx)).toBe(false);
+
+    const a16NoExplicitPkgWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{999 u0 GhostPopup}:",
+      "    mAttrs={(0,0)(wrapxwrap) ty=APPLICATION_SUB_PANEL fl=1820008}",
+      "    isVisible=true",
+      "  Window #1 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mTopFocusedDisplayId=0",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    const a16NoExplicitPkgCtx = buildUiWindowContext(a16UnresolvedFocusActs, a16NoExplicitPkgWins);
+    expect(a16NoExplicitPkgCtx.currentFocusPackages).toEqual([null]);
+    expect(isSamePackageUiTransitionAllowed(a16BaseCtx, a16NoExplicitPkgCtx)).toBe(false);
+
+    // Android 11-15 parity: deduplicates mCurrentFocus and mFocusedApp when present in BOTH dumps
+    const a15DualWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{111 u0 StatusBar}:",
+      "    package=com.android.systemui",
+      "    mAttrs={(0,0)(fillx96) ty=STATUS_BAR fl=81840048}",
+      "    isVisible=true",
+      "  Window #1 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mCurrentFocus=Window{222 u0 com.example.food/com.example.food.HomeActivity}",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/com.example.food.HomeActivity t10}",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    const a15DualCtx = buildUiWindowContext(a16BaseActs, a15DualWins);
+    expect(a15DualCtx.focusedAppComponents).toEqual(["com.example.food/com.example.food.HomeActivity"]);
+    expect(a15DualCtx.currentFocusWindows).toEqual(["222|com.example.food/com.example.food.HomeActivity"]);
+    expect(a15DualCtx.currentFocusPackages).toEqual(["com.example.food"]);
+    expect(areUiWindowContextsEquivalent(a16BaseCtx, a15DualCtx)).toBe(true);
+  });
+
+  it("blocks strict UI access when NotificationShade, Keyguard, credential UI, or sensitive app appears only in dumpsys activity activities mCurrentFocus (Android 16)", async () => {
+    const a16SafeWindows = [
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{111 u0 StatusBar}:",
+      "    mOwnerUid=10042 package=com.android.systemui",
+      "    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true",
+      "    mAttrs={(0,0)(fillx96) ty=STATUS_BAR fl=0x81840048}",
+      "  Window #1 Window{222 u0 com.example.notes/com.example.notes.MainActivity}:",
+      "    mOwnerUid=10123 package=com.example.notes",
+      "    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=0x81810100}",
+      "  mTopFocusedDisplayId=0",
+    ].join("\n");
+
+    const buildA16Activities = (focusLines: string): string =>
+      [
+        "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+        "Display #0 (activities from top to bottom):",
+        "  mResumedActivity: ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}",
+        "  * Hist #0: ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}",
+        "    mVisibleRequested=true mVisible=true",
+        "    state=RESUMED",
+        focusLines,
+        "  mFocusedApp=ActivityRecord{abc123 u0 com.example.notes/.MainActivity t10}",
+        "  KeyguardController:",
+        "    mKeyguardShowing=false",
+        "    mAodShowing=false",
+      ].join("\n");
+
+    const checkWithActivities = async (activitiesStdout: string) => {
+      const { transport } = makeMockTransport((cmd) => {
+        if (cmd.includes("dumpsys activity activities")) {
+          return { stdout: activitiesStdout, stderr: "", exitCode: 0, truncated: false };
+        }
+        return { stdout: a16SafeWindows, stderr: "", exitCode: 0, truncated: false };
+      });
+      return checkUiAccess(transport, "DEV-1", { mode: "strict" });
+    };
+
+    // 1. Safe Android 16 split layout -> ALLOWED with populated windowContext
+    const safeRes = await checkWithActivities(
+      buildA16Activities("  mCurrentFocus=Window{222 u0 com.example.notes/.MainActivity}"),
+    );
+    expect(safeRes.allowed).toBe(true);
+    expect(safeRes.windowContext?.focusedAppComponents).toEqual([
+      "com.example.notes/com.example.notes.MainActivity",
+    ]);
+    expect(safeRes.windowContext?.currentFocusWindows).toEqual([
+      "222|com.example.notes/com.example.notes.MainActivity",
+    ]);
+    expect(safeRes.windowContext?.currentFocusPackages).toEqual(["com.example.notes"]);
+
+    // 2. NotificationShade only in activities mCurrentFocus -> NOTIFICATION_SHADE_ACTIVE
+    const shadeRes = await checkWithActivities(
+      buildA16Activities("  mCurrentFocus=Window{901 u0 NotificationShade}"),
+    );
+    expect(shadeRes.allowed).toBe(false);
+    expect(shadeRes.reason).toBe("NOTIFICATION_SHADE_ACTIVE");
+
+    // 3. Keyguard only in activities mCurrentFocus (even with mKeyguardShowing=false) -> KEYGUARD_ACTIVE
+    const keyguardRes = await checkWithActivities(
+      buildA16Activities("  mCurrentFocus=Window{902 u0 StatusBarKeyguard}"),
+    );
+    expect(keyguardRes.allowed).toBe(false);
+    expect(keyguardRes.reason).toBe("KEYGUARD_ACTIVE");
+
+    // 4. Keyguard precedence over NotificationShade when both appear in activities mCurrentFocus
+    const precedenceRes = await checkWithActivities(
+      buildA16Activities(
+        "  mCurrentFocus=Window{901 u0 NotificationShade}\n  mCurrentFocus=Window{902 u0 KeyguardBouncer}",
+      ),
+    );
+    expect(precedenceRes.allowed).toBe(false);
+    expect(precedenceRes.reason).toBe("KEYGUARD_ACTIVE");
+
+    // 5. Credential UI (BiometricPrompt) only in activities mCurrentFocus -> SENSITIVE_APP_VISIBLE
+    const credRes = await checkWithActivities(
+      buildA16Activities("  mCurrentFocus=Window{903 u0 BiometricPrompt}"),
+    );
+    expect(credRes.allowed).toBe(false);
+    expect(credRes.reason).toBe("SENSITIVE_APP_VISIBLE");
+
+    // 6. Sensitive banking app only in activities mCurrentFocus -> SENSITIVE_APP_VISIBLE
+    const sensitiveRes = await checkWithActivities(
+      buildA16Activities("  mCurrentFocus=Window{904 u0 com.nu.production/com.nu.production.AuthActivity}"),
+    );
+    expect(sensitiveRes.allowed).toBe(false);
+    expect(sensitiveRes.reason).toBe("SENSITIVE_APP_VISIBLE");
+    expect(sensitiveRes.matchedPackages).toContain("com.nu.production");
+  });
+
+  it("distinguishes absent focus fields from explicit null/malformed focus across split dumps (fail-closed)", () => {
+    const validFoodActs = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_0",
+      "  RootTask #1: type=standard mode=fullscreen",
+      "    * Task{123 #248 type=standard A=10248:br.com.brainweb.ifood}",
+      "      * Hist #0: ActivityRecord{4904976 u0 br.com.brainweb.ifood/.AppIcon t248}",
+      "        mVisibleRequested=true mVisible=true",
+      "        state=RESUMED",
+      "      mLastPausedActivity: ActivityRecord{999 u0 com.other.prev/.Prev t240}",
+      "  mResumedActivity: ActivityRecord{4904976 u0 br.com.brainweb.ifood/.AppIcon t248}",
+      "  mCurrentFocus=Window{371295f u0 br.com.brainweb.ifood/br.com.brainweb.ifood.AppIcon}",
+      "  mFocusedApp=ActivityRecord{4904976 u0 br.com.brainweb.ifood/.AppIcon t248}",
+      "  KeyguardController:",
+      "    mKeyguardShowing=false",
+      "    mAodShowing=false",
+    ].join("\n"));
+
+    const absentFocusWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{371295f u0 br.com.brainweb.ifood/br.com.brainweb.ifood.AppIcon}:",
+      "    package=br.com.brainweb.ifood",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mTopFocusedDisplayId=0",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+
+    // Absent focus fields in dumpsys window windows (Android 16) do NOT mark focus unresolved
+    expect(validFoodActs.hasUnresolvedCurrentFocus).toBe(false);
+    expect(validFoodActs.hasUnresolvedFocusedApp).toBe(false);
+    expect(absentFocusWins.hasUnresolvedCurrentFocus).toBe(false);
+    expect(absentFocusWins.hasUnresolvedFocusedApp).toBe(false);
+
+    const baseCtx = buildUiWindowContext(validFoodActs, absentFocusWins);
+    expect(baseCtx.hasUnresolvedCurrentFocus).toBe(false);
+    expect(baseCtx.hasUnresolvedFocusedApp).toBe(false);
+    expect(baseCtx.currentFocusWindows).toEqual([
+      "371295f|br.com.brainweb.ifood/br.com.brainweb.ifood.AppIcon",
+    ]);
+    expect(baseCtx.focusedAppComponents).toEqual([
+      "br.com.brainweb.ifood/br.com.brainweb.ifood.AppIcon",
+    ]);
+    expect(areUiWindowContextsEquivalent(baseCtx, baseCtx)).toBe(true);
+    expect(isSamePackageUiTransitionAllowed(baseCtx, baseCtx)).toBe(true);
+
+    const validFoodWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{371295f u0 br.com.brainweb.ifood/br.com.brainweb.ifood.AppIcon}:",
+      "    package=br.com.brainweb.ifood",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mCurrentFocus=Window{371295f u0 br.com.brainweb.ifood/br.com.brainweb.ifood.AppIcon}",
+      "  mFocusedApp=ActivityRecord{4904976 u0 br.com.brainweb.ifood/.AppIcon t248}",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+
+    // 1. mCurrentFocus=null in windows while activities still has valid Window{...} -> BLOCKED
+    const nullCurrentFocusWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{371295f u0 br.com.brainweb.ifood/br.com.brainweb.ifood.AppIcon}:",
+      "    package=br.com.brainweb.ifood",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mCurrentFocus=null",
+      "  mFocusedApp=ActivityRecord{4904976 u0 br.com.brainweb.ifood/.AppIcon t248}",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    expect(nullCurrentFocusWins.hasUnresolvedCurrentFocus).toBe(true);
+    const nullWinCtx = buildUiWindowContext(validFoodActs, nullCurrentFocusWins);
+    expect(nullWinCtx.hasUnresolvedCurrentFocus).toBe(true);
+    expect(areUiWindowContextsEquivalent(baseCtx, nullWinCtx)).toBe(false);
+    expect(areUiWindowContextsEquivalent(nullWinCtx, nullWinCtx)).toBe(false);
+    expect(isSamePackageUiTransitionAllowed(baseCtx, nullWinCtx)).toBe(false);
+    expect(isSamePackageUiTransitionAllowed(nullWinCtx, baseCtx)).toBe(false);
+
+    // 2. mCurrentFocus=null in activities while windows still has valid Window{...} -> BLOCKED
+    const nullCurrentFocusActs = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_0",
+      "  mResumedActivity: ActivityRecord{4904976 u0 br.com.brainweb.ifood/.AppIcon t248}",
+      "  mCurrentFocus=null",
+      "  mFocusedApp=ActivityRecord{4904976 u0 br.com.brainweb.ifood/.AppIcon t248}",
+    ].join("\n"));
+    expect(nullCurrentFocusActs.hasUnresolvedCurrentFocus).toBe(true);
+    const nullActCtx = buildUiWindowContext(nullCurrentFocusActs, validFoodWins);
+    expect(areUiWindowContextsEquivalent(baseCtx, nullActCtx)).toBe(false);
+    expect(isSamePackageUiTransitionAllowed(baseCtx, nullActCtx)).toBe(false);
+    expect(isSamePackageUiTransitionAllowed(nullActCtx, baseCtx)).toBe(false);
+
+    // 3. mFocusedApp=null in one dump while the other dump has valid mFocusedApp -> BLOCKED
+    const nullFocusedAppWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{371295f u0 br.com.brainweb.ifood/br.com.brainweb.ifood.AppIcon}:",
+      "    package=br.com.brainweb.ifood",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mCurrentFocus=Window{371295f u0 br.com.brainweb.ifood/br.com.brainweb.ifood.AppIcon}",
+      "  mFocusedApp=null",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    expect(nullFocusedAppWins.hasUnresolvedFocusedApp).toBe(true);
+    const nullFocusedAppCtx = buildUiWindowContext(validFoodActs, nullFocusedAppWins);
+    expect(areUiWindowContextsEquivalent(baseCtx, nullFocusedAppCtx)).toBe(false);
+    expect(isSamePackageUiTransitionAllowed(baseCtx, nullFocusedAppCtx)).toBe(false);
+    expect(isSamePackageUiTransitionAllowed(nullFocusedAppCtx, baseCtx)).toBe(false);
+
+    // 4. Malformed mCurrentFocus=garbage / Window{} / empty and malformed mFocusedApp=garbage -> BLOCKED
+    for (const badFocusLine of [
+      "  mCurrentFocus=garbage",
+      "  mCurrentFocus=Window{}",
+      "  mCurrentFocus=",
+      "  mCurrentFocus=Window{371295f u0 br.com.brainweb.ifood/.AppIcon} trailing",
+    ]) {
+      const badActs = parseActivitiesDump([
+        "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+        "Display #0: mCurrentRotation=ROTATION_0",
+        "  mResumedActivity: ActivityRecord{4904976 u0 br.com.brainweb.ifood/.AppIcon t248}",
+        badFocusLine,
+        "  mFocusedApp=ActivityRecord{4904976 u0 br.com.brainweb.ifood/.AppIcon t248}",
+      ].join("\n"));
+      expect(badActs.hasUnresolvedCurrentFocus).toBe(true);
+      const badCtx = buildUiWindowContext(badActs, validFoodWins);
+      expect(areUiWindowContextsEquivalent(baseCtx, badCtx)).toBe(false);
+      expect(isSamePackageUiTransitionAllowed(baseCtx, badCtx)).toBe(false);
+    }
+
+    for (const badAppLine of [
+      "  mFocusedApp=garbage",
+      "  mFocusedApp=",
+      "  mFocusedApp=null (br.com.brainweb.ifood/.AppIcon)",
+    ]) {
+      const badWins = parseWindowsDump([
+        "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+        "  Window #0 Window{371295f u0 br.com.brainweb.ifood/br.com.brainweb.ifood.AppIcon}:",
+        "    package=br.com.brainweb.ifood",
+        "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+        "    isVisible=true",
+        "  mCurrentFocus=Window{371295f u0 br.com.brainweb.ifood/br.com.brainweb.ifood.AppIcon}",
+        badAppLine,
+        "  mCurrentRotation=ROTATION_0",
+      ].join("\n"));
+      expect(badWins.hasUnresolvedFocusedApp).toBe(true);
+      const badCtx = buildUiWindowContext(validFoodActs, badWins);
+      expect(areUiWindowContextsEquivalent(baseCtx, badCtx)).toBe(false);
+      expect(isSamePackageUiTransitionAllowed(baseCtx, badCtx)).toBe(false);
+    }
+  });
+
+  it("ignores spoofed mCurrentFocus/mFocusedApp inside Window blocks, historic sections, ActivityRecord bodies, and embedded attributes", () => {
+    const baseActsNoFocus = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_0",
+      "  mResumedActivity: ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  KeyguardController:",
+      "    mKeyguardShowing=false",
+      "    mAodShowing=false",
+    ].join("\n"));
+    const legitBaseWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mCurrentFocus=Window{222 u0 com.example.food/com.example.food.HomeActivity}",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    const legitBaseCtx = buildUiWindowContext(baseActsNoFocus, legitBaseWins);
+
+    // 1. Spoofed Window # title and Window # body containing mCurrentFocus=/mFocusedApp= MUST be ignored
+    const spoofedWindowWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  Window #1 Window{999 u0 mCurrentFocus=Window{222 u0 com.example.food/.HomeActivity}}:",
+      "    package=com.example.food",
+      "    mCurrentFocus=Window{222 u0 com.example.food/com.example.food.HomeActivity}",
+      "    mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "    mAttrs={(0,0)(wrapxwrap) ty=APPLICATION_SUB_PANEL fl=1820008}",
+      "    isVisible=true",
+      "  mTopFocusedDisplayId=0",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    expect(spoofedWindowWins.currentFocusWindows).toEqual([]);
+    expect(spoofedWindowWins.focusedAppComponents).toEqual([]);
+    expect(spoofedWindowWins.windows).toHaveLength(2);
+    expect(
+      isSamePackageUiTransitionAllowed(
+        legitBaseCtx,
+        buildUiWindowContext(baseActsNoFocus, spoofedWindowWins),
+      ),
+    ).toBe(false);
+
+    // 2. Embedded mid-line mCurrentFocus= / mFocusedApp= outside Window blocks MUST be ignored
+    const embeddedOutsideWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mDebugNote=ok mCurrentFocus=Window{222 u0 com.example.food/com.example.food.HomeActivity} mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    expect(embeddedOutsideWins.currentFocusWindows).toEqual([]);
+    expect(embeddedOutsideWins.focusedAppComponents).toEqual([]);
+
+    // 3. Historic/ignored sections, mLastPausedActivity, ActivityRecord body, and embedded attributes in activities dump MUST be ignored
+    const historicSpoofedActs = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_0",
+      "  mResumedActivity: ActivityRecord{abc u0 com.example.food/.HomeActivity t10} mCurrentFocus=Window{222 u0 com.example.food/.HomeActivity}",
+      "  * Hist #0: ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "    mVisibleRequested=true mVisible=true",
+      "    mCurrentFocus=Window{222 u0 com.example.food/.HomeActivity}",
+      "    mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "    state=RESUMED",
+      "  mLastPausedActivity: ActivityRecord{old u0 com.example.old/.Old t1}",
+      "    mCurrentFocus=Window{222 u0 com.example.food/.HomeActivity}",
+      "    mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  Recent tasks:",
+      "  * Recent #0: Task{123 #10}",
+      "    mCurrentFocus=Window{222 u0 com.example.food/.HomeActivity}",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  Event Log:",
+      "  mCurrentFocus=Window{222 u0 com.example.food/.HomeActivity}",
+      "  History:",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  LastPausedActivity:",
+      "  mCurrentFocus=Window{222 u0 com.example.food/.HomeActivity}",
+    ].join("\n"));
+    expect(historicSpoofedActs.currentFocusWindows).toEqual([]);
+    expect(historicSpoofedActs.focusedAppComponents).toEqual([]);
+    expect(historicSpoofedActs.hasUnresolvedCurrentFocus).toBe(false);
+    expect(historicSpoofedActs.hasUnresolvedFocusedApp).toBe(false);
+
+    const noFocusWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    expect(
+      isSamePackageUiTransitionAllowed(
+        legitBaseCtx,
+        buildUiWindowContext(historicSpoofedActs, noFocusWins),
+      ),
+    ).toBe(false);
+
+    // 4. A new Display #N section after Recent tasks resets ignored-section state
+    const resetAfterRecentActs = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_0",
+      "  Recent tasks:",
+      "  mCurrentFocus=Window{999 u0 com.evil.app/.Fake}",
+      "  mFocusedApp=ActivityRecord{999 u0 com.evil.app/.Fake t99}",
+      "Display #1: mCurrentRotation=ROTATION_0",
+      "  mResumedActivity: ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  mCurrentFocus=Window{222 u0 com.example.food/.HomeActivity}",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+    ].join("\n"));
+    expect(resetAfterRecentActs.currentFocusWindows).toEqual([
+      "222|com.example.food/com.example.food.HomeActivity",
+    ]);
+    expect(resetAfterRecentActs.focusedAppComponents).toEqual([
+      "com.example.food/com.example.food.HomeActivity",
+    ]);
+    expect(resetAfterRecentActs.focusedPackages).toEqual(["com.example.food"]);
+  });
+
+  it("validates structural mFocusedApp syntax, rejects malformed values like 'garbage pkg/.Act', and preserves sensitive-app blocking", async () => {
+    const baseActs = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_0",
+      "  mResumedActivity: ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  mCurrentFocus=Window{222 u0 com.example.food/.HomeActivity}",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  KeyguardController:",
+      "    mKeyguardShowing=false",
+      "    mAodShowing=false",
+    ].join("\n"));
+    const baseWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mCurrentFocus=Window{222 u0 com.example.food/com.example.food.HomeActivity}",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    const baseCtx = buildUiWindowContext(baseActs, baseWins);
+
+    // 1. All legitimate Android 10-16 mFocusedApp= structural formats pass
+    const validFocusedAppValues = [
+      "ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "ActivityRecord{abc u0 com.example.food/com.example.food.HomeActivity t10 f}",
+      "ActivityRecord{4904976 u0 com.example.food/.HomeActivity t-1}",
+      "ActivityRecord{abc u0 com.example.food/.HomeActivity t10 d0}",
+      "ActivityRecord{abc u0 com.example.food/.HomeActivity}",
+      "Token{def456 ActivityRecord{abc u0 com.example.food/.HomeActivity t10}}",
+      "AppWindowToken{123abc token=Token{def456 ActivityRecord{abc u0 com.example.food/.HomeActivity t10}}}",
+      "AppWindowToken{123abc token=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}}",
+      "AppWindowToken{123abc u0 com.example.food/.HomeActivity t10}",
+      "com.example.food/.HomeActivity",
+      "com.example.food/com.example.food.HomeActivity",
+    ];
+    for (const validRhs of validFocusedAppValues) {
+      const parsedWin = parseWindowsDump([
+        "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+        "  Window #0 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+        "    package=com.example.food",
+        "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+        "    isVisible=true",
+        "  mCurrentFocus=Window{222 u0 com.example.food/com.example.food.HomeActivity}",
+        `  mFocusedApp=${validRhs}`,
+        "  mCurrentRotation=ROTATION_0",
+      ].join("\n"));
+      expect(parsedWin.hasUnresolvedFocusedApp, validRhs).toBe(false);
+      expect(parsedWin.focusedAppComponents, validRhs).toEqual([
+        "com.example.food/com.example.food.HomeActivity",
+      ]);
+      const ctx = buildUiWindowContext(baseActs, parsedWin);
+      expect(areUiWindowContextsEquivalent(baseCtx, ctx), validRhs).toBe(true);
+    }
+
+    // 2. Malformed mFocusedApp= values (including 'garbage com.example.food/.HomeActivity') are rejected fail-closed
+    const malformedFocusedAppValues = [
+      "garbage com.example.food/.HomeActivity",
+      "com.example.food/.HomeActivity trailing",
+      "ActivityRecord{abc u0 com.example.food/.HomeActivity t10} trailing",
+      "garbage ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "ActivityRecord{garbage com.example.food/.HomeActivity}",
+      "ActivityRecord{abc u0 com.example.food/.HomeActivity garbage}",
+      "Token{def456 garbage com.example.food/.HomeActivity}",
+      "Token{def456 null}",
+      "AppWindowToken{123abc token=garbage com.example.food/.HomeActivity}",
+      "AppWindowToken{123abc token=Token{def456 null}}",
+    ];
+    const noFocusedAppWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mCurrentFocus=Window{222 u0 com.example.food/com.example.food.HomeActivity}",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+
+    for (const malformedRhs of malformedFocusedAppValues) {
+      const badActs = parseActivitiesDump([
+        "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+        "Display #0: mCurrentRotation=ROTATION_0",
+        "  mResumedActivity: ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+        "  mCurrentFocus=Window{222 u0 com.example.food/.HomeActivity}",
+        `  mFocusedApp=${malformedRhs}`,
+      ].join("\n"));
+      expect(badActs.hasUnresolvedFocusedApp, `acts: ${malformedRhs}`).toBe(true);
+      expect(badActs.focusedAppComponents, `acts: ${malformedRhs}`).toEqual([]);
+      const badActsCtx = buildUiWindowContext(badActs, noFocusedAppWins);
+      expect(badActsCtx.hasUnresolvedFocusedApp, `acts ctx: ${malformedRhs}`).toBe(true);
+      expect(areUiWindowContextsEquivalent(baseCtx, badActsCtx), `acts eq: ${malformedRhs}`).toBe(
+        false,
+      );
+      expect(
+        isSamePackageUiTransitionAllowed(baseCtx, badActsCtx),
+        `acts trans: ${malformedRhs}`,
+      ).toBe(false);
+
+      const badWins = parseWindowsDump([
+        "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+        "  Window #0 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+        "    package=com.example.food",
+        "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+        "    isVisible=true",
+        "  mCurrentFocus=Window{222 u0 com.example.food/com.example.food.HomeActivity}",
+        `  mFocusedApp=${malformedRhs}`,
+        "  mCurrentRotation=ROTATION_0",
+      ].join("\n"));
+      expect(badWins.hasUnresolvedFocusedApp, `wins: ${malformedRhs}`).toBe(true);
+      expect(badWins.focusedAppComponents, `wins: ${malformedRhs}`).toEqual([]);
+      const badWinsCtx = buildUiWindowContext(baseActs, badWins);
+      expect(areUiWindowContextsEquivalent(baseCtx, badWinsCtx), `wins eq: ${malformedRhs}`).toBe(
+        false,
+      );
+      expect(
+        isSamePackageUiTransitionAllowed(baseCtx, badWinsCtx),
+        `wins trans: ${malformedRhs}`,
+      ).toBe(false);
+    }
+
+    // 3. Fail-closed sensitive-app blocking is preserved even when mFocusedApp= is malformed
+    const sensitiveMalformedWins = [
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    mOwnerUid=10123 package=com.example.food",
+      "    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=0x81810100}",
+      "  mCurrentFocus=Window{222 u0 com.example.food/com.example.food.HomeActivity}",
+      "  mFocusedApp=garbage com.nu.production/.AuthActivity",
+    ].join("\n");
+    const safeFoodActs = [
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0:",
+      "  mResumedActivity: ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  * Hist #0: ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "    mVisibleRequested=true mVisible=true",
+      "    state=RESUMED",
+      "  KeyguardController:",
+      "    mKeyguardShowing=false",
+      "    mAodShowing=false",
+    ].join("\n");
+    const { transport } = makeMockTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: safeFoodActs, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: sensitiveMalformedWins, stderr: "", exitCode: 0, truncated: false };
+    });
+    const sensitiveRes = await checkUiAccess(transport, "DEV-1", { mode: "strict" });
+    expect(sensitiveRes.allowed).toBe(false);
+    expect(sensitiveRes.reason).toBe("SENSITIVE_APP_VISIBLE");
+    expect(sensitiveRes.matchedPackages).toContain("com.nu.production");
+
+    const sensitiveMalformedActs = [
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0:",
+      "  mResumedActivity: ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  * Hist #0: ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "    mVisibleRequested=true mVisible=true",
+      "    state=RESUMED",
+      "  mCurrentFocus=Window{222 u0 com.example.food/.HomeActivity}",
+      "  mFocusedApp=garbage com.nu.production/.AuthActivity",
+      "  KeyguardController:",
+      "    mKeyguardShowing=false",
+      "    mAodShowing=false",
+    ].join("\n");
+    const safeFoodWins = [
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    mOwnerUid=10123 package=com.example.food",
+      "    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=0x81810100}",
+      "  mTopFocusedDisplayId=0",
+    ].join("\n");
+    const { transport: actsTransport } = makeMockTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: sensitiveMalformedActs, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: safeFoodWins, stderr: "", exitCode: 0, truncated: false };
+    });
+    const sensitiveActsRes = await checkUiAccess(actsTransport, "DEV-1", { mode: "strict" });
+    expect(sensitiveActsRes.allowed).toBe(false);
+    expect(sensitiveActsRes.reason).toBe("SENSITIVE_APP_VISIBLE");
+    expect(sensitiveActsRes.matchedPackages).toContain("com.nu.production");
+  });
 });
