@@ -87,7 +87,8 @@ palmo diag                          # Structured diagnostics (battery, wakelocks
 
 ### Apps & URLs
 ```bash
-palmo apps                          # List primary-user apps (--user, --system, or --disabled)
+palmo apps                          # List primary-user apps (--user, --system, --disabled, --query <text>)
+palmo apps --user --query maps      # Filter installed packages by case-insensitive substring
 palmo install ./app.apk             # Install a local APK onto the device
 palmo launch com.example.app        # Launch an app by package name
 palmo stop com.example.app          # Force-stop an app by package name
@@ -119,13 +120,14 @@ palmo undo <historyId>                                       # Revert packages, 
 ### UI Control (`strict` guard mode by default)
 ```bash
 palmo scrcpy sync                                            # Optional: cache verified scrcpy-server v3.3.4 (--force to re-download)
-palmo snap                                                   # Compact clickable element tree (e1..eN) + stateHash
+palmo snap                                                   # Compact clickable element tree (e1..eN) + stateHash (--compact with --json)
 palmo act --actions '[{"type":"tap","ref":"e1"}]' \
   --expected-hash <stateHash> --then-snapshot                # Run tap/type/swipe/key/wait batch
 palmo screenshot --out screen.png                            # On-demand resized PNG screenshot
 ```
 
 - **Driver (`--driver auto|adb|scrcpy`):** defaults to `auto`, using `scrcpy` automatically when available (`palmo scrcpy sync`, plus `ffmpeg` for screenshots) and falling back to standard ADB (`input` / `screencap`) otherwise. Passing `--driver scrcpy` explicitly disables fallback and requires `scrcpy-server` (plus `ffmpeg` for `screenshot`).
+- **Snapshot format:** CLI `palmo snap --json` preserves the full `UiElement[]` schema by default (pass `--compact` for concise single-line element entries). In MCP, `ui_snapshot` (`mode: "snapshot"`) and `ui_act` (`thenSnapshot: true`) support `format: "compact" | "full"` and default to `"compact"` (`< 4 KB` for typical screens) alongside a short-TTL guard-verified snapshot cache that avoids redundant pre-action dumps.
 - **Guard mode (`--mode strict|open`):** defaults to `strict` and is passed per CLI or MCP call (never persisted by `palmo apply`). Use `--mode open` only on dedicated devices without personal accounts. Use `--lock-ui` (`lockUiByDefault`) / `--allow-ui` (`allowUi`) per call when restricting UI access in `strict` mode.
 
 ---

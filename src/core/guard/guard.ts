@@ -4,7 +4,11 @@ import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 
 import { validatePackageName } from "../adb/escape.js";
-import type { AdbTransport } from "../adb/transport.js";
+import type {
+  AdbTransport,
+  ShellExecOptions,
+  ShellExecResult,
+} from "../adb/transport.js";
 import type { NormalizedOem } from "../diag/diagnostics.js";
 import { getDefaultPolicyPath } from "../paths.js";
 import { PalmoError } from "../types.js";
@@ -78,11 +82,23 @@ export function isForceStrictEnforced(
   return false;
 }
 
+export interface UiVisibleWindowContext {
+  readonly identity: string;
+  readonly packageName: string | null;
+  readonly explicitPackageName: string | null;
+  readonly isSystemBar: boolean;
+}
+
 export interface UiWindowContext {
   readonly activityComponents: readonly string[];
   readonly focusedAppComponents: readonly string[];
   readonly currentFocusWindows: readonly string[];
   readonly visibleWindows: readonly string[];
+  readonly resumedPackages: readonly string[];
+  readonly currentFocusPackages: readonly (string | null)[];
+  readonly visibleWindowDetails: readonly UiVisibleWindowContext[];
+  readonly displayRotations: readonly string[];
+  readonly hasConflictingRotations: boolean;
 }
 
 export interface UiAccessResult {
@@ -100,12 +116,16 @@ export interface ParsedActivitiesDump {
   readonly keyguardActive: boolean;
   readonly visiblePackages: readonly string[];
   readonly visibleComponents: readonly string[];
+  readonly resumedPackages: readonly string[];
+  readonly displayRotations: readonly string[];
+  readonly rotationValues: readonly number[];
 }
 
 export interface ParsedWindowEntry {
   readonly windowToken: string | null;
   readonly title: string;
   readonly packageName: string | null;
+  readonly explicitPackageName: string | null;
   readonly component: string | null;
   readonly visible: boolean;
   readonly hasVisibilityAttrs: boolean;
@@ -115,6 +135,7 @@ export interface ParsedWindowEntry {
   readonly isNotificationShade: boolean;
   readonly isCredentialUi: boolean;
   readonly isInputMethod: boolean;
+  readonly isSystemBar: boolean;
 }
 
 export interface ParsedWindowsDump {
@@ -126,6 +147,9 @@ export interface ParsedWindowsDump {
   readonly focusedComponents: readonly string[];
   readonly focusedAppComponents: readonly string[];
   readonly currentFocusWindows: readonly string[];
+  readonly currentFocusPackages: readonly (string | null)[];
+  readonly displayRotations: readonly string[];
+  readonly rotationValues: readonly number[];
 }
 
 const FLAG_SECURE_BIT = 0x2000;
@@ -424,6 +448,10 @@ const KEYGUARD_ACTIVE_RE =
 
 const DIRECT_ACTIVE_ACTIVITY_RE =
   /\b(?:mResumedActivity|ResumedActivity|topResumedActivity|mFocusedApp|mCurrentFocus)\s*[:=]\s*([^\r\n]+)/g;
+const DIRECT_RESUMED_ACTIVITY_RE =
+  /\b(?:mResumedActivity|ResumedActivity|topResumedActivity)\s*[:=]\s*([^\r\n]+)/g;
+const ACTIVITIES_DISPLAY_ROTATION_RE =
+  /\b(?:mCurrentRotation|curRotation|displayRotation)\s*=\s*(?:ROTATION_)?(0|1|2|3|90|180|270)\b/g;
 
 const ACTIVITY_RECORD_HEADER_RE = /^\s*(?:\*\s*Hist #\d+:\s*)?ActivityRecord\{[^\r\n]*/;
 const IGNORED_ACTIVITY_CONTEXT_RE =
@@ -431,6 +459,62 @@ const IGNORED_ACTIVITY_CONTEXT_RE =
 const ACTIVITY_BOUNDARY_RE = /^\s*(?:Display #\d+|RootTask\s*#|Task\{|Stack\s*#|KeyguardController:)/;
 const ACTIVITY_VISIBLE_ATTR_RE =
   /\b(?:mVisible|mVisibleRequested|visible)\s*=\s*true\b|\bstate\s*=\s*RESUMED\b/;
+const ACTIVITY_RESUMED_ATTR_RE = /\bstate\s*=\s*RESUMED\b/;
+
+function normalizeDisplayRotation(rawToken: string): number | null {
+  switch (rawToken) {
+    case "0":
+      return 0;
+    case "1":
+    case "90":
+      return 1;
+    case "2":
+    case "180":
+      return 2;
+    case "3":
+    case "270":
+      return 3;
+    default:
+      return null;
+  }
+}
+
+const DISPLAY_SECTION_HEADER_RE = /^\s*Display #(\d+)\b/;
+
+function extractScopedDisplayRotations(
+  lines: readonly string[],
+  sourceTag: "act" | "win",
+  regex: RegExp,
+): { readonly entries: readonly string[]; readonly values: readonly number[] } {
+  const entries: string[] = [];
+  const values: number[] = [];
+  const seenCounts = new Map<string, number>();
+  let currentDisplay = "default";
+
+  for (const line of lines) {
+    const displayMatch = DISPLAY_SECTION_HEADER_RE.exec(line);
+    if (displayMatch?.[1] !== undefined) {
+      currentDisplay = displayMatch[1];
+    }
+    for (const match of line.matchAll(regex)) {
+      const token = match[1];
+      if (token === undefined) {
+        continue;
+      }
+      const normalized = normalizeDisplayRotation(token);
+      if (normalized === null) {
+        continue;
+      }
+      const scopeKey = `${sourceTag}:${currentDisplay}`;
+      const occ = seenCounts.get(scopeKey) ?? 0;
+      seenCounts.set(scopeKey, occ + 1);
+      entries.push(`${scopeKey}#${occ}=${normalized}`);
+      values.push(normalized);
+    }
+  }
+
+  return { entries, values };
+}
 
 function leadingIndent(line: string): number {
   const idx = line.search(/\S/);
@@ -446,12 +530,16 @@ export function parseActivitiesDump(stdout: string): ParsedActivitiesDump {
       keyguardActive: false,
       visiblePackages: [],
       visibleComponents: [],
+      resumedPackages: [],
+      displayRotations: [],
+      rotationValues: [],
     };
   }
 
   const keyguardActive = KEYGUARD_ACTIVE_RE.test(normalized);
   const visiblePackages = new Set<string>();
   const visibleComponents = new Set<string>();
+  const resumedPackages = new Set<string>();
 
   for (const match of normalized.matchAll(DIRECT_ACTIVE_ACTIVITY_RE)) {
     const fragment = match[1];
@@ -465,7 +553,23 @@ export function parseActivitiesDump(stdout: string): ParsedActivitiesDump {
     }
   }
 
+  for (const match of normalized.matchAll(DIRECT_RESUMED_ACTIVITY_RE)) {
+    const fragment = match[1];
+    if (fragment === undefined) {
+      continue;
+    }
+    const extracted = extractComponentFromText(fragment);
+    if (extracted !== null) {
+      resumedPackages.add(extracted.packageName);
+    }
+  }
+
   const lines = normalized.split("\n");
+  const parsedRotations = extractScopedDisplayRotations(
+    lines,
+    "act",
+    ACTIVITIES_DISPLAY_ROTATION_RE,
+  );
   let currentRecord: {
     readonly packageName: string;
     readonly component: string;
@@ -497,6 +601,9 @@ export function parseActivitiesDump(stdout: string): ParsedActivitiesDump {
       if (currentRecord !== null && ACTIVITY_VISIBLE_ATTR_RE.test(line)) {
         visiblePackages.add(currentRecord.packageName);
         visibleComponents.add(currentRecord.component);
+        if (ACTIVITY_RESUMED_ATTR_RE.test(line)) {
+          resumedPackages.add(currentRecord.packageName);
+        }
       }
       continue;
     }
@@ -509,6 +616,9 @@ export function parseActivitiesDump(stdout: string): ParsedActivitiesDump {
       if (ACTIVITY_VISIBLE_ATTR_RE.test(line)) {
         visiblePackages.add(currentRecord.packageName);
         visibleComponents.add(currentRecord.component);
+        if (ACTIVITY_RESUMED_ATTR_RE.test(line)) {
+          resumedPackages.add(currentRecord.packageName);
+        }
       }
     }
   }
@@ -518,6 +628,9 @@ export function parseActivitiesDump(stdout: string): ParsedActivitiesDump {
     keyguardActive,
     visiblePackages: [...visiblePackages],
     visibleComponents: [...visibleComponents],
+    resumedPackages: [...resumedPackages],
+    displayRotations: parsedRotations.entries,
+    rotationValues: parsedRotations.values,
   };
 }
 
@@ -531,8 +644,12 @@ const WINDOW_TITLE_FALLBACK_RE = /^[0-9a-fA-F]+\s+(.+)$/;
 const WINDOW_TYPE_KEY_RE = /(?<![A-Za-z0-9_])(?:ty|type)[ \t]*=[ \t]*/gi;
 const VALID_TYPE_KEY_DELIM_RE = /^[\s,({]$/;
 const VALID_WINDOW_TYPE_VALUE_RE = /^(?:[A-Za-z][A-Za-z0-9_]*|[1-9]\d*)$/;
-const INPUT_METHOD_TYPE_VALUE_RE = /^(?:TYPE_)?INPUT_METHOD$/i;
+const INPUT_METHOD_TYPE_VALUE_RE = /^(?:(?:TYPE_)?INPUT_METHOD|2011)$/i;
+const SYSTEM_BAR_TYPE_VALUE_RE =
+  /^(?:(?:TYPE_)?(?:STATUS_BAR|NAVIGATION_BAR|NAVIGATION_BAR_PANEL)|2000|2019|2024)$/i;
 const NOTIFICATION_SHADE_TYPE_VALUE_RE = /^(?:TYPE_)?NOTIFICATION_SHADE$/i;
+const WINDOWS_DISPLAY_ROTATION_RE =
+  /\b(?:mCurrentRotation|curRotation|displayRotation|mRotation)\s*=\s*(?:ROTATION_)?(0|1|2|3|90|180|270)\b/g;
 const WINDOW_PACKAGE_RE = /\bpackage[ \t]*=[ \t]*([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)\b/;
 const WINDOW_EXPLICIT_VISIBLE_RE = /\b(?:isVisible|isOnScreen)\s*=\s*true\b/;
 const WINDOW_EXPLICIT_HIDDEN_RE =
@@ -626,12 +743,16 @@ function inspectWindowTypeFields(text: string): {
   readonly allValid: boolean;
   readonly isInputMethodType: boolean;
   readonly hasExplicitNonImeType: boolean;
+  readonly isSystemBarType: boolean;
+  readonly hasExplicitNonSystemBarType: boolean;
   readonly isNotificationShadeType: boolean;
 } {
   let count = 0;
   let allValid = true;
   let sawIme = false;
   let sawNonIme = false;
+  let sawSystemBar = false;
+  let sawNonSystemBar = false;
   let isNotificationShadeType = false;
 
   for (const match of text.matchAll(WINDOW_TYPE_KEY_RE)) {
@@ -641,12 +762,14 @@ function inspectWindowTypeFields(text: string): {
     if (leadingDelim !== undefined && !VALID_TYPE_KEY_DELIM_RE.test(leadingDelim)) {
       allValid = false;
       sawNonIme = true;
+      sawNonSystemBar = true;
     }
     const valueStart = matchIndex + match[0].length;
     const token = extractWindowTypeToken(text, valueStart);
     if (token.length === 0 || !VALID_WINDOW_TYPE_VALUE_RE.test(token)) {
       allValid = false;
       sawNonIme = true;
+      sawNonSystemBar = true;
       continue;
     }
     if (NOTIFICATION_SHADE_TYPE_VALUE_RE.test(token)) {
@@ -657,6 +780,11 @@ function inspectWindowTypeFields(text: string): {
     } else {
       sawNonIme = true;
     }
+    if (SYSTEM_BAR_TYPE_VALUE_RE.test(token)) {
+      sawSystemBar = true;
+    } else {
+      sawNonSystemBar = true;
+    }
   }
 
   return {
@@ -664,6 +792,8 @@ function inspectWindowTypeFields(text: string): {
     allValid,
     isInputMethodType: allValid && sawIme && !sawNonIme,
     hasExplicitNonImeType: sawNonIme,
+    isSystemBarType: allValid && sawSystemBar && !sawNonSystemBar,
+    hasExplicitNonSystemBarType: sawNonSystemBar,
     isNotificationShadeType,
   };
 }
@@ -1018,6 +1148,7 @@ function analyzeWindowAttrs(blockText: string): {
   readonly hasInspectableAttrs: boolean;
   readonly hasFlagSecure: boolean;
   readonly isInputMethodType: boolean;
+  readonly isSystemBarType: boolean;
   readonly isNotificationShadeType: boolean;
 } {
   const explicitSecure =
@@ -1033,6 +1164,7 @@ function analyzeWindowAttrs(blockText: string): {
         hasInspectableAttrs: false,
         hasFlagSecure: explicitSecure || rawFlags.hasSecure,
         isInputMethodType: false,
+        isSystemBarType: false,
         isNotificationShadeType: rawTypes.isNotificationShadeType,
       };
     }
@@ -1072,6 +1204,11 @@ function analyzeWindowAttrs(blockText: string): {
       !sanitizedOutside.malformed &&
       mattrsTypeInfo.isInputMethodType &&
       !outsideTypeInfo.hasExplicitNonImeType;
+    const isSystemBarType =
+      !sanitizedMattrs.malformed &&
+      !sanitizedOutside.malformed &&
+      mattrsTypeInfo.isSystemBarType &&
+      !outsideTypeInfo.hasExplicitNonSystemBarType;
     const isNotificationShadeType =
       mattrsTypeInfo.isNotificationShadeType ||
       outsideTypeInfo.isNotificationShadeType;
@@ -1080,6 +1217,7 @@ function analyzeWindowAttrs(blockText: string): {
       hasInspectableAttrs,
       hasFlagSecure: explicitSecure || mattrsFlagInfo.hasSecure || blockFlagInfo.hasSecure,
       isInputMethodType,
+      isSystemBarType,
       isNotificationShadeType,
     };
   }
@@ -1089,12 +1227,14 @@ function analyzeWindowAttrs(blockText: string): {
   const typeInfo = inspectWindowTypeFields(sanitizedNoMattrs.sanitized);
   const allTypesValid = !sanitizedNoMattrs.malformed && typeInfo.allValid;
   const isInputMethodType = allTypesValid && typeInfo.isInputMethodType;
+  const isSystemBarType = allTypesValid && typeInfo.isSystemBarType;
   const isNotificationShadeType = typeInfo.isNotificationShadeType;
   if (flagInfo.count > 0) {
     return {
       hasInspectableAttrs: flagInfo.allValid && allTypesValid,
       hasFlagSecure: explicitSecure || flagInfo.hasSecure,
       isInputMethodType,
+      isSystemBarType,
       isNotificationShadeType,
     };
   }
@@ -1103,6 +1243,7 @@ function analyzeWindowAttrs(blockText: string): {
     hasInspectableAttrs: /\bisSecure\s*=\s*(?:true|false)\b/i.test(blockText) && allTypesValid,
     hasFlagSecure: explicitSecure,
     isInputMethodType,
+    isSystemBarType,
     isNotificationShadeType,
   };
 }
@@ -1120,6 +1261,9 @@ export function parseWindowsDump(stdout: string): ParsedWindowsDump {
       focusedComponents: [],
       focusedAppComponents: [],
       currentFocusWindows: [],
+      currentFocusPackages: [],
+      displayRotations: [],
+      rotationValues: [],
     };
   }
 
@@ -1176,6 +1320,7 @@ export function parseWindowsDump(stdout: string): ParsedWindowsDump {
     mattrsBraceDepth: number;
   }
   const rawBlocks: RawWindowBlock[] = [];
+  const outsideWindowLines: string[] = [];
   let currentBlock: RawWindowBlock | null = null;
 
   for (const line of lines) {
@@ -1206,10 +1351,13 @@ export function parseWindowsDump(stdout: string): ParsedWindowsDump {
           continue;
         }
         currentBlock = null;
+        outsideWindowLines.push(line);
         continue;
       }
       currentBlock.lines.push(line);
       updateMattrsStateForLine(currentBlock, line);
+    } else {
+      outsideWindowLines.push(line);
     }
   }
 
@@ -1228,15 +1376,23 @@ export function parseWindowsDump(stdout: string): ParsedWindowsDump {
     const explicitVisible = WINDOW_EXPLICIT_VISIBLE_RE.test(bodyOutsideMattrs);
     const explicitHidden = WINDOW_EXPLICIT_HIDDEN_RE.test(bodyOutsideMattrs);
     const hasVisibilityAttrs = WINDOW_VISIBILITY_ATTR_RE.test(bodyOutsideMattrs);
-    const { hasInspectableAttrs, hasFlagSecure, isInputMethodType, isNotificationShadeType } =
-      analyzeWindowAttrs(body);
+    const {
+      hasInspectableAttrs,
+      hasFlagSecure,
+      isInputMethodType,
+      isSystemBarType,
+      isNotificationShadeType,
+    } = analyzeWindowAttrs(body);
     // Fail-closed: treat a window as hidden only when mAttrs is well-formed (or absent)
     // and visibility fields outside mAttrs explicitly mark it hidden.
     const visible = hasMalformedMattrs || explicitVisible || !explicitHidden;
 
     const extractedFromTitle = extractComponentFromText(block.title);
     const packageMatch = WINDOW_PACKAGE_RE.exec(bodyOutsideMattrs);
-    const packageName = packageMatch?.[1] ?? extractedFromTitle?.packageName ?? null;
+    const explicitPackageName = packageMatch?.[1] ?? null;
+    // Keep title-inferred packageName for fail-closed sensitive-app blocking,
+    // while requiring explicitPackageName (package= outside mAttrs) to allow transitions or SystemUI bars.
+    const packageName = explicitPackageName ?? extractedFromTitle?.packageName ?? null;
     const component = extractedFromTitle?.component ?? null;
     const isKeyguardWindow =
       visible && (KEYGUARD_TITLE_RE.test(block.title) || KEYGUARD_TYPE_RE.test(body));
@@ -1253,6 +1409,15 @@ export function parseWindowsDump(stdout: string): ParsedWindowsDump {
       !isNotificationShade &&
       !isCredentialUi &&
       isInputMethodType;
+    // Require validated system bar window type with explicit package=com.android.systemui (never title alone).
+    const isSystemBar =
+      !hasMalformedMattrs &&
+      hasInspectableAttrs &&
+      !isKeyguardWindow &&
+      !isNotificationShade &&
+      !isCredentialUi &&
+      isSystemBarType &&
+      explicitPackageName === "com.android.systemui";
 
     if (isKeyguardWindow) {
       keyguardActive = true;
@@ -1265,6 +1430,7 @@ export function parseWindowsDump(stdout: string): ParsedWindowsDump {
       windowToken: block.windowToken,
       title: block.title,
       packageName,
+      explicitPackageName,
       component,
       visible,
       hasVisibilityAttrs,
@@ -1274,8 +1440,35 @@ export function parseWindowsDump(stdout: string): ParsedWindowsDump {
       isNotificationShade,
       isCredentialUi,
       isInputMethod,
+      isSystemBar,
     });
   }
+
+  const sortedCurrentFocusWindows = [...currentFocusWindows].sort();
+  const currentFocusPackages = sortedCurrentFocusWindows.map((focusIdentity) => {
+    const matched = windows.filter(
+      (win) => win.visible && formatWindowIdentity(win.windowToken, win.title) === focusIdentity,
+    );
+    if (matched.length === 0) {
+      return null;
+    }
+    const pkgs = new Set<string>();
+    for (const win of matched) {
+      if (win.explicitPackageName === null) {
+        return null;
+      }
+      pkgs.add(win.explicitPackageName);
+    }
+    if (pkgs.size !== 1) {
+      return null;
+    }
+    return [...pkgs][0] ?? null;
+  });
+  const parsedRotations = extractScopedDisplayRotations(
+    outsideWindowLines,
+    "win",
+    WINDOWS_DISPLAY_ROTATION_RE,
+  );
 
   return {
     recognized: true,
@@ -1285,7 +1478,10 @@ export function parseWindowsDump(stdout: string): ParsedWindowsDump {
     focusedPackages: [...focusedPackages],
     focusedComponents: [...focusedComponents],
     focusedAppComponents: [...focusedAppComponents],
-    currentFocusWindows: [...currentFocusWindows],
+    currentFocusWindows: sortedCurrentFocusWindows,
+    currentFocusPackages,
+    displayRotations: parsedRotations.entries,
+    rotationValues: parsedRotations.values,
   };
 }
 
@@ -1299,13 +1495,49 @@ export function buildUiWindowContext(
   const focusedAppComponents = [
     ...new Set(windows.focusedAppComponents.map(normalizeComponentKey)),
   ].sort();
-  const currentFocusWindows = [...new Set(windows.currentFocusWindows)].sort();
+  const currentFocusWindows = [...windows.currentFocusWindows];
+  const currentFocusPackages = [...windows.currentFocusPackages];
+  const resumedPackages = [...new Set(activities.resumedPackages)].sort();
+  const displayRotations = [...activities.displayRotations, ...windows.displayRotations];
+  const distinctRotationValues = new Set<number>([
+    ...activities.rotationValues,
+    ...windows.rotationValues,
+  ]);
+  const hasConflictingRotations = distinctRotationValues.size > 1;
+
+  const visibleWindowMap = new Map<string, UiVisibleWindowContext>();
+  for (const win of windows.windows) {
+    if (!win.visible || win.isInputMethod) {
+      continue;
+    }
+    const identity = formatWindowIdentity(win.windowToken, win.title);
+    const dedupKey = `${identity}\0${win.packageName ?? ""}\0${win.explicitPackageName ?? ""}\0${win.isSystemBar ? "1" : "0"}`;
+    if (!visibleWindowMap.has(dedupKey)) {
+      visibleWindowMap.set(dedupKey, {
+        identity,
+        packageName: win.packageName,
+        explicitPackageName: win.explicitPackageName,
+        isSystemBar: win.isSystemBar,
+      });
+    }
+  }
+  const visibleWindowDetails = [...visibleWindowMap.values()].sort((a, b) => {
+    const idCmp = a.identity.localeCompare(b.identity);
+    if (idCmp !== 0) {
+      return idCmp;
+    }
+    const pkgCmp = (a.packageName ?? "").localeCompare(b.packageName ?? "");
+    if (pkgCmp !== 0) {
+      return pkgCmp;
+    }
+    const expPkgCmp = (a.explicitPackageName ?? "").localeCompare(b.explicitPackageName ?? "");
+    if (expPkgCmp !== 0) {
+      return expPkgCmp;
+    }
+    return Number(a.isSystemBar) - Number(b.isSystemBar);
+  });
   const visibleWindows = [
-    ...new Set(
-      windows.windows
-        .filter((win) => win.visible && !win.isInputMethod)
-        .map((win) => formatWindowIdentity(win.windowToken, win.title)),
-    ),
+    ...new Set(visibleWindowDetails.map((win) => win.identity)),
   ].sort();
 
   return {
@@ -1313,6 +1545,11 @@ export function buildUiWindowContext(
     focusedAppComponents,
     currentFocusWindows,
     visibleWindows,
+    resumedPackages,
+    currentFocusPackages,
+    visibleWindowDetails,
+    displayRotations,
+    hasConflictingRotations,
   };
 }
 
@@ -1328,20 +1565,161 @@ function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean 
   return true;
 }
 
+function nullableStringArraysEqual(
+  a: readonly (string | null)[],
+  b: readonly (string | null)[],
+): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function visibleWindowDetailsEqual(
+  a: readonly UiVisibleWindowContext[],
+  b: readonly UiVisibleWindowContext[],
+): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i];
+    const right = b[i];
+    if (
+      left === undefined ||
+      right === undefined ||
+      left.identity !== right.identity ||
+      left.packageName !== right.packageName ||
+      left.explicitPackageName !== right.explicitPackageName ||
+      left.isSystemBar !== right.isSystemBar
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function areUiWindowContextsEquivalent(
   base: UiWindowContext,
   current: UiWindowContext,
 ): boolean {
+  if (base.hasConflictingRotations || current.hasConflictingRotations) {
+    return false;
+  }
   return (
     stringArraysEqual(base.activityComponents, current.activityComponents) &&
     stringArraysEqual(base.focusedAppComponents, current.focusedAppComponents) &&
     stringArraysEqual(base.currentFocusWindows, current.currentFocusWindows) &&
-    stringArraysEqual(base.visibleWindows, current.visibleWindows)
+    stringArraysEqual(base.visibleWindows, current.visibleWindows) &&
+    stringArraysEqual(base.resumedPackages, current.resumedPackages) &&
+    nullableStringArraysEqual(base.currentFocusPackages, current.currentFocusPackages) &&
+    visibleWindowDetailsEqual(base.visibleWindowDetails, current.visibleWindowDetails) &&
+    stringArraysEqual(base.displayRotations, current.displayRotations)
   );
 }
 
-function buildShellExecOptions(timeoutMs: number | undefined): { readonly timeoutMs: number } | undefined {
-  return timeoutMs !== undefined ? { timeoutMs } : undefined;
+export function isSamePackageUiTransitionAllowed(
+  base: UiWindowContext,
+  current: UiWindowContext,
+): boolean {
+  if (
+    base.hasConflictingRotations ||
+    current.hasConflictingRotations ||
+    !stringArraysEqual(base.displayRotations, current.displayRotations)
+  ) {
+    return false;
+  }
+
+  if (base.resumedPackages.length !== 1 || current.resumedPackages.length !== 1) {
+    return false;
+  }
+  const allowedPkg = base.resumedPackages[0];
+  if (allowedPkg === undefined || current.resumedPackages[0] !== allowedPkg) {
+    return false;
+  }
+
+  if (base.focusedAppComponents.length === 0 || current.focusedAppComponents.length === 0) {
+    return false;
+  }
+  for (const comp of [...base.focusedAppComponents, ...current.focusedAppComponents]) {
+    const expanded = expandComponentClassName(comp);
+    if (expanded === null || expanded.packageName !== allowedPkg) {
+      return false;
+    }
+  }
+
+  if (
+    base.currentFocusWindows.length === 0 ||
+    current.currentFocusWindows.length === 0 ||
+    base.currentFocusPackages.length !== base.currentFocusWindows.length ||
+    current.currentFocusPackages.length !== current.currentFocusWindows.length
+  ) {
+    return false;
+  }
+  for (const focusPkg of base.currentFocusPackages) {
+    if (focusPkg !== allowedPkg) {
+      return false;
+    }
+  }
+  for (const focusPkg of current.currentFocusPackages) {
+    if (focusPkg !== allowedPkg) {
+      return false;
+    }
+  }
+
+  const baseActivitySet = new Set(base.activityComponents);
+  for (const comp of current.activityComponents) {
+    if (baseActivitySet.has(comp)) {
+      continue;
+    }
+    const expanded = expandComponentClassName(comp);
+    if (expanded === null || expanded.packageName !== allowedPkg) {
+      return false;
+    }
+  }
+
+  const baseVisibleSet = new Set(
+    base.visibleWindowDetails.map(
+      (win) =>
+        `${win.identity}\0${win.packageName ?? ""}\0${win.explicitPackageName ?? ""}\0${win.isSystemBar ? "1" : "0"}`,
+    ),
+  );
+  for (const win of current.visibleWindowDetails) {
+    const key = `${win.identity}\0${win.packageName ?? ""}\0${win.explicitPackageName ?? ""}\0${win.isSystemBar ? "1" : "0"}`;
+    if (baseVisibleSet.has(key)) {
+      continue;
+    }
+    if (win.explicitPackageName === allowedPkg || win.isSystemBar) {
+      continue;
+    }
+    return false;
+  }
+
+  return true;
+}
+
+function buildShellExecOptions(timeoutMs: number | undefined): ShellExecOptions {
+  return timeoutMs !== undefined
+    ? { timeoutMs, allowConcurrent: true }
+    : { allowConcurrent: true };
+}
+
+function callShellSafely(
+  transport: AdbTransport,
+  serial: string,
+  command: string | readonly string[],
+  options?: ShellExecOptions,
+): Promise<ShellExecResult> {
+  try {
+    return Promise.resolve(transport.shell(serial, command, options));
+  } catch (error) {
+    return Promise.reject(error);
+  }
 }
 
 export async function checkUiAccess(
@@ -1410,13 +1788,16 @@ export async function checkUiAccess(
   const sensitivePatterns = resolveSensitivePatterns(sensitivePolicyOptions);
   const shellOpts = buildShellExecOptions(options.timeoutMs);
 
-  let activitiesRes;
-  let windowsRes;
-  try {
-    activitiesRes = await transport.shell(serial, ["dumpsys", "activity", "activities"], shellOpts);
-    windowsRes = await transport.shell(serial, ["dumpsys", "window", "windows"], shellOpts);
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
+  const [activitiesSettled, windowsSettled] = await Promise.allSettled([
+    callShellSafely(transport, serial, ["dumpsys", "activity", "activities"], shellOpts),
+    callShellSafely(transport, serial, ["dumpsys", "window", "windows"], shellOpts),
+  ]);
+
+  if (activitiesSettled.status === "rejected") {
+    const detail =
+      activitiesSettled.reason instanceof Error
+        ? activitiesSettled.reason.message
+        : String(activitiesSettled.reason);
     return {
       allowed: false,
       mode: "strict",
@@ -1426,6 +1807,8 @@ export async function checkUiAccess(
       visiblePackages: [],
     };
   }
+
+  const activitiesRes = activitiesSettled.value;
 
   if (
     (activitiesRes.exitCode !== null && activitiesRes.exitCode !== 0) ||
@@ -1442,6 +1825,23 @@ export async function checkUiAccess(
       visiblePackages: [],
     };
   }
+
+  if (windowsSettled.status === "rejected") {
+    const detail =
+      windowsSettled.reason instanceof Error
+        ? windowsSettled.reason.message
+        : String(windowsSettled.reason);
+    return {
+      allowed: false,
+      mode: "strict",
+      reason: "DUMP_PARSE_FAILED",
+      message: `Failed to inspect active UI state (fail-closed): ${detail}`,
+      matchedPackages: [],
+      visiblePackages: [],
+    };
+  }
+
+  const windowsRes = windowsSettled.value;
 
   if (
     (windowsRes.exitCode !== null && windowsRes.exitCode !== 0) ||

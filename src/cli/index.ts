@@ -17,6 +17,7 @@ import {
   type AppListFilter,
   type InstallAppResult,
   type LaunchAppResult,
+  type ListAppsOptions,
   type ListAppsResult,
   type OpenUrlResult,
   type StopAppResult,
@@ -75,6 +76,7 @@ import {
 } from "../core/ui/scrcpy.js";
 import {
   captureUiSnapshot,
+  formatCompactUiSnapshot,
   type UiGuardOptions,
   type UiSnapshot,
 } from "../core/ui/snapshot.js";
@@ -125,6 +127,7 @@ interface ParsedCliArgs {
   readonly positionalArg?: string;
   readonly deviceSerial?: string;
   readonly appFilter?: AppListFilter;
+  readonly appQuery?: string;
   readonly debloatApply?: boolean;
   readonly debloatIncludeAdvanced?: boolean;
   readonly debloatAction?: DebloatAction;
@@ -133,6 +136,7 @@ interface ParsedCliArgs {
   readonly scrcpyForce?: boolean;
   readonly uiMode?: GuardMode;
   readonly uiDriver?: UiDriver;
+  readonly uiCompact?: boolean;
   readonly lockUi?: boolean;
   readonly allowUi?: boolean;
   readonly screenshotOut?: string;
@@ -214,7 +218,7 @@ export function formatHelpText(version = getCliVersion()): string {
     "  devices                  List connected Android devices",
     "  info                     Show device summary (model, OEM, battery, display, storage)",
     "  diag                     Show structured diagnostics (battery, wakelocks, RAM, storage)",
-    "  apps                     List installed apps ([--user|--system|--disabled])",
+    "  apps                     List installed apps ([--user|--system|--disabled] [--query <text>])",
     "  install <apk>            Install a local .apk file onto the device",
     "  launch <pkg>             Launch an installed app by package name",
     "  stop <pkg>               Force-stop an app by package name",
@@ -239,6 +243,7 @@ export function formatHelpText(version = getCliVersion()): string {
     "  --actions <json>         JSON array of UI actions: tap|type|swipe|key|wait (act only)",
     "  --expected-hash <hash>   Abort act with STALE_UI_STATE if current hash differs (act only)",
     "  --then-snapshot          Capture and return a UI snapshot after act completes (act only)",
+    "  --compact                Emit compact snapshot JSON when used with --json (snap, act)",
     "",
     "Profile Options (apply):",
     "  --dry-run                Preview profile diff without modifying the device",
@@ -312,6 +317,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let positionalArg: string | undefined;
   let deviceSerial: string | undefined;
   let appFilter: AppListFilter | undefined;
+  let appQuery: string | undefined;
   let applyFlag = false;
   let dryRunFlag = false;
   let scrcpyForceFlag = false;
@@ -320,6 +326,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   const debloatPackages: string[] = [];
   let uiMode: GuardMode | undefined;
   let uiDriver: UiDriver | undefined;
+  let uiCompact = false;
   let lockUi = false;
   let allowUi = false;
   let screenshotOut: string | undefined;
@@ -405,6 +412,47 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
         });
       }
       appFilter = nextFilter;
+      continue;
+    }
+
+    if (arg === "--query") {
+      if (appQuery !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--query" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("-") || next.trim().length === 0) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--query" requires a non-empty filter text value.',
+          retryable: false,
+        });
+      }
+      appQuery = next;
+      i += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--query=")) {
+      if (appQuery !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--query" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      const value = arg.slice("--query=".length);
+      if (value.trim().length === 0) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--query" requires a non-empty filter text value.',
+          retryable: false,
+        });
+      }
+      appQuery = value;
       continue;
     }
 
@@ -687,6 +735,11 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       continue;
     }
 
+    if (arg === "--compact") {
+      uiCompact = true;
+      continue;
+    }
+
     if (arg === "--force") {
       scrcpyForceFlag = true;
       continue;
@@ -737,6 +790,14 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     throw new PalmoError({
       code: "INVALID_ARGUMENTS",
       message: 'Options "--user", "--system", and "--disabled" are only valid for "palmo apps".',
+      retryable: false,
+    });
+  }
+
+  if (appQuery !== undefined && command !== "apps") {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Option "--query" is only valid for "palmo apps".',
       retryable: false,
     });
   }
@@ -802,6 +863,14 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     throw new PalmoError({
       code: "INVALID_ARGUMENTS",
       message: 'Option "--driver" is only valid for "palmo act" and "palmo screenshot".',
+      retryable: false,
+    });
+  }
+
+  if (uiCompact && command !== "snap" && command !== "act") {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Option "--compact" is only valid for "palmo snap" and "palmo act".',
       retryable: false,
     });
   }
@@ -942,6 +1011,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     positionalArg?: string;
     deviceSerial?: string;
     appFilter?: AppListFilter;
+    appQuery?: string;
     debloatApply?: boolean;
     debloatIncludeAdvanced?: boolean;
     debloatAction?: DebloatAction;
@@ -950,6 +1020,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     scrcpyForce?: boolean;
     uiMode?: GuardMode;
     uiDriver?: UiDriver;
+    uiCompact?: boolean;
     lockUi?: boolean;
     allowUi?: boolean;
     screenshotOut?: string;
@@ -967,6 +1038,9 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   }
   if (appFilter !== undefined) {
     parsedResult.appFilter = appFilter;
+  }
+  if (appQuery !== undefined) {
+    parsedResult.appQuery = appQuery;
   }
   if (command === "debloat") {
     parsedResult.debloatApply = applyFlag;
@@ -991,6 +1065,9 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   }
   if ((command === "act" || command === "screenshot") && uiDriver !== undefined) {
     parsedResult.uiDriver = uiDriver;
+  }
+  if ((command === "snap" || command === "act") && uiCompact) {
+    parsedResult.uiCompact = true;
   }
   if (command === "screenshot" && screenshotOut !== undefined) {
     parsedResult.screenshotOut = screenshotOut;
@@ -1137,12 +1214,13 @@ function formatDeviceDiagText(diag: DeviceDiag): string {
 }
 
 function formatAppsText(result: ListAppsResult): string {
+  const queryPart = result.query !== undefined ? `, query=${JSON.stringify(result.query)}` : "";
   if (result.count === 0) {
-    return `No packages found on ${result.serial} (filter=${result.filter}).\n`;
+    return `No packages found on ${result.serial} (filter=${result.filter}${queryPart}).\n`;
   }
 
   const lines: string[] = [
-    `Apps on ${result.serial} (filter=${result.filter}, count=${result.count}):`,
+    `Apps on ${result.serial} (filter=${result.filter}${queryPart}, count=${result.count}):`,
   ];
 
   for (const app of result.apps) {
@@ -1735,10 +1813,14 @@ export async function runCli(
         parsed.deviceSerial,
         actOpts as RunUiActionsOptions,
       );
+      const jsonOutput =
+        parsed.uiCompact === true && result.snapshot !== undefined
+          ? { ...result, snapshot: formatCompactUiSnapshot(result.snapshot) }
+          : result;
       return {
         exitCode: 0,
         stdout: parsed.json
-          ? `${JSON.stringify(result, null, 2)}\n`
+          ? `${JSON.stringify(jsonOutput, null, 2)}\n`
           : formatUiActionsText(result),
         stderr: "",
       };
@@ -1780,9 +1862,18 @@ export async function runCli(
     }
 
     if (parsed.command === "apps") {
-      const listOpts =
-        parsed.appFilter !== undefined ? { filter: parsed.appFilter } : undefined;
-      const result = await listApps(transport, parsed.deviceSerial, listOpts);
+      const listOpts: { filter?: AppListFilter; query?: string } = {};
+      if (parsed.appFilter !== undefined) {
+        listOpts.filter = parsed.appFilter;
+      }
+      if (parsed.appQuery !== undefined) {
+        listOpts.query = parsed.appQuery;
+      }
+      const result = await listApps(
+        transport,
+        parsed.deviceSerial,
+        listOpts as ListAppsOptions,
+      );
       return {
         exitCode: 0,
         stdout: parsed.json
@@ -1860,10 +1951,12 @@ export async function runCli(
         snapOpts.env = deps.env;
       }
       const result = await captureUiSnapshot(transport, parsed.deviceSerial, snapOpts);
+      const jsonOutput =
+        parsed.uiCompact === true ? formatCompactUiSnapshot(result) : result;
       return {
         exitCode: 0,
         stdout: parsed.json
-          ? `${JSON.stringify(result, null, 2)}\n`
+          ? `${JSON.stringify(jsonOutput, null, 2)}\n`
           : formatUiSnapshotText(result),
         stderr: "",
       };

@@ -356,6 +356,32 @@ describe("CLI commands (devices, info, diag)", () => {
       count: 1,
     });
 
+    const appsQueryRes = await runCli(["apps", "--user", "--query", "USER", "--json"], {
+      createTransport: () => transport,
+    });
+    expect(appsQueryRes.exitCode).toBe(0);
+    expect(JSON.parse(appsQueryRes.stdout)).toMatchObject({
+      serial: "PIX-001",
+      filter: "user",
+      query: "USER",
+      count: 1,
+    });
+
+    const appsQueryMissText = await runCli(["apps", "--user", "--query=nomatch"], {
+      createTransport: () => transport,
+    });
+    expect(appsQueryMissText.exitCode).toBe(0);
+    expect(appsQueryMissText.stdout).toContain('query="nomatch"');
+    expect(appsQueryMissText.stdout).toContain("No packages found");
+
+    const badQueryCmd = await runCli(["devices", "--query", "foo", "--json"], {
+      createTransport: () => transport,
+    });
+    expect(badQueryCmd.exitCode).toBe(1);
+    expect(JSON.parse(badQueryCmd.stderr)).toMatchObject({
+      error: { code: "INVALID_ARGUMENTS", retryable: false },
+    });
+
     const installRes = await runCli(["install", apkPath, "--json"], {
       createTransport: () => transport,
     });
@@ -397,7 +423,7 @@ describe("CLI commands (devices, info, diag)", () => {
     expect(JSON.parse(openBlocked.stderr)).toMatchObject({
       error: { code: "UNSAFE_URL", retryable: false },
     });
-    expect(closeSpy).toHaveBeenCalledTimes(6);
+    expect(closeSpy).toHaveBeenCalledTimes(8);
   });
 
   it("runs palmo uad sync and palmo debloat (dry-run default -> apply -> undo) end-to-end", async () => {
@@ -971,6 +997,8 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
     expect(helpRes.stdout).toContain("--allow-ui");
     expect(helpRes.stdout).toContain("--expected-hash");
     expect(helpRes.stdout).toContain("--then-snapshot");
+    expect(helpRes.stdout).toContain("--compact");
+    expect(helpRes.stdout).toContain("--query");
   });
 
   it("runs palmo snap, screenshot (--out and --json base64), and act (--expected-hash --then-snapshot) with strict/open/lock flags", async () => {
@@ -1038,6 +1066,27 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
     expect(snapTextRes.exitCode).toBe(0);
     expect(snapTextRes.stdout).toContain(`hash=${snap.stateHash}`);
     expect(snapTextRes.stdout).toContain("e1");
+
+    const snapCompactJsonRes = await runCli(["snap", "--mode", "open", "--compact", "--json"], {
+      createTransport: () => transport,
+    });
+    expect(snapCompactJsonRes.exitCode).toBe(0);
+    const compactSnap = JSON.parse(snapCompactJsonRes.stdout) as {
+      format: string;
+      stateHash: string;
+      elements: string[];
+    };
+    expect(compactSnap.format).toBe("compact");
+    expect(compactSnap.stateHash).toBe(snap.stateHash);
+    expect(compactSnap.elements[0]).toMatch(/^e1\s+/);
+
+    const badCompactRes = await runCli(["devices", "--compact", "--json"], {
+      createTransport: () => transport,
+    });
+    expect(badCompactRes.exitCode).toBe(1);
+    expect(JSON.parse(badCompactRes.stderr)).toMatchObject({
+      error: { code: "INVALID_ARGUMENTS", retryable: false },
+    });
 
     // 2. screenshot --out saves resized PNG without base64 in JSON; screenshot --json without --out includes resized base64
     const shotFileRes = await runCli(["screenshot", "--out", outPng, "--json"], {
@@ -1132,7 +1181,7 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
     expect(JSON.parse(staleRes.stderr)).toMatchObject({
       error: { code: "STALE_UI_STATE", retryable: true },
     });
-    expect(closeSpy).toHaveBeenCalledTimes(7);
+    expect(closeSpy).toHaveBeenCalledTimes(8);
 
     // 5. PALMO_FORCE_STRICT=1 blocks --mode open on snap, screenshot, and act while allowing strict mode
     const forceEnv = { PALMO_FORCE_STRICT: "1" };

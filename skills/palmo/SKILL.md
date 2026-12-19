@@ -11,13 +11,13 @@ Use **Palmo** whenever you need to diagnose, manage apps, optimize, or operate A
 
 1. **Tier 1 — Direct system commands over ADB (preferred, instant):**
    - `device_list`, `device_info`, `device_diag`: list devices, battery, wakelocks, RAM, display size, and `/data` usage.
-   - `app_manage`: `list`, `install`, `launch`, `stop`, `open-url` (`http://` and `https://` only).
+   - `app_manage`: `list` (pass `query` to filter package names compactly), `install`, `launch`, `stop`, `open-url` (`http://` and `https://` only).
    - `debloat`: `sync` (updates external UAD-ng cache), `dry-run` (default), and `apply`.
    - `profile_apply`: `dry-run` (default), `apply` (idempotent), and `verify` for any declarative YAML profile.
    - `undo`: reverts changes recorded in `history/<historyId>.json` in exact reverse order.
 2. **Tier 2 — Structured UI tree (when interacting with an app):**
-   - Call `ui_snapshot` (`mode: "snapshot"`, default) to get a compact list of clickable elements (`e1..eN`) and a `stateHash`.
-   - Execute batched actions with `ui_act` (`tap`, `type`, `swipe`, `key`, `wait`) passing `expectedStateHash` (and `thenSnapshot: true` when you need the updated UI state).
+   - Call `ui_snapshot` (`mode: "snapshot"`, default `format: "compact"`; pass `format: "full"` only when raw bounds/attributes are needed) to get concise elements (`e1..eN`) and `stateHash`.
+   - Prefer fast loops: filter apps with `app_manage(action: "list", query: "...")`, batch `tap` + `wait` + `type` + `key` in one `ui_act` call with `expectedStateHash` and `thenSnapshot: true` (reusing the guard-verified snapshot cache between consecutive actions).
    - If `STALE_UI_STATE` is returned, call `ui_snapshot` again before issuing further actions.
 3. **Tier 3 — On-demand screenshot (last resort):**
    - Use `ui_snapshot` with `mode: "screenshot"` only when the screen exposes no usable accessibility nodes or for final visual confirmation.
@@ -75,7 +75,8 @@ Without MCP active, the exact same workflows run directly from the CLI with stru
 ```bash
 palmo devices --json
 palmo diag --json
+palmo apps --user --query maps --json
 palmo debloat --dry-run --json
-palmo snap --json
+palmo snap --compact --json
 palmo scrcpy sync --json   # optional: caches verified scrcpy-server v3.3.4 (auto-detected)
 ```

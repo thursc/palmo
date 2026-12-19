@@ -10,6 +10,7 @@ import {
 import {
   areUiWindowContextsEquivalent,
   assertUiAllowed,
+  isSamePackageUiTransitionAllowed,
   type UiWindowContext,
 } from "../guard/guard.js";
 import { PalmoError } from "../types.js";
@@ -21,13 +22,15 @@ import {
   type UiDriver,
 } from "./scrcpy.js";
 import {
-  captureUiSnapshotInQueue,
+  DEFAULT_MAX_UI_NODES,
   captureUiSnapshotWithContextInQueue,
   resolveUiAccessOptions,
   type CaptureUiSnapshotOptions,
   type UiElement,
   type UiGuardOptions,
   type UiSnapshot,
+  type UiSnapshotCache,
+  type UiSnapshotWithContext,
 } from "./snapshot.js";
 
 const UI_REF_RE = /^e[1-9]\d*$/;
@@ -226,6 +229,7 @@ export interface RunUiActionsOptions {
   readonly sleep?: (ms: number) => Promise<void>;
   readonly driver?: UiDriver;
   readonly scrcpyManager?: ScrcpySessionManager;
+  readonly snapshotCache?: UiSnapshotCache;
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -495,6 +499,7 @@ export async function runUiActions(
       stepIndex: number,
       actionType: UiAction["type"],
       ref?: string,
+      allowSamePackageTransition = false,
     ): void => {
       if (
         accessOptions.mode !== "strict" ||
@@ -503,25 +508,39 @@ export async function runUiActions(
       ) {
         return;
       }
-      if (!areUiWindowContextsEquivalent(baseWindowContext, currentContext)) {
-        const targetLabel = ref !== undefined ? `${actionType} ref=${ref}` : actionType;
-        throw new PalmoError({
-          code: "STALE_UI_STATE",
-          message: `UI window/activity context changed before step ${stepIndex + 1} (${targetLabel}) after ${executedSteps.length} executed step(s). Re-capture snapshot and retry.`,
-          retryable: true,
-        });
+      if (areUiWindowContextsEquivalent(baseWindowContext, currentContext)) {
+        return;
       }
+      if (
+        allowSamePackageTransition &&
+        isSamePackageUiTransitionAllowed(baseWindowContext, currentContext)
+      ) {
+        return;
+      }
+      const targetLabel = ref !== undefined ? `${actionType} ref=${ref}` : actionType;
+      throw new PalmoError({
+        code: "STALE_UI_STATE",
+        message: `UI window/activity context changed before step ${stepIndex + 1} (${targetLabel}) after ${executedSteps.length} executed step(s). Re-capture snapshot and retry.`,
+        retryable: true,
+      });
     };
 
     const ensureGuardFresh = async (
       stepIndex: number,
       actionType: UiAction["type"],
       ref?: string,
+      allowSamePackageTransition = false,
     ): Promise<void> => {
       if (accessOptions.mode === "strict" && !guardFresh) {
         const access = await assertUiAllowed(transport, device.serial, accessOptions);
         guardFresh = true;
-        assertWindowContextUnchanged(access.windowContext, stepIndex, actionType, ref);
+        assertWindowContextUnchanged(
+          access.windowContext,
+          stepIndex,
+          actionType,
+          ref,
+          allowSamePackageTransition,
+        );
       }
     };
 
@@ -656,6 +675,7 @@ export async function runUiActions(
       actionType: UiAction["type"],
       optionsForStep?: {
         readonly ref?: string;
+        readonly allowSamePackageTransition?: boolean;
       },
     ): Promise<{ readonly session: FastUiSession | null; readonly reconnected: boolean }> => {
       if (!useScrcpy || options.scrcpyManager === undefined) {
@@ -682,7 +702,12 @@ export async function runUiActions(
           stateDirty = true;
           if (optionsForStep?.ref === undefined) {
             await ensurePreMutationHashUnchanged(stepIndex, actionType);
-            await ensureGuardFresh(stepIndex, actionType);
+            await ensureGuardFresh(
+              stepIndex,
+              actionType,
+              undefined,
+              optionsForStep?.allowSamePackageTransition === true,
+            );
           }
         }
         return { session, reconnected };
@@ -700,7 +725,12 @@ export async function runUiActions(
           stateDirty = true;
           if (optionsForStep?.ref === undefined) {
             await ensurePreMutationHashUnchanged(stepIndex, actionType);
-            await ensureGuardFresh(stepIndex, actionType);
+            await ensureGuardFresh(
+              stepIndex,
+              actionType,
+              undefined,
+              optionsForStep?.allowSamePackageTransition === true,
+            );
           }
           return { session: null, reconnected: true };
         }
@@ -749,40 +779,101 @@ export async function runUiActions(
       }
     };
 
+    const resolvedMaxNodes = options.maxNodes ?? DEFAULT_MAX_UI_NODES;
+
     if (needsInitialSnapshot) {
-      // captureUiSnapshotWithContextInQueue performs pre-flight and post-flight assertUiAllowed.
-      const initial = await captureUiSnapshotWithContextInQueue(
-        transport,
-        device.serial,
-        snapshotOpts as CaptureUiSnapshotOptions,
-      );
-      if (initial.contextChangedDuringCapture) {
-        throw new PalmoError({
-          code: "STALE_UI_STATE",
-          message:
-            "UI window/activity context changed during initial snapshot capture. Aborted before executing any action.",
-          retryable: true,
-        });
+      let usedCache = false;
+      const cached = options.snapshotCache?.get(device.serial);
+      if (
+        cached !== undefined &&
+        accessOptions.mode === "strict" &&
+        cached.guardMode === "strict" &&
+        cached.windowContext !== undefined &&
+        cached.maxNodes === resolvedMaxNodes &&
+        (expectedStateHash === undefined || cached.snapshot.stateHash === expectedStateHash)
+      ) {
+        const allRefsPresent = actions.every(
+          (action) =>
+            (action.type !== "tap" && action.type !== "type") ||
+            action.ref === undefined ||
+            cached.snapshot.elements.some((element) => element.ref === action.ref),
+        );
+        if (allRefsPresent) {
+          // Always run a fresh live strict guard before reusing any cached snapshot,
+          // then re-verify the exact cache entry is still fresh (not expired or invalidated during await).
+          let liveAccess;
+          try {
+            liveAccess = await assertUiAllowed(transport, device.serial, accessOptions);
+          } catch (error) {
+            options.snapshotCache?.invalidate(device.serial);
+            throw error;
+          }
+          const stillValid = options.snapshotCache?.get(device.serial);
+          if (
+            stillValid === cached &&
+            liveAccess.windowContext !== undefined &&
+            areUiWindowContextsEquivalent(cached.windowContext, liveAccess.windowContext)
+          ) {
+            initialSnapshot = cached.snapshot;
+            baseWindowContext = liveAccess.windowContext;
+            baseStateHash = cached.snapshot.stateHash;
+            guardFresh = true;
+            usedCache = true;
+          }
+        }
       }
 
-      initialSnapshot = initial.snapshot;
-      baseWindowContext = initial.windowContext ?? null;
-      guardFresh = true;
+      if (!usedCache) {
+        // captureUiSnapshotWithContextInQueue performs pre-flight and post-flight assertUiAllowed.
+        let initial: UiSnapshotWithContext;
+        try {
+          initial = await captureUiSnapshotWithContextInQueue(
+            transport,
+            device.serial,
+            snapshotOpts as CaptureUiSnapshotOptions,
+          );
+        } catch (error) {
+          options.snapshotCache?.invalidate(device.serial);
+          throw error;
+        }
+        if (initial.contextChangedDuringCapture) {
+          options.snapshotCache?.invalidate(device.serial);
+          throw new PalmoError({
+            code: "STALE_UI_STATE",
+            message:
+              "UI window/activity context changed during initial snapshot capture. Aborted before executing any action.",
+            retryable: true,
+          });
+        }
 
-      if (expectedStateHash !== undefined && initialSnapshot.stateHash !== expectedStateHash) {
-        throw new PalmoError({
-          code: "STALE_UI_STATE",
-          message: `UI state hash mismatch: expected "${expectedStateHash}", got "${initialSnapshot.stateHash}". Aborted before executing any action.`,
-          retryable: true,
-        });
+        initialSnapshot = initial.snapshot;
+        baseWindowContext = initial.windowContext ?? null;
+        guardFresh = true;
+
+        if (expectedStateHash !== undefined && initialSnapshot.stateHash !== expectedStateHash) {
+          options.snapshotCache?.invalidate(device.serial);
+          throw new PalmoError({
+            code: "STALE_UI_STATE",
+            message: `UI state hash mismatch: expected "${expectedStateHash}", got "${initialSnapshot.stateHash}". Aborted before executing any action.`,
+            retryable: true,
+          });
+        }
+
+        baseStateHash = initialSnapshot.stateHash;
       }
-
-      baseStateHash = initialSnapshot.stateHash;
     } else {
-      const access = await assertUiAllowed(transport, device.serial, accessOptions);
-      baseWindowContext = access.windowContext ?? null;
-      guardFresh = true;
+      try {
+        const access = await assertUiAllowed(transport, device.serial, accessOptions);
+        baseWindowContext = access.windowContext ?? null;
+        guardFresh = true;
+      } catch (error) {
+        options.snapshotCache?.invalidate(device.serial);
+        throw error;
+      }
     }
+
+    // Invalidate pre-action cached snapshot before executing any steps (waits or mutations).
+    options.snapshotCache?.invalidate(device.serial);
 
     for (let i = 0; i < actions.length; i += 1) {
       const action = actions[i];
@@ -898,12 +989,15 @@ export async function runUiActions(
         }
 
         // In strict mode, re-verify guard & window context before injecting text (also protects after focus tap).
-        await ensureGuardFresh(i, "type", action.ref);
+        const allowSamePackage = action.ref !== undefined || hasMutated;
+        await ensureGuardFresh(i, "type", action.ref, allowSamePackage);
         let stepCommand: string;
         const textResult = await acquireScrcpySession(
           i,
           "type",
-          action.ref !== undefined ? { ref: action.ref } : undefined,
+          action.ref !== undefined
+            ? { ref: action.ref }
+            : { allowSamePackageTransition: allowSamePackage },
         );
         if (action.ref !== undefined && textResult.reconnected) {
           const revalidatedTarget = await resolveRefElement(action.ref, i, "type");
@@ -914,7 +1008,7 @@ export async function runUiActions(
               retryable: true,
             });
           }
-          await ensureGuardFresh(i, "type", action.ref);
+          await ensureGuardFresh(i, "type", action.ref, true);
         }
         if (textResult.session !== null) {
           await runOnScrcpySession(
@@ -1004,9 +1098,12 @@ export async function runUiActions(
 
       // action.type === "key"
       await ensurePreMutationHashUnchanged(i, "key");
-      await ensureGuardFresh(i, "key");
+      const allowSamePackage = hasMutated;
+      await ensureGuardFresh(i, "key", undefined, allowSamePackage);
       let stepCommand: string;
-      const keyResult = await acquireScrcpySession(i, "key");
+      const keyResult = await acquireScrcpySession(i, "key", {
+        allowSamePackageTransition: allowSamePackage,
+      });
       if (keyResult.session !== null) {
         await runOnScrcpySession(keyResult.session, i, "key", (session) =>
           session.key(action.key),
@@ -1032,11 +1129,25 @@ export async function runUiActions(
 
     let finalSnapshot: UiSnapshot | undefined;
     if (options.thenSnapshot === true) {
-      finalSnapshot = await captureUiSnapshotInQueue(
+      const finalCapture = await captureUiSnapshotWithContextInQueue(
         transport,
         device.serial,
         snapshotOpts as CaptureUiSnapshotOptions,
       );
+      finalSnapshot = finalCapture.snapshot;
+      if (
+        options.snapshotCache !== undefined &&
+        !finalCapture.contextChangedDuringCapture &&
+        accessOptions.mode === "strict" &&
+        finalCapture.windowContext !== undefined
+      ) {
+        options.snapshotCache.set(device.serial, {
+          snapshot: finalCapture.snapshot,
+          windowContext: finalCapture.windowContext,
+          maxNodes: resolvedMaxNodes,
+          guardMode: accessOptions.mode,
+        });
+      }
     }
 
     const result: {

@@ -14,6 +14,7 @@ import {
   checkUiAccess,
   isForceStrictEnabled,
   isProtectedPackage,
+  isSamePackageUiTransitionAllowed,
   isSensitivePackage,
   loadOemProtectedPolicy,
   loadSensitiveAppsPolicy,
@@ -1951,5 +1952,440 @@ describe("UiWindowContext and IME detection", () => {
     });
     expect(keyguardRes.allowed).toBe(false);
     expect(keyguardRes.reason).toBe("KEYGUARD_ACTIVE");
+  });
+
+  it("runs dumpsys activity and window concurrently in checkUiAccess with deterministic error priority", async () => {
+    let inFlight = 0;
+    let peakConcurrency = 0;
+    let releaseActivities: (() => void) | undefined;
+    let releaseWindows: (() => void) | undefined;
+
+    const activitiesStarted = new Promise<void>((resolve) => {
+      releaseActivities = resolve;
+    });
+    const windowsStarted = new Promise<void>((resolve) => {
+      releaseWindows = resolve;
+    });
+
+    const concurrentTransport: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "DEV-1", state: "device" as const }]),
+      getDeviceProps: vi.fn(async () => ({})),
+      enqueue: vi.fn(async (_serial, task) => task()),
+      shell: vi.fn(async (_serial, command) => {
+        const cmd = Array.isArray(command) ? command.join(" ") : command;
+        inFlight += 1;
+        peakConcurrency = Math.max(peakConcurrency, inFlight);
+        try {
+          if (cmd.includes("activities")) {
+            releaseActivities?.();
+            await windowsStarted;
+            return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+          }
+          releaseWindows?.();
+          await activitiesStarted;
+          return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+        } finally {
+          inFlight -= 1;
+        }
+      }),
+    };
+
+    const okRes = await checkUiAccess(concurrentTransport, "DEV-1", { mode: "strict" });
+    expect(okRes.allowed).toBe(true);
+    expect(peakConcurrency).toBe(2);
+
+    // Deterministic error priority: even if windows rejects first, activities error is reported first.
+    const dualRejectTransport: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "DEV-1", state: "device" as const }]),
+      getDeviceProps: vi.fn(async () => ({})),
+      enqueue: vi.fn(async (_serial, task) => task()),
+      shell: vi.fn(async (_serial, command) => {
+        const cmd = Array.isArray(command) ? command.join(" ") : command;
+        if (cmd.includes("activities")) {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          throw new Error("activities-failed-second");
+        }
+        throw new Error("windows-failed-first");
+      }),
+    };
+
+    const priorityRes = await checkUiAccess(dualRejectTransport, "DEV-1", { mode: "strict" });
+    expect(priorityRes.allowed).toBe(false);
+    expect(priorityRes.reason).toBe("DUMP_PARSE_FAILED");
+    expect(priorityRes.message).toContain("activities-failed-second");
+
+    // Windows-only failure still fails closed cleanly.
+    const windowsFailTransport = makeMockTransport((cmd) => {
+      if (cmd.includes("windows")) {
+        throw new Error("windows-socket-reset");
+      }
+      return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+    });
+    const winFailRes = await checkUiAccess(windowsFailTransport.transport, "DEV-1", {
+      mode: "strict",
+    });
+    expect(winFailRes.allowed).toBe(false);
+    expect(winFailRes.reason).toBe("DUMP_PARSE_FAILED");
+    expect(winFailRes.message).toContain("windows-socket-reset");
+
+    // If activities returns truncated output while windows rejects, activities validation error takes priority.
+    const activitiesTruncatedWindowsReject = makeMockTransport((cmd) => {
+      if (cmd.includes("activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: true };
+      }
+      throw new Error("windows-rejected-concurrently");
+    });
+    const truncPriorityRes = await checkUiAccess(
+      activitiesTruncatedWindowsReject.transport,
+      "DEV-1",
+      { mode: "strict" },
+    );
+    expect(truncPriorityRes.allowed).toBe(false);
+    expect(truncPriorityRes.reason).toBe("DUMP_PARSE_FAILED");
+    expect(truncPriorityRes.message).toContain("dumpsys activity activities");
+  });
+
+  it("validates isSamePackageUiTransitionAllowed for same-package popups/activities/IME vs cross-package hijacks and rotation", () => {
+    const baseActs = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_0",
+      "  mResumedActivity: ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  KeyguardController:",
+      "    mKeyguardShowing=false",
+      "    mAodShowing=false",
+    ].join("\n"));
+
+    const baseWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{111 u0 StatusBar}:",
+      "    package=com.android.systemui",
+      "    mAttrs={(0,0)(fillx96) ty=STATUS_BAR fl=81840048}",
+      "    isVisible=true",
+      "  Window #1 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mCurrentFocus=Window{222 u0 com.example.food/.HomeActivity}",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    const baseCtx = buildUiWindowContext(baseActs, baseWins);
+
+    // 1. Same-package PopupWindow + focused PopupWindow + IME (numeric ty=2011) + SystemUI NavigationBar -> ALLOWED
+    const sameAppPopupWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{333 u0 InputMethod}:",
+      "    package=com.google.android.inputmethod.latin",
+      "    mAttrs={(0,0)(fillxwrap) ty=2011 fl=800108}",
+      "    isVisible=true",
+      "  Window #1 Window{444 u0 NavigationBar0}:",
+      "    package=com.android.systemui",
+      "    mAttrs={(0,0)(fillx153) ty=NAVIGATION_BAR fl=40028}",
+      "    isVisible=true",
+      "  Window #2 Window{888 u0 PopupWindow:a1b2c3}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(wrapxwrap) ty=APPLICATION_SUB_PANEL fl=1820008}",
+      "    isVisible=true",
+      "  Window #3 Window{111 u0 StatusBar}:",
+      "    package=com.android.systemui",
+      "    mAttrs={(0,0)(fillx96) ty=STATUS_BAR fl=81840048}",
+      "    isVisible=true",
+      "  Window #4 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mCurrentFocus=Window{888 u0 PopupWindow:a1b2c3}",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    const sameAppPopupCtx = buildUiWindowContext(baseActs, sameAppPopupWins);
+    expect(areUiWindowContextsEquivalent(baseCtx, sameAppPopupCtx)).toBe(false);
+    expect(isSamePackageUiTransitionAllowed(baseCtx, sameAppPopupCtx)).toBe(true);
+
+    // 2. Same-package SearchActivity transition -> ALLOWED
+    const sameAppSearchActs = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_0",
+      "  mResumedActivity: ActivityRecord{def u0 com.example.food/.SearchActivity t10}",
+      "  KeyguardController:",
+      "    mKeyguardShowing=false",
+      "    mAodShowing=false",
+    ].join("\n"));
+    const sameAppSearchWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{111 u0 StatusBar}:",
+      "    package=com.android.systemui",
+      "    mAttrs={(0,0)(fillx96) ty=STATUS_BAR fl=81840048}",
+      "    isVisible=true",
+      "  Window #1 Window{666 u0 com.example.food/com.example.food.SearchActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mCurrentFocus=Window{666 u0 com.example.food/.SearchActivity}",
+      "  mFocusedApp=ActivityRecord{def u0 com.example.food/.SearchActivity t10}",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    expect(
+      isSamePackageUiTransitionAllowed(baseCtx, buildUiWindowContext(sameAppSearchActs, sameAppSearchWins)),
+    ).toBe(true);
+
+    // 3. Rotation change -> BLOCKED in both strict and same-package checks
+    const rotatedWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{111 u0 StatusBar}:",
+      "    package=com.android.systemui",
+      "    mAttrs={(0,0)(fillx96) ty=STATUS_BAR fl=81840048}",
+      "    isVisible=true",
+      "  Window #1 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mCurrentFocus=Window{222 u0 com.example.food/.HomeActivity}",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  mCurrentRotation=ROTATION_90",
+    ].join("\n"));
+    const rotatedCtx = buildUiWindowContext(baseActs, rotatedWins);
+    expect(areUiWindowContextsEquivalent(baseCtx, rotatedCtx)).toBe(false);
+    expect(isSamePackageUiTransitionAllowed(baseCtx, rotatedCtx)).toBe(false);
+
+    // 4. Cross-package permission dialog, spoofed NavigationBar, non-bar SystemUI modal, missing/ambiguous resumedPackage, null focus -> ALL BLOCKED
+    const permissionActs = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_0",
+      "  mResumedActivity: ActivityRecord{prm u0 com.android.permissioncontroller/.GrantPermissionsActivity t11}",
+      "  KeyguardController:",
+      "    mKeyguardShowing=false",
+      "    mAodShowing=false",
+    ].join("\n"));
+    const permissionWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{900 u0 com.android.permissioncontroller/.GrantPermissionsActivity}:",
+      "    package=com.android.permissioncontroller",
+      "    mAttrs={(0,0)(wrapxwrap) ty=BASE_APPLICATION fl=1820002}",
+      "    isVisible=true",
+      "  mCurrentFocus=Window{900 u0 com.android.permissioncontroller/.GrantPermissionsActivity}",
+      "  mFocusedApp=ActivityRecord{prm u0 com.android.permissioncontroller/.GrantPermissionsActivity t11}",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    expect(
+      isSamePackageUiTransitionAllowed(baseCtx, buildUiWindowContext(permissionActs, permissionWins)),
+    ).toBe(false);
+
+    const spoofedNavBarWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{777 u0 NavigationBar0}:",
+      "    package=com.evil.overlay",
+      "    mAttrs={(0,0)(fillx153) ty=NAVIGATION_BAR fl=40028}",
+      "    isVisible=true",
+      "  Window #1 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mCurrentFocus=Window{222 u0 com.example.food/.HomeActivity}",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    expect(
+      isSamePackageUiTransitionAllowed(baseCtx, buildUiWindowContext(baseActs, spoofedNavBarWins)),
+    ).toBe(false);
+
+    const systemModalWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{778 u0 SystemModal}:",
+      "    package=com.android.systemui",
+      "    mAttrs={(0,0)(wrapxwrap) ty=SYSTEM_DIALOG fl=40028}",
+      "    isVisible=true",
+      "  Window #1 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mCurrentFocus=Window{222 u0 com.example.food/.HomeActivity}",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    expect(
+      isSamePackageUiTransitionAllowed(baseCtx, buildUiWindowContext(baseActs, systemModalWins)),
+    ).toBe(false);
+
+    const missingResumedActs = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_0",
+      "  * Hist #0: ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "    mVisible=true",
+      "  KeyguardController:",
+      "    mKeyguardShowing=false",
+      "    mAodShowing=false",
+    ].join("\n"));
+    expect(
+      isSamePackageUiTransitionAllowed(baseCtx, buildUiWindowContext(missingResumedActs, baseWins)),
+    ).toBe(false);
+
+    const ambiguousResumedActs = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_0",
+      "  mResumedActivity: ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  topResumedActivity=ActivityRecord{xyz u0 com.other.app/.MainActivity t11}",
+      "  KeyguardController:",
+      "    mKeyguardShowing=false",
+      "    mAodShowing=false",
+    ].join("\n"));
+    expect(
+      isSamePackageUiTransitionAllowed(baseCtx, buildUiWindowContext(ambiguousResumedActs, baseWins)),
+    ).toBe(false);
+
+    const nullFocusWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mCurrentFocus=null",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    expect(
+      isSamePackageUiTransitionAllowed(baseCtx, buildUiWindowContext(baseActs, nullFocusWins)),
+    ).toBe(false);
+
+    // 5. Strict equivalence catches resumedPackages change among already-visible activities
+    const splitVisA = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_0",
+      "  mResumedActivity: ActivityRecord{a1 u0 com.example.food/.HomeActivity t10}",
+      "  * Hist #0: ActivityRecord{a1 u0 com.example.food/.HomeActivity t10}",
+      "    mVisible=true state=RESUMED",
+      "  * Hist #1: ActivityRecord{b1 u0 com.example.other/.OverlayActivity t11}",
+      "    mVisible=true",
+      "  KeyguardController:",
+      "    mKeyguardShowing=false",
+      "    mAodShowing=false",
+    ].join("\n"));
+    const splitVisB = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_0",
+      "  mResumedActivity: ActivityRecord{b1 u0 com.example.other/.OverlayActivity t11}",
+      "  * Hist #0: ActivityRecord{a1 u0 com.example.food/.HomeActivity t10}",
+      "    mVisible=true",
+      "  * Hist #1: ActivityRecord{b1 u0 com.example.other/.OverlayActivity t11}",
+      "    mVisible=true state=RESUMED",
+      "  KeyguardController:",
+      "    mKeyguardShowing=false",
+      "    mAodShowing=false",
+    ].join("\n"));
+    expect(
+      areUiWindowContextsEquivalent(
+        buildUiWindowContext(splitVisA, baseWins),
+        buildUiWindowContext(splitVisB, baseWins),
+      ),
+    ).toBe(false);
+
+    // 6. Symmetrical base focus validation: foreign or unknown base focus is rejected even if current focus returns to allowedPkg
+    const foreignBaseFocusWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{701 u0 com.other.app/com.other.app.Dialog}:",
+      "    package=com.other.app",
+      "    mAttrs={(0,0)(wrapxwrap) ty=APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  Window #1 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mCurrentFocus=Window{701 u0 com.other.app/com.other.app.Dialog}",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    expect(
+      isSamePackageUiTransitionAllowed(
+        buildUiWindowContext(baseActs, foreignBaseFocusWins),
+        sameAppPopupCtx,
+      ),
+    ).toBe(false);
+
+    // 7. Missing explicit package= cannot spoof same-app window, focus owner, or SystemUI bar via title alone
+    const titleSpoofSameAppWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{889 u0 com.example.food/com.example.food.FakeOverlay}:",
+      "    mAttrs={(0,0)(wrapxwrap) ty=APPLICATION_OVERLAY fl=81810100}",
+      "    isVisible=true",
+      "  Window #1 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mCurrentFocus=Window{222 u0 com.example.food/.HomeActivity}",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    expect(
+      isSamePackageUiTransitionAllowed(baseCtx, buildUiWindowContext(baseActs, titleSpoofSameAppWins)),
+    ).toBe(false);
+
+    const titleSpoofSystemBarWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{890 u0 com.android.systemui/StatusBar}:",
+      "    mAttrs={(0,0)(fillx96) ty=STATUS_BAR fl=81840048}",
+      "    isVisible=true",
+      "  Window #1 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mCurrentFocus=Window{222 u0 com.example.food/.HomeActivity}",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    expect(
+      titleSpoofSystemBarWins.windows.find((w) => w.windowToken === "890")?.isSystemBar,
+    ).toBe(false);
+    expect(
+      isSamePackageUiTransitionAllowed(
+        baseCtx,
+        buildUiWindowContext(baseActs, titleSpoofSystemBarWins),
+      ),
+    ).toBe(false);
+
+    // 8. Multi-display rotation swap (Display #0=0, Display #1=1 -> Display #0=1, Display #1=0) is caught!
+    const multiDisplayA = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_0",
+      "  mResumedActivity: ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "Display #1: mCurrentRotation=ROTATION_90",
+      "  KeyguardController:",
+      "    mKeyguardShowing=false",
+      "    mAodShowing=false",
+    ].join("\n"));
+    const multiDisplayB = parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "Display #0: mCurrentRotation=ROTATION_90",
+      "  mResumedActivity: ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "Display #1: mCurrentRotation=ROTATION_0",
+      "  KeyguardController:",
+      "    mKeyguardShowing=false",
+      "    mAodShowing=false",
+    ].join("\n"));
+    const multiCtxA = buildUiWindowContext(multiDisplayA, baseWins);
+    const multiCtxB = buildUiWindowContext(multiDisplayB, baseWins);
+    expect(areUiWindowContextsEquivalent(multiCtxA, multiCtxB)).toBe(false);
+    expect(areUiWindowContextsEquivalent(multiCtxA, multiCtxA)).toBe(false);
+    expect(isSamePackageUiTransitionAllowed(multiCtxA, multiCtxB)).toBe(false);
+    expect(isSamePackageUiTransitionAllowed(multiCtxA, multiCtxA)).toBe(false);
+
+    // 9. SystemUI window changing from STATUS_BAR (isSystemBar=true) to SYSTEM_DIALOG (isSystemBar=false)
+    // while keeping the exact same token/title/package is rejected by BOTH strict and same-package checks
+    const mutatedStatusBarWins = parseWindowsDump([
+      "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+      "  Window #0 Window{111 u0 StatusBar}:",
+      "    package=com.android.systemui",
+      "    mAttrs={(0,0)(fillxfill) ty=SYSTEM_DIALOG fl=81840048}",
+      "    isVisible=true",
+      "  Window #1 Window{222 u0 com.example.food/com.example.food.HomeActivity}:",
+      "    package=com.example.food",
+      "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100}",
+      "    isVisible=true",
+      "  mCurrentFocus=Window{222 u0 com.example.food/.HomeActivity}",
+      "  mFocusedApp=ActivityRecord{abc u0 com.example.food/.HomeActivity t10}",
+      "  mCurrentRotation=ROTATION_0",
+    ].join("\n"));
+    const mutatedStatusBarCtx = buildUiWindowContext(baseActs, mutatedStatusBarWins);
+    expect(areUiWindowContextsEquivalent(baseCtx, mutatedStatusBarCtx)).toBe(false);
+    expect(isSamePackageUiTransitionAllowed(baseCtx, mutatedStatusBarCtx)).toBe(false);
   });
 });

@@ -27,6 +27,7 @@ export interface InstalledAppInfo {
 
 export interface ListAppsOptions {
   readonly filter?: AppListFilter;
+  readonly query?: string;
   readonly userId?: number;
   readonly timeoutMs?: number;
 }
@@ -34,8 +35,17 @@ export interface ListAppsOptions {
 export interface ListAppsResult {
   readonly serial: string;
   readonly filter: AppListFilter;
+  readonly query?: string;
   readonly count: number;
   readonly apps: readonly InstalledAppInfo[];
+}
+
+export interface CompactListAppsResult {
+  readonly serial: string;
+  readonly filter: AppListFilter;
+  readonly query?: string;
+  readonly count: number;
+  readonly packages: readonly string[];
 }
 
 export interface InstallAppResult {
@@ -99,6 +109,47 @@ function firstLine(text: string): string {
 
 function buildShellOptions(timeoutMs: number | undefined): ShellExecOptions | undefined {
   return timeoutMs !== undefined ? { timeoutMs } : undefined;
+}
+
+function normalizeAppQuery(query: string | undefined): string | undefined {
+  if (query === undefined) {
+    return undefined;
+  }
+  if (query.includes("\0")) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: "App list query cannot contain NUL bytes.",
+      retryable: false,
+    });
+  }
+  const trimmed = query.trim();
+  if (trimmed.length === 0) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: "App list query must be a non-empty string.",
+      retryable: false,
+    });
+  }
+  return trimmed;
+}
+
+export function formatCompactAppsList(result: ListAppsResult): CompactListAppsResult {
+  const compact: {
+    serial: string;
+    filter: AppListFilter;
+    query?: string;
+    count: number;
+    packages: readonly string[];
+  } = {
+    serial: result.serial,
+    filter: result.filter,
+    count: result.count,
+    packages: result.apps.map((app) => app.packageName),
+  };
+  if (result.query !== undefined) {
+    compact.query = result.query;
+  }
+  return compact;
 }
 
 export function isSystemApkPath(codePath: string | null): boolean {
@@ -267,6 +318,8 @@ export async function listAppsForSerial(
     });
   }
 
+  const query = normalizeAppQuery(options.query);
+
   const argv: string[] = ["pm", "list", "packages", "-f"];
   if (filter === "user") {
     argv.push("-3");
@@ -284,8 +337,8 @@ export async function listAppsForSerial(
   );
   assertShellSucceeded(res, "ADB_COMMAND_FAILED", "Listing installed packages");
 
-  const apps = parsePmListPackagesOutput(res.stdout);
-  if (res.stdout.trim().length > 0 && apps.length === 0) {
+  const allApps = parsePmListPackagesOutput(res.stdout);
+  if (res.stdout.trim().length > 0 && allApps.length === 0) {
     throw new PalmoError({
       code: "ADB_COMMAND_FAILED",
       message: `Unexpected output while listing installed packages: ${firstLine(res.stdout)}`,
@@ -293,12 +346,27 @@ export async function listAppsForSerial(
     });
   }
 
-  return {
+  const apps =
+    query !== undefined
+      ? allApps.filter((app) => app.packageName.toLowerCase().includes(query.toLowerCase()))
+      : allApps;
+
+  const result: {
+    serial: string;
+    filter: AppListFilter;
+    query?: string;
+    count: number;
+    apps: readonly InstalledAppInfo[];
+  } = {
     serial,
     filter,
     count: apps.length,
     apps,
   };
+  if (query !== undefined) {
+    result.query = query;
+  }
+  return result;
 }
 
 export async function listApps(
@@ -325,6 +393,8 @@ export async function listApps(
       retryable: false,
     });
   }
+
+  normalizeAppQuery(options.query);
 
   const device = await resolveDevice(transport, serial);
   return listAppsForSerial(transport, device.serial, options);
