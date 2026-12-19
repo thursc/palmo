@@ -54,6 +54,7 @@ import {
 } from "../core/profiles/profiles.js";
 import {
   analyzeStorage,
+  formatBoundedStorageAnalyzeResult,
   listStorage,
   MAX_STORAGE_LIST_LIMIT,
   MAX_STORAGE_TRASH_PATHS,
@@ -285,6 +286,12 @@ const StorageManageInputSchema = z
       .optional()
       .describe(
         'Minimum file size in MB for largestFiles when action="analyze" (default: 10).',
+      ),
+    includeAndroid: z
+      .boolean()
+      .optional()
+      .describe(
+        'Include /sdcard/Android/data and /sdcard/Android/obb when action="analyze" (default: false; slower over Android FUSE).',
       ),
   })
   .strict();
@@ -1098,6 +1105,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
             path?: string;
             limit?: number;
             minSizeMb?: number;
+            includeAndroid?: boolean;
           } = {};
           if (args.device !== undefined) {
             analyzeOpts.serial = args.device;
@@ -1111,11 +1119,14 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
           if (args.minSizeMb !== undefined) {
             analyzeOpts.minSizeMb = args.minSizeMb;
           }
+          if (args.includeAndroid !== undefined) {
+            analyzeOpts.includeAndroid = args.includeAndroid;
+          }
           const result = await analyzeStorage(
             getTransport(),
             analyzeOpts as AnalyzeStorageOptions,
           );
-          return formatJsonResult(result);
+          return formatJsonResult(formatBoundedStorageAnalyzeResult(result));
         }
         case "list": {
           assertDisallowedFields('storage_manage action="list"', {
@@ -1125,6 +1136,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
             dryRun: args.dryRun,
             guardMode: args.guardMode,
             minSizeMb: args.minSizeMb,
+            includeAndroid: args.includeAndroid,
           });
           const listOpts: {
             serial?: string;
@@ -1153,6 +1165,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
             to: args.to,
             limit: args.limit,
             minSizeMb: args.minSizeMb,
+            includeAndroid: args.includeAndroid,
           });
           if (args.paths === undefined) {
             throw new PalmoError({
@@ -1202,6 +1215,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
             paths: args.paths,
             limit: args.limit,
             minSizeMb: args.minSizeMb,
+            includeAndroid: args.includeAndroid,
           });
           if (args.from === undefined || args.to === undefined) {
             throw new PalmoError({

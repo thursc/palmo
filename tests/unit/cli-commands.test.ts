@@ -1670,10 +1670,45 @@ describe("CLI storage subcommands", () => {
         }
         if (
           cmd ===
-          "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '-exec' 'du' '-k' '-s' '--' '{}' '+'"
+          "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '!' '-name' 'Android' '-exec' 'du' '-k' '-s' '--' '{}' '+'"
         ) {
           return {
             stdout: "20480\t/sdcard/Download\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (
+          cmd ===
+          "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '-exec' 'du' '-k' '-s' '--' '{}' '+'"
+        ) {
+          return {
+            stdout: "20480\t/sdcard/Download\n5120\t/sdcard/Android\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd === "'dumpsys' 'diskstats'") {
+          return {
+            stdout: "App Size: 104857600\nDownloads Size: 20971520\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.includes("'content' 'query'") && cmd.includes("'_size:_data'")) {
+          return {
+            stdout: "Row: 0 _size=20971520, _data=/storage/emulated/0/Download/old.apk\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.includes("'content' 'query'") && cmd.includes("'-F' '_size='")) {
+          return {
+            stdout: "0 0\n",
             stderr: "",
             exitCode: 0,
             truncated: false,
@@ -1718,14 +1753,47 @@ describe("CLI storage subcommands", () => {
     );
     expect(analyzeRes.exitCode).toBe(0);
     expect(shellCommands).toContain(
-      "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '-exec' 'du' '-k' '-s' '--' '{}' '+'",
+      "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '!' '-name' 'Android' '-exec' 'du' '-k' '-s' '--' '{}' '+'",
     );
     expect(shellCommands.some((c) => c.includes("'-d' '1'"))).toBe(false);
     expect(JSON.parse(analyzeRes.stdout)).toMatchObject({
       serial: "PIX-STO",
       path: "/sdcard",
+      excludedPaths: ["/sdcard/Android/data", "/sdcard/Android/obb"],
+      storageSummary: {
+        appSizeMb: 100,
+        downloadsSizeMb: 20,
+      },
       topDirectories: [{ path: "/sdcard/Download", sizeMb: 20 }],
       largestFiles: [{ path: "/sdcard/Download/old.apk", sizeMb: 20 }],
+    });
+
+    // Human-readable text output includes Excluded and Diskstats summary
+    const analyzeTextRes = await runCli(
+      ["storage", "analyze", "-d", "PIX-STO", "--path", "/sdcard"],
+      { createTransport: () => transport, dataDir, env: {} },
+    );
+    expect(analyzeTextRes.exitCode).toBe(0);
+    expect(analyzeTextRes.stdout).toContain("Excluded:  /sdcard/Android/data, /sdcard/Android/obb");
+    expect(analyzeTextRes.stdout).toContain("Diskstats: apps=100 MB, downloads=20 MB");
+
+    // --include-android runs full directory scan with excludedPaths: []
+    const analyzeAndroidRes = await runCli(
+      ["storage", "analyze", "-d", "PIX-STO", "--path", "/sdcard", "--include-android", "--json"],
+      { createTransport: () => transport, dataDir, env: {} },
+    );
+    expect(analyzeAndroidRes.exitCode).toBe(0);
+    expect(shellCommands).toContain(
+      "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '-exec' 'du' '-k' '-s' '--' '{}' '+'",
+    );
+    expect(JSON.parse(analyzeAndroidRes.stdout)).toMatchObject({
+      serial: "PIX-STO",
+      path: "/sdcard",
+      excludedPaths: [],
+      topDirectories: [
+        { path: "/sdcard/Download", sizeMb: 20 },
+        { path: "/sdcard/Android", sizeMb: 5 },
+      ],
     });
 
     const listRes = await runCli(
@@ -1803,6 +1871,9 @@ describe("CLI storage subcommands", () => {
       ["storage", "analyze", "/sdcard/Download", "--json"],
       ["storage", "list", "/sdcard/Download", "--json"],
       ["storage", "list", "--min-size-mb", "5", "--json"],
+      ["storage", "list", "--include-android", "--json"],
+      ["storage", "trash", "/sdcard/a", "--include-android", "--json"],
+      ["storage", "move", "/sdcard/a", "/sdcard/b", "--include-android", "--json"],
       ["storage", "analyze", "--apply", "--json"],
       ["storage", "analyze", "--mode", "open", "--json"],
       ["storage", "trash", "--json"],
@@ -1814,6 +1885,7 @@ describe("CLI storage subcommands", () => {
       ["storage", "list", "--limit", "201", "--json"],
       ["storage", "analyze", "--min-size-mb=-1", "--json"],
       ["devices", "--path", "/sdcard", "--json"],
+      ["devices", "--include-android", "--json"],
     ];
 
     for (const args of invalidArgs) {
@@ -1827,6 +1899,7 @@ describe("CLI storage subcommands", () => {
     const helpRes = await runCli(["--help"], { createTransport });
     expect(helpRes.exitCode).toBe(0);
     expect(helpRes.stdout).toContain("storage <subcommand>");
+    expect(helpRes.stdout).toContain("--include-android");
     expect(helpRes.stdout).toContain("10 tools");
 
     expect(createTransport).not.toHaveBeenCalled();

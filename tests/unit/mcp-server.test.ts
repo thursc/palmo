@@ -381,10 +381,38 @@ function createMockTransport(options?: {
         };
       }
       if (
-        /^find -H \S+ -mindepth 1 -maxdepth 1 -type d -exec du -k -s -- \{\} \+$/.test(cmd)
+        /^find -H \S+ -mindepth 1 -maxdepth 1 -type d(?: ! -name Android)? -exec du -k -s -- \{\} \+$/.test(
+          cmd,
+        )
       ) {
         return {
-          stdout: "15360\t/sdcard/Download\n",
+          stdout: cmd.includes("! -name Android")
+            ? "15360\t/sdcard/Download\n"
+            : "15360\t/sdcard/Download\n4096\t/sdcard/Android\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd === "dumpsys diskstats") {
+        return {
+          stdout: "App Size: 104857600\nDownloads Size: 15728640\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("content query") && cmd.includes("_size:_data")) {
+        return {
+          stdout: "Row: 0 _size=15728640, _data=/storage/emulated/0/Download/stale.apk\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("content query") && cmd.includes("-F _size=")) {
+        return {
+          stdout: "0 0\n",
           stderr: "",
           exitCode: 0,
           truncated: false,
@@ -1744,16 +1772,42 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       });
       expect(analyzeRes.isError).not.toBe(true);
       expect(state.shellCommands).toContain(
-        "find -H /sdcard -mindepth 1 -maxdepth 1 -type d -exec du -k -s -- {} +",
+        "find -H /sdcard -mindepth 1 -maxdepth 1 -type d ! -name Android -exec du -k -s -- {} +",
       );
       expect(state.shellCommands.some((c) => c.startsWith("du -k -H -d 1"))).toBe(false);
       expect(getSingleTextJson(analyzeRes)).toMatchObject({
         serial: "EMU-001",
         path: "/sdcard",
+        excludedPaths: ["/sdcard/Android/data", "/sdcard/Android/obb"],
+        storageSummary: { appSizeMb: 100, downloadsSizeMb: 15 },
         topDirectories: [{ path: "/sdcard/Download", sizeMb: 15 }],
         largestFiles: [{ path: "/sdcard/Download/stale.apk", sizeMb: 15 }],
       });
       expect(snapshotCache.get("EMU-001")).toBeDefined();
+
+      const analyzeAndroidRes = await client.callTool({
+        name: "storage_manage",
+        arguments: {
+          action: "analyze",
+          path: "/sdcard",
+          limit: 10,
+          minSizeMb: 10,
+          includeAndroid: true,
+        },
+      });
+      expect(analyzeAndroidRes.isError).not.toBe(true);
+      expect(state.shellCommands).toContain(
+        "find -H /sdcard -mindepth 1 -maxdepth 1 -type d -exec du -k -s -- {} +",
+      );
+      expect(getSingleTextJson(analyzeAndroidRes)).toMatchObject({
+        serial: "EMU-001",
+        path: "/sdcard",
+        excludedPaths: [],
+        topDirectories: [
+          { path: "/sdcard/Download", sizeMb: 15 },
+          { path: "/sdcard/Android", sizeMb: 4 },
+        ],
+      });
 
       const listRes = await client.callTool({
         name: "storage_manage",
@@ -1868,6 +1922,26 @@ describe("Palmo MCP server (stdio tools contract)", () => {
         error: { code: "INVALID_ARGUMENTS", retryable: false },
       });
 
+      for (const badIncludeAndroidArgs of [
+        { action: "list", includeAndroid: true },
+        { action: "trash", paths: ["/sdcard/Download/stale.apk"], includeAndroid: true },
+        {
+          action: "move",
+          from: "/sdcard/Download/stale.apk",
+          to: "/sdcard/Documents/stale.apk",
+          includeAndroid: true,
+        },
+      ]) {
+        const res = await client.callTool({
+          name: "storage_manage",
+          arguments: badIncludeAndroidArgs,
+        });
+        expect(res.isError).toBe(true);
+        expect(getSingleTextJson(res)).toMatchObject({
+          error: { code: "INVALID_ARGUMENTS", retryable: false },
+        });
+      }
+
       const missingTrashPaths = await client.callTool({
         name: "storage_manage",
         arguments: { action: "trash" },
@@ -1885,6 +1959,72 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       expect(getSingleTextJson(missingMoveTo)).toMatchObject({
         error: { code: "INVALID_ARGUMENTS", retryable: false },
       });
+    } finally {
+      await close();
+    }
+  });
+
+  it("caps MCP storage_manage analyze response strictly within 8 KB UTF-8 when long paths would overflow", async () => {
+    const longName = `diretorio_ação_café_${"a".repeat(130)}`;
+    const duLines = Array.from({ length: 20 }, (_, i) => {
+      const idx = String(i + 1).padStart(2, "0");
+      return `${(20 + i) * 1024}\t/sdcard/${longName}_${idx}`;
+    }).join("\n");
+    const mediaStoreRows = Array.from({ length: 20 }, (_, i) => {
+      const idx = String(i + 1).padStart(2, "0");
+      return `Row: ${i} _size=${(40 + i) * 1024 * 1024}, _data=/storage/emulated/0/${longName}_${idx}/clip_${idx}.mp4`;
+    }).join("\n");
+    const apkLines = Array.from({ length: 20 }, (_, i) => {
+      const idx = String(i + 1).padStart(2, "0");
+      return `${(5 + i) * 1024 * 1024} /sdcard/Download/${longName}_pkg_${idx}.apk`;
+    }).join("\n");
+
+    const { transport: baseTransport } = createMockTransport();
+    const longPathTransport: AdbTransport = {
+      ...baseTransport,
+      shell: vi.fn(async (serial, command, options) => {
+        const rawCmd = Array.isArray(command) ? command.join(" ") : command;
+        const cmd = rawCmd.replaceAll("'", "");
+        if (cmd.includes("-mindepth 1 -maxdepth 1 -type d") && cmd.includes("du -k -s")) {
+          return { stdout: `${duLines}\n`, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("content query") && cmd.includes("_size:_data")) {
+          return { stdout: `${mediaStoreRows}\n`, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("*.apk")) {
+          return { stdout: `${apkLines}\n`, stderr: "", exitCode: 0, truncated: false };
+        }
+        return baseTransport.shell(serial, command, options);
+      }),
+    };
+
+    const { client, close } = await connectTestClient({
+      transport: longPathTransport,
+      env: {},
+    });
+
+    try {
+      const res = await client.callTool({
+        name: "storage_manage",
+        arguments: { action: "analyze", path: "/sdcard", limit: 20, minSizeMb: 10 },
+      });
+      expect(res.isError).not.toBe(true);
+      const blocks = res.content as ReadonlyArray<{ type: string; text?: string }>;
+      const rawText = blocks[0]?.text ?? "";
+      expect(Buffer.byteLength(rawText, "utf8")).toBeLessThanOrEqual(8192);
+      const parsed = JSON.parse(rawText) as {
+        truncated?: boolean;
+        omittedCounts?: { topDirectories: number; largestFiles: number; staleApks: number };
+        storageSummary: unknown;
+      };
+      expect(parsed.truncated).toBe(true);
+      expect(parsed.omittedCounts).toBeDefined();
+      expect(
+        (parsed.omittedCounts?.topDirectories ?? 0) +
+          (parsed.omittedCounts?.largestFiles ?? 0) +
+          (parsed.omittedCounts?.staleApks ?? 0),
+      ).toBeGreaterThan(0);
+      expect(parsed.storageSummary).toMatchObject({ appSizeMb: 100 });
     } finally {
       await close();
     }

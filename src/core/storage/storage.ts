@@ -41,9 +41,15 @@ export {
 };
 
 export const STORAGE_DOWNLOAD_ROOT = "/sdcard/Download";
+export const STORAGE_ANDROID_ROOT = "/sdcard/Android";
+export const STORAGE_ANDROID_DATA_ROOT = "/sdcard/Android/data";
+export const STORAGE_ANDROID_OBB_ROOT = "/sdcard/Android/obb";
+export const STORAGE_ANDROID_MEDIA_ROOT = "/sdcard/Android/media";
 export const MAX_STORAGE_LIST_LIMIT = 200;
 export const DEFAULT_ANALYZE_LIMIT = 20;
 export const DEFAULT_ANALYZE_MIN_SIZE_MB = 10;
+export const DEFAULT_STORAGE_ANALYZE_TIMEOUT_MS = 60_000;
+export const DEFAULT_MCP_STORAGE_ANALYZE_MAX_BYTES = 8_192;
 export const DEFAULT_LIST_LIMIT = 50;
 export const MAX_STORAGE_TRASH_PATHS = 100;
 
@@ -79,11 +85,23 @@ export interface StorageCleanupCandidates {
   readonly trashSizeMb: number;
 }
 
+export interface StorageDiskstatsSummary {
+  readonly appSizeMb: number | null;
+  readonly appDataSizeMb: number | null;
+  readonly appCacheSizeMb: number | null;
+  readonly photosSizeMb: number | null;
+  readonly videosSizeMb: number | null;
+  readonly audioSizeMb: number | null;
+  readonly downloadsSizeMb: number | null;
+  readonly otherSizeMb: number | null;
+}
+
 export interface AnalyzeStorageOptions {
   readonly serial?: string;
   readonly path?: string;
   readonly limit?: number;
   readonly minSizeMb?: number;
+  readonly includeAndroid?: boolean;
   readonly timeoutMs?: number;
 }
 
@@ -92,9 +110,22 @@ export interface StorageAnalyzeResult {
   readonly path: string;
   readonly limit: number;
   readonly minSizeMb: number;
+  readonly excludedPaths: readonly string[];
+  readonly storageSummary: StorageDiskstatsSummary | null;
   readonly topDirectories: readonly StorageDirectoryEntry[];
   readonly largestFiles: readonly StorageFileEntry[];
   readonly cleanupCandidates: StorageCleanupCandidates;
+}
+
+export interface StorageAnalyzeOmittedCounts {
+  readonly topDirectories: number;
+  readonly largestFiles: number;
+  readonly staleApks: number;
+}
+
+export interface BoundedStorageAnalyzeResult extends StorageAnalyzeResult {
+  readonly truncated?: boolean;
+  readonly omittedCounts?: StorageAnalyzeOmittedCounts;
 }
 
 export interface ListStorageOptions {
@@ -182,12 +213,76 @@ export interface MoveStorageResult {
 }
 
 const BYTES_PER_MIB = 1024 * 1024;
+const DEFAULT_DISKSTATS_TIMEOUT_MS = 10_000;
+const MEDIASTORE_PRIMARY_FILE_URI = "content://media/external_primary/file";
+const MEDIASTORE_LARGEST_FILES_MIN_CAP = 500;
+const MEDIASTORE_LARGEST_FILES_MAX_CAP = 2000;
+const MEDIASTORE_CONTENT_OK_SENTINEL = "__PALMO_CONTENT_OK__";
+const MEDIASTORE_CAPPED_SENTINEL = "__PALMO_MEDIASTORE_CAPPED__";
 const DU_LINE_RE = /^\s*(\d+)\s+(\/.+)$/;
 const STAT_SIZE_PATH_RE = /^\s*(\d+)\s+(\/.+)$/;
 const STAT_LIST_LINE_RE = /^([^|]+)\|(\d+)\|([^|]*)\|(\/.+)$/;
+const MEDIASTORE_NO_RESULT_RE = /^[ \t]*No result found\.?[ \t]*$/i;
+const MEDIASTORE_ROW_ANY_RE = /^Row:\s*\d+\s+_size=(\d+|NULL),\s*_data=(.*)$/;
+const MEDIASTORE_ROW_SIZED_RE = /^Row:\s*\d+\s+_size=(\d+),\s*_data=(.+)$/;
+const MEDIASTORE_SUMMARY_LINE_RE = /^\s*(\d+)\s+(\d+)\s*$/;
+const DISKSTATS_LINE_RE =
+  /^\s*(App Size|App Data Size|App Cache Size|Photos Size|Videos Size|Audio Size|Downloads Size|Other Size)\s*:\s*(\d+)\s*$/i;
+const DISKSTATS_FIELD_MAP: Readonly<Record<string, keyof StorageDiskstatsSummary>> = {
+  "app size": "appSizeMb",
+  "app data size": "appDataSizeMb",
+  "app cache size": "appCacheSizeMb",
+  "photos size": "photosSizeMb",
+  "videos size": "videosSizeMb",
+  "audio size": "audioSizeMb",
+  "downloads size": "downloadsSizeMb",
+  "other size": "otherSizeMb",
+};
 const PERMISSION_WARNING_RE = /permission denied|operation not permitted/i;
 const FATAL_SHELL_ERROR_RE =
   /not found|inaccessible or not found|no such file or directory|invalid option|unknown option|bad option|unrecognized option|syntax error|usage:/i;
+
+export const MEDIASTORE_ANDROID_MEDIA_SUM_AWK_PROGRAM = [
+  '{ sub(/\\r$/, "") }',
+  `$0 == "${MEDIASTORE_CONTENT_OK_SENTINEL}" { ok=1; next }`,
+  '/^Row:[ \\t]*[0-9]+[ \\t]+_size=[0-9]+[ \\t]*$/ { s+=$2; c++; rows=1; next }',
+  '/^Row:[ \\t]*[0-9]+[ \\t]+_size=NULL[ \\t]*$/ { rows=1; next }',
+  '/^No result found\\.?[ \\t]*$/ { empty=1; next }',
+  '/^[ \\t]*$/ { next }',
+  "{ bad=1; exit 2 }",
+  'END { if (!ok || bad || (!rows && !empty) || (rows && empty)) exit 2; printf "%.0f %.0f\\n", s+0, c+0 }',
+].join(" ");
+
+export const MEDIASTORE_LARGEST_FILES_AWK_PROGRAM = [
+  '{ sub(/\\r$/, "") }',
+  `$0 == "${MEDIASTORE_CONTENT_OK_SENTINEL}" { ok=1; next }`,
+  '/^No result found\\.?[ \\t]*$/ { empty=1; next }',
+  '/^Row:[ \\t]*[0-9]+[ \\t]+_size=([0-9]+|NULL),[ \\t]*_data=/ { if (n < cap) { print; n++ } else { capped=1; exit 0 } next }',
+  '/^[ \\t]*$/ { next }',
+  "{ bad=1; exit 2 }",
+  `END { if (bad || (empty && n > 0)) exit 2; if (capped) { print "${MEDIASTORE_CAPPED_SENTINEL}"; exit 0 } if (!ok || (n == 0 && !empty)) exit 2; if (empty && n == 0) print "No result found." }`,
+].join(" ");
+
+const MEDIASTORE_ANDROID_MEDIA_SUM_CMD = [
+  "(",
+  buildShellCommand([
+    "content",
+    "query",
+    "--uri",
+    MEDIASTORE_PRIMARY_FILE_URI,
+    "--projection",
+    "_size",
+    "--where",
+    "relative_path LIKE 'Android/media/%'",
+  ]),
+  "&&",
+  buildShellCommand(["echo", MEDIASTORE_CONTENT_OK_SENTINEL]),
+  ")",
+  "|",
+  buildShellCommand(["awk", "-F", "_size=", MEDIASTORE_ANDROID_MEDIA_SUM_AWK_PROGRAM]),
+].join(" ");
+
+const DUMPSYS_DISKSTATS_CMD = buildShellCommand(["dumpsys", "diskstats"]);
 
 function bytesToMb(bytes: number): number {
   return Math.round((bytes / BYTES_PER_MIB) * 100) / 100;
@@ -472,6 +567,391 @@ export function parseDuSummaryBytes(stdout: string): number {
   return 0;
 }
 
+function isPathEqualOrUnder(normalizedPath: string, rootPath: string): boolean {
+  const lower = normalizedPath.toLowerCase();
+  const rootLower = rootPath.toLowerCase();
+  return lower === rootLower || lower.startsWith(`${rootLower}/`);
+}
+
+function computeMediaStoreRowCap(limit: number): number {
+  return Math.min(
+    MEDIASTORE_LARGEST_FILES_MAX_CAP,
+    Math.max(MEDIASTORE_LARGEST_FILES_MIN_CAP, limit * 10),
+  );
+}
+
+function buildMediaStoreLargestFilesCommand(
+  targetPath: string,
+  minSizeBytes: number,
+  cap: number,
+): string {
+  if (!Number.isSafeInteger(minSizeBytes) || minSizeBytes < 0) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: "minSizeMb produces an out-of-range byte threshold.",
+      retryable: false,
+    });
+  }
+  if (!Number.isSafeInteger(cap) || cap < 1) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: "MediaStore row cap must be a positive integer.",
+      retryable: false,
+    });
+  }
+  const whereClause =
+    targetPath === STORAGE_ANDROID_MEDIA_ROOT
+      ? `_size>=${minSizeBytes} AND relative_path LIKE 'Android/media/%'`
+      : `_size>=${minSizeBytes}`;
+  const queryCmd = buildShellCommand([
+    "content",
+    "query",
+    "--uri",
+    MEDIASTORE_PRIMARY_FILE_URI,
+    "--projection",
+    "_size:_data",
+    "--where",
+    whereClause,
+    "--sort",
+    "_size DESC",
+  ]);
+  const sentinelCmd = buildShellCommand(["echo", MEDIASTORE_CONTENT_OK_SENTINEL]);
+  const awkCmd = buildShellCommand([
+    "awk",
+    "-v",
+    `cap=${cap}`,
+    MEDIASTORE_LARGEST_FILES_AWK_PROGRAM,
+  ]);
+  return `( ${queryCmd} && ${sentinelCmd} ) | ${awkCmd}`;
+}
+
+function buildFindLargestFilesCommand(
+  targetPath: string,
+  minSizeBytes: number,
+  prunePaths: readonly string[] = [],
+): string {
+  const findArgs: string[] = ["find", "-H", targetPath];
+  for (const prunePath of prunePaths) {
+    findArgs.push("-path", prunePath, "-prune", "-o");
+  }
+  findArgs.push("-type", "f");
+  if (minSizeBytes > 0) {
+    findArgs.push("-size", `+${minSizeBytes - 1}c`);
+  }
+  findArgs.push("-exec", "stat", "-c", "%s %n", "{}", "+");
+  return buildShellCommand(findArgs);
+}
+
+export interface MediaStoreSummary {
+  readonly sizeBytes: number;
+  readonly fileCount: number;
+}
+
+export function parseMediaStoreSummaryOutput(stdout: string): MediaStoreSummary | null {
+  const nonEmptyLines = stdout
+    .replaceAll("\r\n", "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (nonEmptyLines.length !== 1) {
+    return null;
+  }
+  const first = nonEmptyLines[0];
+  if (first === undefined) {
+    return null;
+  }
+  const match = MEDIASTORE_SUMMARY_LINE_RE.exec(first);
+  if (match?.[1] === undefined || match[2] === undefined) {
+    return null;
+  }
+  const sizeBytes = Number.parseInt(match[1], 10);
+  const fileCount = Number.parseInt(match[2], 10);
+  if (
+    !Number.isSafeInteger(sizeBytes) ||
+    sizeBytes < 0 ||
+    !Number.isSafeInteger(fileCount) ||
+    fileCount < 0
+  ) {
+    return null;
+  }
+  return { sizeBytes, fileCount };
+}
+
+export interface ParsedMediaStoreLargestFiles {
+  readonly ok: boolean;
+  readonly files: readonly StorageFileEntry[];
+  readonly capped: boolean;
+  readonly rawRowCount: number;
+}
+
+export function parseMediaStoreLargestFilesOutput(
+  stdout: string,
+  targetPath: string,
+  options: {
+    readonly minSizeBytes: number;
+    readonly limit: number;
+    readonly excludeTrash?: boolean;
+    readonly excludePrefixes?: readonly string[];
+  },
+): ParsedMediaStoreLargestFiles {
+  const canonicalTarget = normalizeStoragePath(targetPath);
+  const prefix = `${canonicalTarget}/`;
+  const excludeTrash = options.excludeTrash ?? !isStorageTrashPath(canonicalTarget);
+  const excludePrefixes = options.excludePrefixes ?? [];
+
+  const nonEmptyLines = stdout
+    .split("\n")
+    .map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line))
+    .filter((line) => line.length > 0);
+
+  if (nonEmptyLines.length === 0) {
+    return { ok: false, files: [], capped: false, rawRowCount: 0 };
+  }
+
+  if (nonEmptyLines.length === 1 && MEDIASTORE_NO_RESULT_RE.test(nonEmptyLines[0] ?? "")) {
+    return { ok: true, files: [], capped: false, rawRowCount: 0 };
+  }
+
+  let capped = false;
+  let dataLines = nonEmptyLines;
+  if (nonEmptyLines[nonEmptyLines.length - 1] === MEDIASTORE_CAPPED_SENTINEL) {
+    capped = true;
+    dataLines = nonEmptyLines.slice(0, -1);
+    if (dataLines.length === 0) {
+      return { ok: false, files: [], capped: false, rawRowCount: 0 };
+    }
+  }
+
+  const byPath = new Map<string, StorageFileEntry>();
+  let rawRowCount = 0;
+  for (const line of dataLines) {
+    if (!MEDIASTORE_ROW_ANY_RE.test(line)) {
+      return { ok: false, files: [], capped: false, rawRowCount: 0 };
+    }
+    rawRowCount += 1;
+    const sizedMatch = MEDIASTORE_ROW_SIZED_RE.exec(line);
+    if (sizedMatch?.[1] === undefined || sizedMatch[2] === undefined) {
+      // Valid MediaStore row with _size=NULL or empty _data: skip safely.
+      continue;
+    }
+    const sizeBytes = Number.parseInt(sizedMatch[1], 10);
+    if (!Number.isSafeInteger(sizeBytes) || sizeBytes < options.minSizeBytes) {
+      continue;
+    }
+    const entryPath = normalizeShellOutputPath(sizedMatch[2]);
+    if (entryPath === null || !entryPath.startsWith(prefix)) {
+      continue;
+    }
+    if (excludeTrash && isStorageTrashPath(entryPath)) {
+      continue;
+    }
+    if (excludePrefixes.some((excluded) => isPathEqualOrUnder(entryPath, excluded))) {
+      continue;
+    }
+    const existing = byPath.get(entryPath);
+    if (existing === undefined || sizeBytes > existing.sizeBytes) {
+      byPath.set(entryPath, {
+        path: entryPath,
+        sizeBytes,
+        sizeMb: bytesToMb(sizeBytes),
+      });
+    }
+  }
+
+  const files = [...byPath.values()]
+    .sort((a, b) => b.sizeBytes - a.sizeBytes || a.path.localeCompare(b.path))
+    .slice(0, options.limit);
+
+  return { ok: true, files, capped, rawRowCount };
+}
+
+export function parseDiskstatsSummary(stdout: string): StorageDiskstatsSummary | null {
+  const values: {
+    appSizeMb: number | null;
+    appDataSizeMb: number | null;
+    appCacheSizeMb: number | null;
+    photosSizeMb: number | null;
+    videosSizeMb: number | null;
+    audioSizeMb: number | null;
+    downloadsSizeMb: number | null;
+    otherSizeMb: number | null;
+  } = {
+    appSizeMb: null,
+    appDataSizeMb: null,
+    appCacheSizeMb: null,
+    photosSizeMb: null,
+    videosSizeMb: null,
+    audioSizeMb: null,
+    downloadsSizeMb: null,
+    otherSizeMb: null,
+  };
+  let matched = 0;
+
+  for (const rawLine of stdout.replaceAll("\r\n", "\n").split("\n")) {
+    const match = DISKSTATS_LINE_RE.exec(rawLine);
+    if (match?.[1] === undefined || match[2] === undefined) {
+      continue;
+    }
+    const field = DISKSTATS_FIELD_MAP[match[1].toLowerCase()];
+    if (field === undefined) {
+      continue;
+    }
+    const bytes = Number.parseInt(match[2], 10);
+    if (!Number.isSafeInteger(bytes) || bytes < 0) {
+      continue;
+    }
+    values[field] = bytesToMb(bytes);
+    matched += 1;
+  }
+
+  return matched > 0 ? values : null;
+}
+
+function extractMediaStoreSummary(
+  settled: PromiseSettledResult<ShellExecResult | null>,
+): MediaStoreSummary | null {
+  if (settled.status !== "fulfilled" || settled.value === null) {
+    return null;
+  }
+  const res = settled.value;
+  if (res.truncated) {
+    return null;
+  }
+  if (res.exitCode !== 0) {
+    return null;
+  }
+  if (res.stderr.trim().length > 0) {
+    return null;
+  }
+  return parseMediaStoreSummaryOutput(res.stdout);
+}
+
+function extractMediaStoreLargestFiles(
+  settled: PromiseSettledResult<ShellExecResult | null>,
+  targetPath: string,
+  options: {
+    readonly minSizeBytes: number;
+    readonly limit: number;
+    readonly cap: number;
+    readonly excludePrefixes: readonly string[];
+  },
+): readonly StorageFileEntry[] | null {
+  if (settled.status !== "fulfilled" || settled.value === null) {
+    return null;
+  }
+  const res = settled.value;
+  if (res.truncated) {
+    return null;
+  }
+  if (res.exitCode !== 0) {
+    return null;
+  }
+  if (res.stderr.trim().length > 0) {
+    return null;
+  }
+  const parsed = parseMediaStoreLargestFilesOutput(res.stdout, targetPath, {
+    minSizeBytes: options.minSizeBytes,
+    limit: options.limit,
+    excludePrefixes: options.excludePrefixes,
+  });
+  if (!parsed.ok) {
+    return null;
+  }
+  // If MediaStore hit the row cap before local filters could fill `limit` eligible entries,
+  // eligible files past the cap could have been dropped -> fall back to pruned find.
+  if ((parsed.capped || parsed.rawRowCount >= options.cap) && parsed.files.length < options.limit) {
+    return null;
+  }
+  return parsed.files;
+}
+
+export function formatBoundedStorageAnalyzeResult(
+  result: StorageAnalyzeResult,
+  maxBytes = DEFAULT_MCP_STORAGE_ANALYZE_MAX_BYTES,
+): BoundedStorageAnalyzeResult {
+  if (Buffer.byteLength(JSON.stringify(result), "utf8") <= maxBytes) {
+    return result;
+  }
+
+  const topDirs = [...result.topDirectories];
+  const largest = [...result.largestFiles];
+  const apks = [...result.cleanupCandidates.staleApks];
+  const origTopCount = topDirs.length;
+  const origLargestCount = largest.length;
+  const origApkCount = apks.length;
+
+  const topDirBytes = topDirs.map((entry) => Buffer.byteLength(JSON.stringify(entry), "utf8") + 1);
+  const largestBytes = largest.map((entry) => Buffer.byteLength(JSON.stringify(entry), "utf8") + 1);
+  const apkBytes = apks.map((entry) => Buffer.byteLength(JSON.stringify(entry), "utf8") + 1);
+
+  const buildCandidate = (): BoundedStorageAnalyzeResult => ({
+    ...result,
+    topDirectories: topDirs,
+    largestFiles: largest,
+    cleanupCandidates: {
+      ...result.cleanupCandidates,
+      staleApks: apks,
+    },
+    truncated: true,
+    omittedCounts: {
+      topDirectories: origTopCount - topDirs.length,
+      largestFiles: origLargestCount - largest.length,
+      staleApks: origApkCount - apks.length,
+    },
+  });
+
+  const popOne = (): number => {
+    // Trim from the longest remaining list (tie-break: staleApks -> largestFiles -> topDirectories)
+    // so the highest-signal entries stay balanced across sections.
+    if (apks.length >= largest.length && apks.length >= topDirs.length && apks.length > 0) {
+      apks.pop();
+      return apkBytes.pop() ?? 0;
+    }
+    if (largest.length >= topDirs.length && largest.length > 0) {
+      largest.pop();
+      return largestBytes.pop() ?? 0;
+    }
+    if (topDirs.length > 0) {
+      topDirs.pop();
+      return topDirBytes.pop() ?? 0;
+    }
+    return 0;
+  };
+
+  let candidate = buildCandidate();
+  let estimatedBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
+  while (estimatedBytes > maxBytes && topDirs.length + largest.length + apks.length > 0) {
+    estimatedBytes -= popOne();
+  }
+
+  candidate = buildCandidate();
+  while (
+    Buffer.byteLength(JSON.stringify(candidate), "utf8") > maxBytes &&
+    topDirs.length + largest.length + apks.length > 0
+  ) {
+    popOne();
+    candidate = buildCandidate();
+  }
+
+  return candidate;
+}
+
+function extractDiskstatsSummary(
+  settled: PromiseSettledResult<ShellExecResult>,
+): StorageDiskstatsSummary | null {
+  if (settled.status !== "fulfilled") {
+    return null;
+  }
+  const res = settled.value;
+  if (res.truncated) {
+    return null;
+  }
+  if (res.exitCode !== null && res.exitCode !== 0) {
+    return null;
+  }
+  return parseDiskstatsSummary(res.stdout);
+}
+
 export function parseStatFilesOutput(
   stdout: string,
   targetPath: string,
@@ -480,11 +960,13 @@ export function parseStatFilesOutput(
     readonly limit: number;
     readonly excludeTrash?: boolean;
     readonly extensionLower?: string;
+    readonly excludePrefixes?: readonly string[];
   },
 ): readonly StorageFileEntry[] {
   const canonicalTarget = normalizeStoragePath(targetPath);
   const prefix = `${canonicalTarget}/`;
   const excludeTrash = options.excludeTrash ?? !isStorageTrashPath(canonicalTarget);
+  const excludePrefixes = options.excludePrefixes ?? [];
   const byPath = new Map<string, StorageFileEntry>();
 
   for (const rawLine of stdout.replaceAll("\r\n", "\n").split("\n")) {
@@ -501,6 +983,9 @@ export function parseStatFilesOutput(
       continue;
     }
     if (excludeTrash && isStorageTrashPath(entryPath)) {
+      continue;
+    }
+    if (excludePrefixes.some((excluded) => isPathEqualOrUnder(entryPath, excluded))) {
       continue;
     }
     if (
@@ -682,7 +1167,18 @@ export async function analyzeStorage(
   const limit = validatePositiveLimit(opts.limit, DEFAULT_ANALYZE_LIMIT);
   const minSizeMb = validateMinSizeMb(opts.minSizeMb);
   const minSizeBytes = Math.floor(minSizeMb * BYTES_PER_MIB);
-  const concurrentShellOpts = buildConcurrentShellOptions(opts.timeoutMs);
+  if (!Number.isSafeInteger(minSizeBytes) || minSizeBytes < 0) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: "minSizeMb produces an out-of-range byte threshold.",
+      retryable: false,
+    });
+  }
+  const includeAndroid = opts.includeAndroid ?? false;
+  const analyzeTimeoutMs = opts.timeoutMs ?? DEFAULT_STORAGE_ANALYZE_TIMEOUT_MS;
+  const diskstatsTimeoutMs = opts.timeoutMs ?? DEFAULT_DISKSTATS_TIMEOUT_MS;
+  const concurrentShellOpts = buildConcurrentShellOptions(analyzeTimeoutMs);
+  const diskstatsShellOpts = buildConcurrentShellOptions(diskstatsTimeoutMs);
 
   const device = await resolveDevice(transport, opts.serial);
 
@@ -735,7 +1231,11 @@ export async function analyzeStorage(
     const trashKind =
       targetPath === STORAGE_TRASH_ROOT ? targetKind : trashProbeSettled.value;
 
-    const duCmd = buildShellCommand([
+    const skipAndroidDirInDu = targetPath === STORAGE_ROOT && !includeAndroid;
+    const useMediaStoreForLargestFiles =
+      targetPath === STORAGE_ROOT || targetPath === STORAGE_ANDROID_MEDIA_ROOT;
+
+    const duArgs: string[] = [
       "find",
       "-H",
       targetPath,
@@ -745,21 +1245,21 @@ export async function analyzeStorage(
       "1",
       "-type",
       "d",
-      "-exec",
-      "du",
-      "-k",
-      "-s",
-      "--",
-      "{}",
-      "+",
-    ]);
-
-    const findArgs: string[] = ["find", "-H", targetPath, "-type", "f"];
-    if (minSizeBytes > 0) {
-      findArgs.push("-size", `+${minSizeBytes - 1}c`);
+    ];
+    if (skipAndroidDirInDu) {
+      duArgs.push("!", "-name", "Android");
     }
-    findArgs.push("-exec", "stat", "-c", "%s %n", "{}", "+");
-    const findCmd = buildShellCommand(findArgs);
+    duArgs.push("-exec", "du", "-k", "-s", "--", "{}", "+");
+    const duCmd = buildShellCommand(duArgs);
+
+    const mediaStoreRowCap = computeMediaStoreRowCap(limit);
+    const mediaStoreLargestCmd = useMediaStoreForLargestFiles
+      ? buildMediaStoreLargestFilesCommand(targetPath, minSizeBytes, mediaStoreRowCap)
+      : null;
+
+    const directFindCmd = useMediaStoreForLargestFiles
+      ? null
+      : buildFindLargestFilesCommand(targetPath, minSizeBytes);
 
     const apkCmd =
       downloadKind === "dir"
@@ -784,9 +1284,29 @@ export async function analyzeStorage(
         ? buildShellCommand(["du", "-k", "-s", STORAGE_TRASH_ROOT])
         : null;
 
-    const [duSettled, findSettled, apkSettled, trashDuSettled] = await Promise.allSettled([
+    const [
+      duSettled,
+      largestPrimarySettled,
+      androidMediaSumSettled,
+      diskstatsSettled,
+      apkSettled,
+      trashDuSettled,
+    ] = await Promise.allSettled([
       callShellSafely(transport, device.serial, duCmd, concurrentShellOpts),
-      callShellSafely(transport, device.serial, findCmd, concurrentShellOpts),
+      mediaStoreLargestCmd !== null
+        ? callShellSafely(transport, device.serial, mediaStoreLargestCmd, concurrentShellOpts)
+        : directFindCmd !== null
+          ? callShellSafely(transport, device.serial, directFindCmd, concurrentShellOpts)
+          : Promise.resolve<ShellExecResult | null>(null),
+      skipAndroidDirInDu
+        ? callShellSafely(
+            transport,
+            device.serial,
+            MEDIASTORE_ANDROID_MEDIA_SUM_CMD,
+            concurrentShellOpts,
+          )
+        : Promise.resolve<ShellExecResult | null>(null),
+      callShellSafely(transport, device.serial, DUMPSYS_DISKSTATS_CMD, diskstatsShellOpts),
       apkCmd !== null
         ? callShellSafely(transport, device.serial, apkCmd, concurrentShellOpts)
         : Promise.resolve<ShellExecResult | null>(null),
@@ -799,16 +1319,91 @@ export async function analyzeStorage(
       throw duSettled.reason;
     }
     assertReadOnlyScanResult(duSettled.value, `du "${targetPath}"`);
-    const topDirectories = parseDuDirectoriesOutput(duSettled.value.stdout, targetPath, limit);
 
-    if (findSettled.status === "rejected") {
-      throw findSettled.reason;
+    const excludedPathSet = new Set<string>();
+    let androidMediaSummary: MediaStoreSummary | null = null;
+    if (skipAndroidDirInDu) {
+      excludedPathSet.add(STORAGE_ANDROID_DATA_ROOT);
+      excludedPathSet.add(STORAGE_ANDROID_OBB_ROOT);
+      androidMediaSummary = extractMediaStoreSummary(androidMediaSumSettled);
+      if (androidMediaSummary === null) {
+        excludedPathSet.add(STORAGE_ANDROID_MEDIA_ROOT);
+      }
     }
-    assertReadOnlyScanResult(findSettled.value, `find "${targetPath}"`);
-    const largestFiles = parseStatFilesOutput(findSettled.value.stdout, targetPath, {
-      minSizeBytes,
-      limit,
-    });
+
+    const excludedPaths = [...excludedPathSet].sort((a, b) => a.localeCompare(b));
+
+    let topDirectories: readonly StorageDirectoryEntry[];
+    if (
+      skipAndroidDirInDu &&
+      androidMediaSummary !== null &&
+      androidMediaSummary.sizeBytes > 0 &&
+      androidMediaSummary.fileCount > 0
+    ) {
+      const mergedByPath = new Map<string, StorageDirectoryEntry>();
+      for (const entry of parseDuDirectoriesOutput(
+        duSettled.value.stdout,
+        targetPath,
+        Number.MAX_SAFE_INTEGER,
+      )) {
+        mergedByPath.set(entry.path, entry);
+      }
+      mergedByPath.set(STORAGE_ANDROID_MEDIA_ROOT, {
+        path: STORAGE_ANDROID_MEDIA_ROOT,
+        sizeBytes: androidMediaSummary.sizeBytes,
+        sizeMb: bytesToMb(androidMediaSummary.sizeBytes),
+      });
+      topDirectories = [...mergedByPath.values()]
+        .sort((a, b) => b.sizeBytes - a.sizeBytes || a.path.localeCompare(b.path))
+        .slice(0, limit);
+    } else {
+      topDirectories = parseDuDirectoriesOutput(duSettled.value.stdout, targetPath, limit);
+    }
+
+    let largestFiles: readonly StorageFileEntry[];
+    if (useMediaStoreForLargestFiles) {
+      const mediaStoreFiles = extractMediaStoreLargestFiles(largestPrimarySettled, targetPath, {
+        minSizeBytes,
+        limit,
+        cap: mediaStoreRowCap,
+        excludePrefixes: excludedPaths,
+      });
+      if (mediaStoreFiles !== null) {
+        largestFiles = mediaStoreFiles;
+      } else {
+        const prunePaths = skipAndroidDirInDu
+          ? androidMediaSummary === null
+            ? [STORAGE_ANDROID_ROOT]
+            : [STORAGE_ANDROID_DATA_ROOT, STORAGE_ANDROID_OBB_ROOT]
+          : [];
+        const fallbackFindCmd = buildFindLargestFilesCommand(targetPath, minSizeBytes, prunePaths);
+        const fallbackFindRes = await callShellSafely(
+          transport,
+          device.serial,
+          fallbackFindCmd,
+          concurrentShellOpts,
+        );
+        assertReadOnlyScanResult(fallbackFindRes, `find "${targetPath}"`);
+        largestFiles = parseStatFilesOutput(fallbackFindRes.stdout, targetPath, {
+          minSizeBytes,
+          limit,
+          excludePrefixes: excludedPaths,
+        });
+      }
+    } else {
+      if (largestPrimarySettled.status === "rejected") {
+        throw largestPrimarySettled.reason;
+      }
+      if (largestPrimarySettled.value === null) {
+        largestFiles = [];
+      } else {
+        assertReadOnlyScanResult(largestPrimarySettled.value, `find "${targetPath}"`);
+        largestFiles = parseStatFilesOutput(largestPrimarySettled.value.stdout, targetPath, {
+          minSizeBytes,
+          limit,
+        });
+      }
+    }
 
     let staleApks: readonly StorageFileEntry[] = [];
     if (apkCmd !== null) {
@@ -837,11 +1432,15 @@ export async function analyzeStorage(
       }
     }
 
+    const storageSummary = extractDiskstatsSummary(diskstatsSettled);
+
     return {
       serial: device.serial,
       path: targetPath,
       limit,
       minSizeMb,
+      excludedPaths,
+      storageSummary,
       topDirectories,
       largestFiles,
       cleanupCandidates: {

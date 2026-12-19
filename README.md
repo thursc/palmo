@@ -123,7 +123,8 @@ palmo undo <historyId>                                       # Revert packages, 
 Inspect shared user storage metadata (never reading file contents) and organize or quarantine files reversibly with zero `rm -rf`:
 
 ```bash
-palmo storage analyze --path /sdcard --limit 20 --min-size-mb 10   # Top dirs, largest files, Download APK candidates, trash size
+palmo storage analyze --path /sdcard --limit 20 --min-size-mb 10   # Fast hybrid breakdown (MediaStore + diskstats + top dirs, APKs, trash)
+palmo storage analyze --include-android                            # Also scan /sdcard/Android/data and /sdcard/Android/obb (slower on FUSE)
 palmo storage list --path /sdcard/Download --limit 50              # Direct entries (metadata only)
 palmo storage trash /sdcard/Download/old.apk                       # Dry-run preview (default)
 palmo storage trash /sdcard/Download/old.apk --apply               # Move to /sdcard/.palmo-trash/<historyId>/
@@ -131,6 +132,7 @@ palmo storage move /sdcard/Download/doc.pdf /sdcard/Documents/doc.pdf --apply  #
 palmo undo <historyId>                                             # Restore quarantined or moved files in reverse order
 ```
 
+- **Fast FUSE-friendly analysis:** `storage analyze` on `/sdcard` skips slow `/sdcard/Android/data` and `/sdcard/Android/obb` FUSE trees by default (reporting them in `excludedPaths`; opt in with `--include-android` / `includeAndroid: true`), summarizes `/sdcard/Android/media` and `largestFiles` via Android's read-only `MediaStore` index with automatic `find` fallback, and attaches best-effort aggregate totals from `dumpsys diskstats` (`storageSummary`).
 - **Path sandbox:** strictly limited to `/sdcard` (and `/storage/emulated/0`, canonicalized to `/sdcard`); rejects traversal (`..`/`.`), symlinks, overwrites, `/sdcard` itself, and `/sdcard/.palmo-trash` mutations.
 - **Strict protection (`--mode strict|open`):** `strict` (default) blocks `trash` and `move` on `/sdcard/DCIM` (including `DCIM/Camera`), `/sdcard/Android/data`, `/sdcard/Android/obb`, WhatsApp `Databases`/`Backups`, and any ancestor containing them (respecting `PALMO_FORCE_STRICT=1`).
 

@@ -14,7 +14,7 @@ Use **Palmo** whenever you need to diagnose, manage apps, optimize, or operate A
    - `app_manage`: `list` (pass `query` to filter package names compactly), `install`, `launch`, `stop`, `open-url` (`http://` and `https://` only).
    - `debloat`: `sync` (updates external UAD-ng cache), `dry-run` (default), and `apply`.
    - `profile_apply`: `dry-run` (default), `apply` (idempotent), and `verify` for any declarative YAML profile.
-   - `storage_manage`: read-only `analyze`/`list` under `/sdcard`, plus reversible `trash` (quarantine into `/sdcard/.palmo-trash`, never `rm -rf`) and `move` (`dryRun: true` and `guardMode: "strict"` by default).
+   - `storage_manage`: fast read-only `analyze` (hybrid `MediaStore` + `dumpsys diskstats`, excluding `/sdcard/Android/data|obb` unless `includeAndroid: true`) and `list` under `/sdcard`, plus reversible `trash` (quarantine into `/sdcard/.palmo-trash`, never `rm -rf`) and `move` (`dryRun: true` and `guardMode: "strict"` by default).
    - `undo`: reverts changes recorded in `history/<historyId>.json` in exact reverse order.
 2. **Tier 2 — Structured UI tree (when interacting with an app):**
    - Call `ui_snapshot` (`mode: "snapshot"`, default `format: "compact"`; pass `format: "full"` only when raw bounds/attributes are needed) to get concise elements (`e1..eN`) and `stateHash`.

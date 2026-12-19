@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -14,12 +15,23 @@ import {
 import { HistoryStore, undoHistory } from "../../src/core/history/history.js";
 import {
   analyzeStorage,
+  DEFAULT_MCP_STORAGE_ANALYZE_MAX_BYTES,
+  DEFAULT_STORAGE_ANALYZE_TIMEOUT_MS,
+  formatBoundedStorageAnalyzeResult,
   listStorage,
+  MEDIASTORE_ANDROID_MEDIA_SUM_AWK_PROGRAM,
+  MEDIASTORE_LARGEST_FILES_AWK_PROGRAM,
   moveStorage,
   normalizeStoragePath,
+  parseDiskstatsSummary,
   parseDuDirectoriesOutput,
   parseListStorageOutput,
+  parseMediaStoreLargestFilesOutput,
+  parseMediaStoreSummaryOutput,
   parseStatFilesOutput,
+  STORAGE_ANDROID_DATA_ROOT,
+  STORAGE_ANDROID_MEDIA_ROOT,
+  STORAGE_ANDROID_OBB_ROOT,
   STORAGE_ROOT,
   STORAGE_TRASH_ROOT,
   trashStorage,
@@ -106,6 +118,8 @@ function splitShellArgs(cmd: string): string[] {
 function createVirtualStorageTransport(options: {
   initialNodes?: Readonly<Record<string, VirtualNode>>;
   devices?: readonly AdbDeviceSummary[];
+  mediaStore?: boolean;
+  diskstats?: string;
   onShell?: (
     command: string,
     nodes: Map<string, VirtualNode>,
@@ -235,10 +249,114 @@ function createVirtualStorageTransport(options: {
         return { stdout: `${node.kind}\n`, stderr: "", exitCode: 0, truncated: false };
       }
 
+      // 2b. MediaStore largestFiles query piped to sentinel-checked awk -v cap=<cap>
+      if (cmd.includes("'content' 'query'") && cmd.includes("'_size:_data'")) {
+        if (options.mediaStore === false) {
+          return {
+            stdout: "",
+            stderr: "Error while accessing provider:media\n",
+            exitCode: 2,
+            truncated: false,
+          };
+        }
+        const whereMatch = /'--where' '([^']*)'/.exec(cmd);
+        const minSizeMatch = /_size>=(\d+)/.exec(whereMatch?.[1] ?? "");
+        const minBytes = minSizeMatch?.[1] !== undefined ? Number.parseInt(minSizeMatch[1], 10) : 0;
+        const onlyAndroidMedia = (whereMatch?.[1] ?? "").includes("Android/media/%");
+        const capMatch = /'-v' 'cap=(\d+)'/.exec(cmd);
+        const cap = capMatch?.[1] !== undefined ? Number.parseInt(capMatch[1], 10) : 500;
+
+        const allMatchingFiles = [...nodes.entries()]
+          .filter(([p, n]) => {
+            if (n.kind !== "file" || n.sizeBytes < minBytes) {
+              return false;
+            }
+            if (onlyAndroidMedia && !p.startsWith(`${STORAGE_ANDROID_MEDIA_ROOT}/`)) {
+              return false;
+            }
+            return true;
+          })
+          .sort((a, b) => {
+            const sizeA = a[1].kind === "file" ? a[1].sizeBytes : 0;
+            const sizeB = b[1].kind === "file" ? b[1].sizeBytes : 0;
+            return sizeB - sizeA || a[0].localeCompare(b[0]);
+          });
+
+        if (allMatchingFiles.length === 0) {
+          return {
+            stdout: "No result found.\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+
+        const capped = allMatchingFiles.length > cap;
+        const lines = allMatchingFiles.slice(0, cap).map(([p, n], idx) => {
+          const sizeBytes = n.kind === "file" ? n.sizeBytes : 0;
+          const emulatedPath = `/storage/emulated/0${p.slice("/sdcard".length)}`;
+          return `Row: ${idx} _size=${sizeBytes}, _data=${emulatedPath}`;
+        });
+        if (capped) {
+          lines.push("__PALMO_MEDIASTORE_CAPPED__");
+        }
+        return {
+          stdout: `${lines.join("\n")}\n`,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+
+      // 2c. MediaStore + awk single-line summary for /sdcard/Android/media
+      if (cmd.includes("'content' 'query'") && cmd.includes("'-F' '_size='")) {
+        if (options.mediaStore === false) {
+          return {
+            stdout: "",
+            stderr: "Error while accessing provider:media\n",
+            exitCode: 2,
+            truncated: false,
+          };
+        }
+        let totalBytes = 0;
+        let fileCount = 0;
+        const mediaPrefix = `${STORAGE_ANDROID_MEDIA_ROOT}/`;
+        for (const [p, n] of nodes.entries()) {
+          if (n.kind === "file" && p.startsWith(mediaPrefix)) {
+            totalBytes += n.sizeBytes;
+            fileCount += 1;
+          }
+        }
+        return {
+          stdout: `${totalBytes} ${fileCount}\n`,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+
+      // 2d. dumpsys diskstats
+      if (cmd === "'dumpsys' 'diskstats'") {
+        if (options.diskstats !== undefined) {
+          return {
+            stdout: options.diskstats,
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        return {
+          stdout: "",
+          stderr: "Can't find service: diskstats\n",
+          exitCode: 1,
+          truncated: false,
+        };
+      }
+
       const argv = splitShellArgs(cmd);
       const bin = argv[0];
 
-      // 2. du -k -s <target> (trash directory summary)
+      // 3. du -k -s <target> (trash directory summary)
       if (bin === "du") {
         const target = argv[argv.length - 1] ?? "";
         if (argv.includes("-s")) {
@@ -260,16 +378,16 @@ function createVirtualStorageTransport(options: {
         };
       }
 
-      // 3. find ...
+      // 4. find ...
       if (bin === "find") {
         const hasH = argv[1] === "-H";
         const target = hasH ? (argv[2] ?? "") : (argv[1] ?? "");
         const prefix = `${target}/`;
 
         // analyzeStorage immediate subdirectories:
-        // find -H <target> -mindepth 1 -maxdepth 1 -type d -exec du -k -s -- {} +
+        // find -H <target> -mindepth 1 -maxdepth 1 -type d [! -name Android] -exec du -k -s -- {} +
         if (argv.includes("-maxdepth") && argv.includes("du")) {
-          const expectedTail = [
+          const expectedFullTail = [
             "-mindepth",
             "1",
             "-maxdepth",
@@ -284,12 +402,32 @@ function createVirtualStorageTransport(options: {
             "{}",
             "+",
           ];
+          const expectedNoAndroidTail = [
+            "-mindepth",
+            "1",
+            "-maxdepth",
+            "1",
+            "-type",
+            "d",
+            "!",
+            "-name",
+            "Android",
+            "-exec",
+            "du",
+            "-k",
+            "-s",
+            "--",
+            "{}",
+            "+",
+          ];
           const actualTail = argv.slice(3);
-          if (
-            !hasH ||
-            actualTail.length !== expectedTail.length ||
-            actualTail.some((arg, idx) => arg !== expectedTail[idx])
-          ) {
+          const matchesFull =
+            actualTail.length === expectedFullTail.length &&
+            actualTail.every((arg, idx) => arg === expectedFullTail[idx]);
+          const matchesNoAndroid =
+            actualTail.length === expectedNoAndroidTail.length &&
+            actualTail.every((arg, idx) => arg === expectedNoAndroidTail[idx]);
+          if (!hasH || (!matchesFull && !matchesNoAndroid)) {
             return {
               stdout: "",
               stderr: `unexpected find-du flags: ${cmd}\n`,
@@ -298,10 +436,19 @@ function createVirtualStorageTransport(options: {
             };
           }
           const directDirs = [...nodes.entries()]
-            .filter(
-              ([p, n]) =>
-                n.kind === "dir" && p.startsWith(prefix) && !p.slice(prefix.length).includes("/"),
-            )
+            .filter(([p, n]) => {
+              if (
+                n.kind !== "dir" ||
+                !p.startsWith(prefix) ||
+                p.slice(prefix.length).includes("/")
+              ) {
+                return false;
+              }
+              if (matchesNoAndroid && p.slice(prefix.length) === "Android") {
+                return false;
+              }
+              return true;
+            })
             .map(([p]) => `${dirSizeKb(p)}\t${p}`);
           return {
             stdout: directDirs.length > 0 ? `${directDirs.join("\n")}\n` : "",
@@ -338,7 +485,16 @@ function createVirtualStorageTransport(options: {
           };
         }
 
-        // analyzeStorage files or APKs
+        // analyzeStorage files or APKs (supporting -path <p> -prune -o)
+        const prunedPaths: string[] = [];
+        for (let idx = 0; idx < argv.length; idx += 1) {
+          if (argv[idx] === "-path" && argv[idx + 2] === "-prune") {
+            const p = argv[idx + 1];
+            if (p !== undefined) {
+              prunedPaths.push(p);
+            }
+          }
+        }
         const onlyApk = argv.includes("*.apk");
         const sizeIdx = argv.indexOf("-size");
         let minExclusiveBytes = -1;
@@ -353,6 +509,9 @@ function createVirtualStorageTransport(options: {
         const lines: string[] = [];
         for (const [p, n] of nodes.entries()) {
           if (n.kind !== "file" || !p.startsWith(prefix)) {
+            continue;
+          }
+          if (prunedPaths.some((pruned) => p === pruned || p.startsWith(`${pruned}/`))) {
             continue;
           }
           if (onlyApk && !p.toLowerCase().endsWith(".apk")) {
@@ -657,7 +816,7 @@ describe("analyzeStorage & listStorage (read-only metadata)", () => {
       onShell: (cmd) => {
         if (
           cmd ===
-          "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '-exec' 'du' '-k' '-s' '--' '{}' '+'"
+          "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '!' '-name' 'Android' '-exec' 'du' '-k' '-s' '--' '{}' '+'"
         ) {
           return {
             stdout: [
@@ -666,7 +825,7 @@ describe("analyzeStorage & listStorage (read-only metadata)", () => {
               "15364\t/sdcard/DCIM",
               "10244\t/sdcard/.palmo-trash",
             ].join("\n"),
-            stderr: "du: /sdcard/Android/data: Permission denied\n",
+            stderr: "du: /sdcard/Restricted: Permission denied\n",
             exitCode: 1,
             truncated: false,
           };
@@ -686,6 +845,8 @@ describe("analyzeStorage & listStorage (read-only metadata)", () => {
     expect(result.path).toBe(STORAGE_ROOT);
     expect(result.limit).toBe(2);
     expect(result.minSizeMb).toBe(10);
+    expect(result.excludedPaths).toEqual([STORAGE_ANDROID_DATA_ROOT, STORAGE_ANDROID_OBB_ROOT]);
+    expect(result.storageSummary).toBeNull();
 
     // Top dirs sorted desc, capped at 2, excluding /sdcard itself and .palmo-trash
     expect(result.topDirectories).toEqual([
@@ -707,15 +868,23 @@ describe("analyzeStorage & listStorage (read-only metadata)", () => {
     expect(result.cleanupCandidates.trashPath).toBe(STORAGE_TRASH_ROOT);
     expect(result.cleanupCandidates.trashSizeBytes).toBeGreaterThanOrEqual(10 * 1024 * 1024);
 
-    // Emits Toybox-safe find -exec du -k -s -- {} + (never du -d 1) and never invokes cat/head/tail/rm
+    // Emits Toybox-safe find -exec du -k -s -- {} + (excluding Android by default, never du -d 1),
+    // scopes MediaStore strictly to external_primary (never multi-volume external), and never invokes cat/head/tail/rm
     expect(commands).toContain(
-      "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '-exec' 'du' '-k' '-s' '--' '{}' '+'",
+      "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '!' '-name' 'Android' '-exec' 'du' '-k' '-s' '--' '{}' '+'",
     );
     expect(commands.some((c) => c.includes("'-d' '1'"))).toBe(false);
     expect(commands.some((c) => /\b(cat|head|tail|rm)\b/.test(c))).toBe(false);
+    const mediaStoreCmds = commands.filter((c) => c.includes("'content' 'query'"));
+    expect(mediaStoreCmds).toHaveLength(2);
+    for (const msCmd of mediaStoreCmds) {
+      expect(msCmd).toContain("'content://media/external_primary/file'");
+      expect(msCmd).not.toContain("'content://media/external/file'");
+      expect(msCmd).toContain("'__PALMO_CONTENT_OK__'");
+    }
   });
 
-  it("uses find -H ... -mindepth 1 -maxdepth 1 -type d -exec du -k -s -- {} + (never du -d 1) and returns all sibling dirs despite Android/data Permission denied", async () => {
+  it("uses full find -H ... -mindepth 1 -maxdepth 1 -type d -exec du -k -s -- {} + when includeAndroid is true despite Android/data Permission denied", async () => {
     const expectedDirDuCmd =
       "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '-exec' 'du' '-k' '-s' '--' '{}' '+'";
     const { transport, commands } = createVirtualStorageTransport({
@@ -752,12 +921,17 @@ describe("analyzeStorage & listStorage (read-only metadata)", () => {
       },
     });
 
-    const result = await analyzeStorage(transport, { path: "/sdcard", limit: 20 });
+    const result = await analyzeStorage(transport, {
+      path: "/sdcard",
+      limit: 20,
+      includeAndroid: true,
+    });
 
     expect(commands).toContain(expectedDirDuCmd);
     expect(commands.some((c) => c.includes("'-d' '1'") || c.startsWith("'du' '-k' '-H'"))).toBe(
       false,
     );
+    expect(result.excludedPaths).toEqual([]);
     expect(result.topDirectories).toEqual([
       { path: "/sdcard/DCIM", sizeBytes: 204800 * 1024, sizeMb: 200 },
       { path: "/sdcard/Download", sizeBytes: 102400 * 1024, sizeMb: 100 },
@@ -793,7 +967,7 @@ describe("analyzeStorage & listStorage (read-only metadata)", () => {
 
   it("rejects non-permission stderr errors from find or du with STORAGE_OPERATION_FAILED", async () => {
     const expectedDirDuCmd =
-      "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '-exec' 'du' '-k' '-s' '--' '{}' '+'";
+      "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '!' '-name' 'Android' '-exec' 'du' '-k' '-s' '--' '{}' '+'";
     const errorCases = [
       {
         label: "find invalid option",
@@ -968,7 +1142,7 @@ describe("analyzeStorage & listStorage (read-only metadata)", () => {
       onShell: (cmd) => {
         if (
           cmd ===
-          "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '-exec' 'du' '-k' '-s' '--' '{}' '+'"
+          "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '!' '-name' 'Android' '-exec' 'du' '-k' '-s' '--' '{}' '+'"
         ) {
           return {
             stdout: "100\t/sdcard/Download\n",
@@ -1041,7 +1215,7 @@ describe("analyzeStorage & listStorage (read-only metadata)", () => {
 
             activeScans += 1;
             peakScans = Math.max(peakScans, activeScans);
-            if (activeScans === 4) {
+            if (activeScans === 6) {
               releaseScans();
             }
             await allScansActive;
@@ -1064,14 +1238,16 @@ describe("analyzeStorage & listStorage (read-only metadata)", () => {
     });
 
     expect(peakProbes).toBe(3);
-    expect(peakScans).toBe(4);
-    expect(recordedOpts).toHaveLength(7);
+    expect(peakScans).toBe(6);
+    expect(recordedOpts).toHaveLength(9);
     for (const opt of recordedOpts) {
       expect(opt).toEqual({ timeoutMs: 12_345, allowConcurrent: true });
     }
     expect(result).toMatchObject({
       serial: "EMU-STORE",
       path: "/sdcard",
+      excludedPaths: [STORAGE_ANDROID_DATA_ROOT, STORAGE_ANDROID_OBB_ROOT],
+      storageSummary: null,
       topDirectories: [
         { path: "/sdcard/Movies", sizeMb: 25 },
         { path: "/sdcard/Download", sizeMb: 12 },
@@ -1085,6 +1261,23 @@ describe("analyzeStorage & listStorage (read-only metadata)", () => {
         trashPath: STORAGE_TRASH_ROOT,
         trashSizeMb: 2,
       },
+    });
+
+    // When timeoutMs is omitted, analyzeStorage uses the generous DEFAULT_STORAGE_ANALYZE_TIMEOUT_MS
+    const defaultOpts: Array<{ cmd: string; opts: ShellExecOptions | undefined }> = [];
+    const defaultTimeoutTransport: AdbTransport = {
+      ...baseTransport,
+      shell: vi.fn((serial, command, options) => {
+        const cmd = Array.isArray(command) ? command.join(" ") : command;
+        defaultOpts.push({ cmd, opts: options });
+        return baseTransport.shell(serial, command, options);
+      }),
+    };
+    await analyzeStorage(defaultTimeoutTransport, { path: "/sdcard" });
+    const duOpt = defaultOpts.find((entry) => entry.cmd.includes("'du' '-k' '-s' '--'"));
+    expect(duOpt?.opts).toEqual({
+      timeoutMs: DEFAULT_STORAGE_ANALYZE_TIMEOUT_MS,
+      allowConcurrent: true,
     });
   });
 
@@ -1203,7 +1396,7 @@ describe("analyzeStorage & listStorage (read-only metadata)", () => {
     expect(dlFailCommands.filter((c) => !isProbeCmd(c))).toEqual([]);
   });
 
-  it("enforces deterministic scan error priority (du -> find -> apk -> trashDu)", async () => {
+  it("enforces deterministic scan error priority (du -> find -> apk -> trashDu) even when best-effort MediaStore/diskstats reject", async () => {
     const baseNodes: Readonly<Record<string, VirtualNode>> = {
       "/sdcard/Download": { kind: "dir" },
       "/sdcard/.palmo-trash": { kind: "dir" },
@@ -1217,17 +1410,33 @@ describe("analyzeStorage & listStorage (read-only metadata)", () => {
     }): Promise<void> => {
       const { transport } = createVirtualStorageTransport({
         initialNodes: baseNodes,
+        mediaStore: false,
         onShell: (cmd) => {
+          if (cmd === "'dumpsys' 'diskstats'") {
+            throw new PalmoError({
+              code: "SHELL_TIMEOUT",
+              message: "diskstats-timeout-must-not-mask",
+              retryable: true,
+            });
+          }
+          if (cmd.includes("'content' 'query'") && cmd.includes("'-F' '_size='")) {
+            throw new PalmoError({
+              code: "ADB_COMMAND_FAILED",
+              message: "android-media-sum-must-not-mask",
+              retryable: false,
+            });
+          }
           if (
             failures.du === true &&
             cmd ===
-              "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '-exec' 'du' '-k' '-s' '--' '{}' '+'"
+              "'find' '-H' '/sdcard' '-mindepth' '1' '-maxdepth' '1' '-type' 'd' '!' '-name' 'Android' '-exec' 'du' '-k' '-s' '--' '{}' '+'"
           ) {
             return { stdout: "", stderr: "du-failed\n", exitCode: 1, truncated: false };
           }
           if (
             failures.find === true &&
-            cmd.startsWith("'find' '-H' '/sdcard' '-type' 'f'") &&
+            cmd.startsWith("'find' '-H' '/sdcard'") &&
+            cmd.includes("'-type' 'f'") &&
             !cmd.includes("*.apk")
           ) {
             throw new PalmoError({
@@ -1281,9 +1490,632 @@ describe("analyzeStorage & listStorage (read-only metadata)", () => {
     });
   });
 
-  it("keeps default analyze (limit=20) and list (limit=50) JSON payloads comfortably under 8 KB", async () => {
+  it("uses MediaStore fast path for /sdcard and /sdcard/Android/media with commas/=/trailing spaces, canonicalization, and Android/data|obb filtering", async () => {
+    const rawMediaStoreRows = [
+      "Row: 0 _size=52428800, _data=/storage/emulated/0/Movies/A, B = Cut (1).mp4",
+      "Row: 1 _size=41943040, _data=/storage/emulated/0/Download/trailing space ",
+      "Row: 2 _size=36700160, _data=/storage/emulated/0/.palmo-trash/batch1/0_old.zip",
+      "Row: 3 _size=31457280, _data=/storage/emulated/0/Android/data/com.app/files/cache.bin",
+      "Row: 4 _size=26214400, _data=/storage/emulated/0/Android/obb/com.game/main.obb",
+      "Row: 5 _size=20971520, _data=/storage/emulated/0/Android/media/com.whatsapp/WhatsApp/Media/clip, 1=2.mp4",
+      "Row: 6 _size=NULL, _data=/storage/emulated/0/DCIM",
+      "Row: 7 _size=15728640, _data=/storage/emulated/10/Work/private.mp4",
+      "Row: 8 _size=20971520, _data=/storage/emulated/0/Movies/A, B = Cut (1).mp4",
+    ].join("\n");
+
+    const { transport, commands } = createVirtualStorageTransport({
+      initialNodes: {
+        "/sdcard/Movies": { kind: "dir" },
+        "/sdcard/Download": { kind: "dir" },
+        "/sdcard/Android": { kind: "dir" },
+        "/sdcard/Android/media": { kind: "dir" },
+      },
+      onShell: (cmd) => {
+        if (cmd.includes("'content' 'query'") && cmd.includes("'_size:_data'")) {
+          return { stdout: `${rawMediaStoreRows}\n`, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("'content' 'query'") && cmd.includes("'-F' '_size='")) {
+          return { stdout: "5690831667 20409\n", stderr: "", exitCode: 0, truncated: false };
+        }
+        return undefined;
+      },
+    });
+
+    // Default includeAndroid=false excludes Android/data & Android/obb, keeps Android/media,
+    // merges Android/media size into topDirectories, and never invokes fallback find on /sdcard
+    const defaultRes = await analyzeStorage(transport, { path: "/sdcard", limit: 10, minSizeMb: 10 });
+    expect(defaultRes.excludedPaths).toEqual([STORAGE_ANDROID_DATA_ROOT, STORAGE_ANDROID_OBB_ROOT]);
+    expect(defaultRes.topDirectories[0]).toEqual({
+      path: STORAGE_ANDROID_MEDIA_ROOT,
+      sizeBytes: 5690831667,
+      sizeMb: 5427.2,
+    });
+    expect(defaultRes.largestFiles).toEqual([
+      { path: "/sdcard/Movies/A, B = Cut (1).mp4", sizeBytes: 52428800, sizeMb: 50 },
+      { path: "/sdcard/Download/trailing space ", sizeBytes: 41943040, sizeMb: 40 },
+      {
+        path: "/sdcard/Android/media/com.whatsapp/WhatsApp/Media/clip, 1=2.mp4",
+        sizeBytes: 20971520,
+        sizeMb: 20,
+      },
+    ]);
+    expect(
+      commands.some((c) => c.startsWith("'find' '-H' '/sdcard'") && c.includes("'-type' 'f'")),
+    ).toBe(false);
+
+    // includeAndroid=true keeps Android/data & Android/obb entries and reports excludedPaths: []
+    const includeAndroidRes = await analyzeStorage(transport, {
+      path: "/sdcard",
+      limit: 10,
+      minSizeMb: 10,
+      includeAndroid: true,
+    });
+    expect(includeAndroidRes.excludedPaths).toEqual([]);
+    expect(includeAndroidRes.largestFiles.map((f) => f.path)).toEqual([
+      "/sdcard/Movies/A, B = Cut (1).mp4",
+      "/sdcard/Download/trailing space ",
+      "/sdcard/Android/data/com.app/files/cache.bin",
+      "/sdcard/Android/obb/com.game/main.obb",
+      "/sdcard/Android/media/com.whatsapp/WhatsApp/Media/clip, 1=2.mp4",
+    ]);
+
+    // Targeting /sdcard/Android/media directly queries MediaStore scoped to Android/media/%
+    const mediaCommands: string[] = [];
+    const { transport: mediaTransport } = createVirtualStorageTransport({
+      initialNodes: {
+        "/sdcard/Android": { kind: "dir" },
+        "/sdcard/Android/media": { kind: "dir" },
+        "/sdcard/Android/media/com.whatsapp": { kind: "dir" },
+        "/sdcard/Android/media/com.whatsapp/video.mp4": {
+          kind: "file",
+          sizeBytes: 30 * 1024 * 1024,
+        },
+        "/sdcard/DCIM": { kind: "dir" },
+        "/sdcard/DCIM/huge.mp4": { kind: "file", sizeBytes: 200 * 1024 * 1024 },
+      },
+      onShell: (cmd) => {
+        mediaCommands.push(cmd);
+        return undefined;
+      },
+    });
+    const mediaRes = await analyzeStorage(mediaTransport, {
+      path: STORAGE_ANDROID_MEDIA_ROOT,
+      minSizeMb: 10,
+    });
+    expect(mediaRes.excludedPaths).toEqual([]);
+    expect(mediaRes.largestFiles).toEqual([
+      {
+        path: "/sdcard/Android/media/com.whatsapp/video.mp4",
+        sizeBytes: 30 * 1024 * 1024,
+        sizeMb: 30,
+      },
+    ]);
+    expect(
+      mediaCommands.some(
+        (c) =>
+          c.includes("'content' 'query'") &&
+          c.includes("'_size:_data'") &&
+          c.includes("Android/media/%"),
+      ),
+    ).toBe(true);
+
+    // Non-root subdir (e.g. /sdcard/Download) uses direct find without MediaStore
+    const subCommands: string[] = [];
+    const { transport: subTransport } = createVirtualStorageTransport({
+      initialNodes: {
+        "/sdcard/Download": { kind: "dir" },
+        "/sdcard/Download/unindexed.bin": { kind: "file", sizeBytes: 12 * 1024 * 1024 },
+      },
+      onShell: (cmd) => {
+        subCommands.push(cmd);
+        return undefined;
+      },
+    });
+    const subRes = await analyzeStorage(subTransport, { path: "/sdcard/Download", minSizeMb: 10 });
+    expect(subRes.excludedPaths).toEqual([]);
+    expect(subRes.largestFiles).toEqual([
+      { path: "/sdcard/Download/unindexed.bin", sizeBytes: 12 * 1024 * 1024, sizeMb: 12 },
+    ]);
+    expect(subCommands.some((c) => c.includes("'content' 'query'"))).toBe(false);
+  });
+
+  it("handles MediaStore 'No result found.' cleanly without falling back to find, and merges Android/media awk summary into topDirectories before slicing", async () => {
+    const { transport, commands } = createVirtualStorageTransport({
+      initialNodes: {
+        "/sdcard/Movies": { kind: "dir" },
+        "/sdcard/Movies/small.mp4": { kind: "file", sizeBytes: 2 * 1024 * 1024 },
+        "/sdcard/Pictures": { kind: "dir" },
+        "/sdcard/Pictures/pic.jpg": { kind: "file", sizeBytes: 1 * 1024 * 1024 },
+        "/sdcard/Android": { kind: "dir" },
+        "/sdcard/Android/media": { kind: "dir" },
+        "/sdcard/Android/media/com.whatsapp": { kind: "dir" },
+        "/sdcard/Android/media/com.whatsapp/clip.mp4": {
+          kind: "file",
+          sizeBytes: 8 * 1024 * 1024,
+        },
+      },
+    });
+
+    const result = await analyzeStorage(transport, { path: "/sdcard", limit: 2, minSizeMb: 50 });
+    expect(result.largestFiles).toEqual([]);
+    expect(result.excludedPaths).toEqual([STORAGE_ANDROID_DATA_ROOT, STORAGE_ANDROID_OBB_ROOT]);
+    expect(result.topDirectories).toEqual([
+      { path: STORAGE_ANDROID_MEDIA_ROOT, sizeBytes: 8 * 1024 * 1024, sizeMb: 8 },
+      { path: "/sdcard/Movies", sizeBytes: expect.any(Number), sizeMb: 2 },
+    ]);
+    expect(
+      commands.some((c) => c.startsWith("'find' '-H' '/sdcard'") && c.includes("'-type' 'f'")),
+    ).toBe(false);
+  });
+
+  it("falls back automatically to pruned find when MediaStore fails or returns unusable output, and records Android/media in excludedPaths when awk summary fails", async () => {
+    const baseNodes: Readonly<Record<string, VirtualNode>> = {
+      "/sdcard/Movies": { kind: "dir" },
+      "/sdcard/Movies/film.mp4": { kind: "file", sizeBytes: 40 * 1024 * 1024 },
+      "/sdcard/Android": { kind: "dir" },
+      "/sdcard/Android/data": { kind: "dir" },
+      "/sdcard/Android/data/com.app": { kind: "dir" },
+      "/sdcard/Android/data/com.app/big.bin": { kind: "file", sizeBytes: 80 * 1024 * 1024 },
+      "/sdcard/Android/obb": { kind: "dir" },
+      "/sdcard/Android/obb/com.game": { kind: "dir" },
+      "/sdcard/Android/obb/com.game/main.obb": { kind: "file", sizeBytes: 70 * 1024 * 1024 },
+      "/sdcard/Android/media": { kind: "dir" },
+      "/sdcard/Android/media/com.whatsapp": { kind: "dir" },
+      "/sdcard/Android/media/com.whatsapp/chat.mp4": {
+        kind: "file",
+        sizeBytes: 30 * 1024 * 1024,
+      },
+    };
+
+    // Case 1: Both MediaStore queries fail (provider error) -> Android/media added to excludedPaths
+    // and fallback find prunes /sdcard/Android entirely
+    const { transport: bothFailTransport, commands: bothFailCmds } = createVirtualStorageTransport({
+      initialNodes: baseNodes,
+      mediaStore: false,
+    });
+    const bothFailRes = await analyzeStorage(bothFailTransport, { path: "/sdcard", minSizeMb: 10 });
+    expect(bothFailRes.excludedPaths).toEqual([
+      STORAGE_ANDROID_DATA_ROOT,
+      STORAGE_ANDROID_MEDIA_ROOT,
+      STORAGE_ANDROID_OBB_ROOT,
+    ]);
+    expect(bothFailRes.largestFiles).toEqual([
+      { path: "/sdcard/Movies/film.mp4", sizeBytes: 40 * 1024 * 1024, sizeMb: 40 },
+    ]);
+    expect(
+      bothFailCmds.some(
+        (c) =>
+          c.startsWith("'find' '-H' '/sdcard'") &&
+          c.includes("'-path' '/sdcard/Android' '-prune' '-o'"),
+      ),
+    ).toBe(true);
+
+    // Case 2: Android/media awk summary succeeds, ONLY largestFiles MediaStore fails (empty output)
+    // -> fallback find prunes only Android/data and Android/obb, keeping Android/media files
+    const { transport: largestOnlyFailTransport, commands: largestOnlyFailCmds } =
+      createVirtualStorageTransport({
+        initialNodes: baseNodes,
+        onShell: (cmd) => {
+          if (cmd.includes("'content' 'query'") && cmd.includes("'_size:_data'")) {
+            return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+          }
+          return undefined;
+        },
+      });
+    const partialRes = await analyzeStorage(largestOnlyFailTransport, {
+      path: "/sdcard",
+      minSizeMb: 10,
+    });
+    expect(partialRes.excludedPaths).toEqual([
+      STORAGE_ANDROID_DATA_ROOT,
+      STORAGE_ANDROID_OBB_ROOT,
+    ]);
+    expect(partialRes.largestFiles).toEqual([
+      { path: "/sdcard/Movies/film.mp4", sizeBytes: 40 * 1024 * 1024, sizeMb: 40 },
+      {
+        path: "/sdcard/Android/media/com.whatsapp/chat.mp4",
+        sizeBytes: 30 * 1024 * 1024,
+        sizeMb: 30,
+      },
+    ]);
+    expect(
+      largestOnlyFailCmds.some(
+        (c) =>
+          c.startsWith("'find' '-H' '/sdcard'") &&
+          c.includes("'-path' '/sdcard/Android/data' '-prune' '-o'") &&
+          c.includes("'-path' '/sdcard/Android/obb' '-prune' '-o'"),
+      ),
+    ).toBe(true);
+
+    // Case 3: MediaStore fails with includeAndroid: true -> unpruned find includes everything
+    const { transport: includeFailTransport, commands: includeFailCmds } =
+      createVirtualStorageTransport({
+        initialNodes: baseNodes,
+        mediaStore: false,
+      });
+    const includeFailRes = await analyzeStorage(includeFailTransport, {
+      path: "/sdcard",
+      minSizeMb: 10,
+      includeAndroid: true,
+    });
+    expect(includeFailRes.excludedPaths).toEqual([]);
+    expect(includeFailRes.largestFiles.map((f) => f.path)).toEqual([
+      "/sdcard/Android/data/com.app/big.bin",
+      "/sdcard/Android/obb/com.game/main.obb",
+      "/sdcard/Movies/film.mp4",
+      "/sdcard/Android/media/com.whatsapp/chat.mp4",
+    ]);
+    expect(
+      includeFailCmds.some((c) => c.startsWith("'find' '-H' '/sdcard' '-type' 'f'")),
+    ).toBe(true);
+
+    // Case 4: ONLY Android/media awk sum fails while MediaStore largestFiles succeeds
+    // -> excludedPaths includes /sdcard/Android/media AND largestFiles consistently excludes it
+    const { transport: sumOnlyFailTransport, commands: sumOnlyFailCmds } =
+      createVirtualStorageTransport({
+        initialNodes: baseNodes,
+        onShell: (cmd) => {
+          if (cmd.includes("'content' 'query'") && cmd.includes("'-F' '_size='")) {
+            return { stdout: "", stderr: "", exitCode: 2, truncated: false };
+          }
+          return undefined;
+        },
+      });
+    const sumOnlyFailRes = await analyzeStorage(sumOnlyFailTransport, {
+      path: "/sdcard",
+      minSizeMb: 10,
+    });
+    expect(sumOnlyFailRes.excludedPaths).toEqual([
+      STORAGE_ANDROID_DATA_ROOT,
+      STORAGE_ANDROID_MEDIA_ROOT,
+      STORAGE_ANDROID_OBB_ROOT,
+    ]);
+    expect(sumOnlyFailRes.topDirectories.map((d) => d.path)).toEqual(["/sdcard/Movies"]);
+    expect(sumOnlyFailRes.largestFiles).toEqual([
+      { path: "/sdcard/Movies/film.mp4", sizeBytes: 40 * 1024 * 1024, sizeMb: 40 },
+    ]);
+    expect(
+      sumOnlyFailCmds.some((c) => c.startsWith("'find' '-H' '/sdcard'") && c.includes("'-type' 'f'")),
+    ).toBe(false);
+
+    // Case 5: MediaStore producer exits non-zero after printing partial valid rows (empty stderr)
+    // -> awk sentinel propagates exitCode=2 and analyzeStorage falls back cleanly to pruned find
+    const { transport: partialCrashTransport, commands: partialCrashCmds } =
+      createVirtualStorageTransport({
+        initialNodes: baseNodes,
+        onShell: (cmd) => {
+          if (cmd.includes("'content' 'query'") && cmd.includes("'_size:_data'")) {
+            return {
+              stdout: "Row: 0 _size=12582912, _data=/storage/emulated/0/Movies/partial.mp4\n",
+              stderr: "",
+              exitCode: 2,
+              truncated: false,
+            };
+          }
+          return undefined;
+        },
+      });
+    const partialCrashRes = await analyzeStorage(partialCrashTransport, {
+      path: "/sdcard",
+      minSizeMb: 10,
+    });
+    expect(partialCrashRes.largestFiles).toEqual([
+      { path: "/sdcard/Movies/film.mp4", sizeBytes: 40 * 1024 * 1024, sizeMb: 40 },
+      {
+        path: "/sdcard/Android/media/com.whatsapp/chat.mp4",
+        sizeBytes: 30 * 1024 * 1024,
+        sizeMb: 30,
+      },
+    ]);
+    expect(
+      partialCrashCmds.some(
+        (c) =>
+          c.startsWith("'find' '-H' '/sdcard'") &&
+          c.includes("'-path' '/sdcard/Android/data' '-prune' '-o'"),
+      ),
+    ).toBe(true);
+
+    // Case 5b: Legacy shell transport without exit code support (exitCode: null) + partial valid stdout
+    // + empty stderr -> must NOT trust partial rows; falls back cleanly to pruned find
+    const { transport: nullExitTransport, commands: nullExitCmds } = createVirtualStorageTransport({
+      initialNodes: baseNodes,
+      onShell: (cmd) => {
+        if (cmd.includes("'content' 'query'") && cmd.includes("'_size:_data'")) {
+          return {
+            stdout: "Row: 0 _size=12582912, _data=/storage/emulated/0/Movies/partial.mp4\n",
+            stderr: "",
+            exitCode: null,
+            truncated: false,
+          };
+        }
+        return undefined;
+      },
+    });
+    const nullExitRes = await analyzeStorage(nullExitTransport, {
+      path: "/sdcard",
+      minSizeMb: 10,
+    });
+    expect(nullExitRes.largestFiles).toEqual([
+      { path: "/sdcard/Movies/film.mp4", sizeBytes: 40 * 1024 * 1024, sizeMb: 40 },
+      {
+        path: "/sdcard/Android/media/com.whatsapp/chat.mp4",
+        sizeBytes: 30 * 1024 * 1024,
+        sizeMb: 30,
+      },
+    ]);
+    expect(
+      nullExitCmds.some(
+        (c) =>
+          c.startsWith("'find' '-H' '/sdcard'") &&
+          c.includes("'-path' '/sdcard/Android/data' '-prune' '-o'"),
+      ),
+    ).toBe(true);
+
+    // Case 6: MediaStore hits row cap while excluded rows consume slots, leaving < limit eligible
+    // -> falls back to pruned find so eligible files past position 500 are not dropped
+    const cappedNodes: Record<string, VirtualNode> = {
+      "/sdcard/Movies": { kind: "dir" },
+      "/sdcard/.palmo-trash": { kind: "dir" },
+      "/sdcard/.palmo-trash/h1": { kind: "dir" },
+    };
+    for (let i = 0; i < 499; i += 1) {
+      cappedNodes[`/sdcard/.palmo-trash/h1/${String(i).padStart(3, "0")}_old.bin`] = {
+        kind: "file",
+        sizeBytes: (900 - i) * 1024 * 1024,
+      };
+    }
+    for (let i = 1; i <= 5; i += 1) {
+      cappedNodes[`/sdcard/Movies/real_${i}.mp4`] = {
+        kind: "file",
+        sizeBytes: (100 - i) * 1024 * 1024,
+      };
+    }
+    const { transport: cappedTransport, commands: cappedCmds } = createVirtualStorageTransport({
+      initialNodes: cappedNodes,
+    });
+    const cappedRes = await analyzeStorage(cappedTransport, {
+      path: "/sdcard",
+      limit: 5,
+      minSizeMb: 10,
+    });
+    expect(cappedRes.largestFiles).toHaveLength(5);
+    expect(cappedRes.largestFiles.map((f) => f.path)).toEqual([
+      "/sdcard/Movies/real_1.mp4",
+      "/sdcard/Movies/real_2.mp4",
+      "/sdcard/Movies/real_3.mp4",
+      "/sdcard/Movies/real_4.mp4",
+      "/sdcard/Movies/real_5.mp4",
+    ]);
+    expect(
+      cappedCmds.some(
+        (c) =>
+          c.startsWith("'find' '-H' '/sdcard'") &&
+          c.includes("'-path' '/sdcard/Android/data' '-prune' '-o'"),
+      ),
+    ).toBe(true);
+  });
+
+  it("validates MediaStore awk programs strictly against synthetic inputs (and executes host awk when available)", () => {
+    expect(MEDIASTORE_ANDROID_MEDIA_SUM_AWK_PROGRAM).toContain("_size=NULL");
+    expect(MEDIASTORE_ANDROID_MEDIA_SUM_AWK_PROGRAM).toContain("__PALMO_CONTENT_OK__");
+    expect(MEDIASTORE_LARGEST_FILES_AWK_PROGRAM).toContain("__PALMO_MEDIASTORE_CAPPED__");
+    expect(MEDIASTORE_LARGEST_FILES_AWK_PROGRAM).toContain("__PALMO_CONTENT_OK__");
+
+    // Rejects invalid _size values (only digits or NULL allowed) and bare capped sentinel
+    expect(
+      parseMediaStoreLargestFilesOutput(
+        "Row: 0 _size=abc, _data=/storage/emulated/0/Movies/a.mp4\n",
+        "/sdcard",
+        { minSizeBytes: 0, limit: 10 },
+      ),
+    ).toEqual({ ok: false, files: [], capped: false, rawRowCount: 0 });
+    expect(
+      parseMediaStoreLargestFilesOutput("__PALMO_MEDIASTORE_CAPPED__\n", "/sdcard", {
+        minSizeBytes: 0,
+        limit: 10,
+      }),
+    ).toEqual({ ok: false, files: [], capped: false, rawRowCount: 0 });
+
+    const awkProbe = spawnSync("awk", ["BEGIN { exit 0 }"], { encoding: "utf8" });
+    if (awkProbe.error === undefined && awkProbe.status === 0) {
+      const runSumAwk = (input: string) =>
+        spawnSync("awk", ["-F", "_size=", MEDIASTORE_ANDROID_MEDIA_SUM_AWK_PROGRAM], {
+          input,
+          encoding: "utf8",
+        });
+      const runLargestAwk = (input: string, cap = 2) =>
+        spawnSync("awk", ["-v", `cap=${cap}`, MEDIASTORE_LARGEST_FILES_AWK_PROGRAM], {
+          input,
+          encoding: "utf8",
+        });
+
+      expect(
+        runSumAwk("Row: 0 _size=1000\r\nRow: 1 _size=NULL\r\nRow: 2 _size=2500\n__PALMO_CONTENT_OK__\n"),
+      ).toMatchObject({ status: 0, stdout: "3500 2\n" });
+      expect(runSumAwk("No result found.\n__PALMO_CONTENT_OK__\n")).toMatchObject({
+        status: 0,
+        stdout: "0 0\n",
+      });
+      expect(runSumAwk("__PALMO_CONTENT_OK__\n").status).toBe(2);
+      expect(runSumAwk("Row: 0 _size=1000\n").status).toBe(2);
+      expect(runSumAwk("Row: 0 _size=abc\n__PALMO_CONTENT_OK__\n").status).toBe(2);
+      expect(runSumAwk("No result found.\nRow: 0 _size=100\n__PALMO_CONTENT_OK__\n").status).toBe(2);
+
+      expect(
+        runLargestAwk(
+          "Row: 0 _size=50, _data=/storage/emulated/0/a, b = c \r\nRow: 1 _size=40, _data=/storage/emulated/0/d\nRow: 2 _size=30, _data=/storage/emulated/0/e\n__PALMO_CONTENT_OK__\n",
+          2,
+        ),
+      ).toMatchObject({
+        status: 0,
+        stdout:
+          "Row: 0 _size=50, _data=/storage/emulated/0/a, b = c \nRow: 1 _size=40, _data=/storage/emulated/0/d\n__PALMO_MEDIASTORE_CAPPED__\n",
+      });
+      expect(runLargestAwk("Row: 0 _size=50, _data=/storage/emulated/0/a\n", 2).status).toBe(2);
+      expect(runLargestAwk("__PALMO_CONTENT_OK__\n", 2).status).toBe(2);
+      expect(
+        runLargestAwk("Row: 0 _size=abc, _data=/storage/emulated/0/a\n__PALMO_CONTENT_OK__\n", 2)
+          .status,
+      ).toBe(2);
+      expect(runLargestAwk("No result found.\n__PALMO_CONTENT_OK__\n", 2)).toMatchObject({
+        status: 0,
+        stdout: "No result found.\n",
+      });
+    }
+  });
+
+  it("enforces an 8 KB UTF-8 JSON budget in formatBoundedStorageAnalyzeResult with explicit truncation metadata for long paths", async () => {
+    const longSegment = `pasta_ação_café_${"x".repeat(130)}`;
+    const initialNodes: Record<string, VirtualNode> = {
+      "/sdcard/Download": { kind: "dir" },
+      "/sdcard/.palmo-trash": { kind: "dir" },
+    };
+    for (let i = 1; i <= 20; i += 1) {
+      const idx = String(i).padStart(2, "0");
+      const dir = `/sdcard/${longSegment}_${idx}`;
+      initialNodes[dir] = { kind: "dir" };
+      initialNodes[`${dir}/video_${idx}.mp4`] = {
+        kind: "file",
+        sizeBytes: (20 + i) * 1024 * 1024,
+      };
+      initialNodes[`/sdcard/Download/${longSegment}_installer_${idx}.apk`] = {
+        kind: "file",
+        sizeBytes: (1 + i) * 1024 * 1024,
+      };
+    }
+
+    const { transport } = createVirtualStorageTransport({
+      initialNodes,
+      diskstats: "App Size: 42949672960\nPhotos Size: 107374182400\n",
+    });
+    const full = await analyzeStorage(transport, { path: "/sdcard", limit: 20, minSizeMb: 10 });
+    expect(Buffer.byteLength(JSON.stringify(full), "utf8")).toBeGreaterThan(
+      DEFAULT_MCP_STORAGE_ANALYZE_MAX_BYTES,
+    );
+
+    const bounded = formatBoundedStorageAnalyzeResult(full);
+    const boundedBytes = Buffer.byteLength(JSON.stringify(bounded), "utf8");
+    expect(boundedBytes).toBeLessThanOrEqual(DEFAULT_MCP_STORAGE_ANALYZE_MAX_BYTES);
+    expect(bounded.truncated).toBe(true);
+    expect(bounded.omittedCounts).toBeDefined();
+    expect(
+      (bounded.omittedCounts?.topDirectories ?? 0) +
+        (bounded.omittedCounts?.largestFiles ?? 0) +
+        (bounded.omittedCounts?.staleApks ?? 0),
+    ).toBeGreaterThan(0);
+    expect(bounded.topDirectories.length + (bounded.omittedCounts?.topDirectories ?? 0)).toBe(
+      full.topDirectories.length,
+    );
+    expect(bounded.largestFiles.length + (bounded.omittedCounts?.largestFiles ?? 0)).toBe(
+      full.largestFiles.length,
+    );
+    expect(
+      bounded.cleanupCandidates.staleApks.length + (bounded.omittedCounts?.staleApks ?? 0),
+    ).toBe(full.cleanupCandidates.staleApks.length);
+    expect(bounded.storageSummary).toEqual(full.storageSummary);
+    expect(bounded.excludedPaths).toEqual(full.excludedPaths);
+  });
+
+  it("parses dumpsys diskstats scalar totals (ignoring package arrays) and returns null gracefully on failures", async () => {
+    const realisticDiskstats = [
+      "Latency: 1ms [512B Data Write]",
+      "Recent Disk Write Speed (kB/s) = 45678",
+      "Data-Free: 195123456K / 489123456K total = 39% free",
+      "App Size: 42949672960",
+      "App Data Size: 21474836480",
+      "App Cache Size: 5368709120",
+      "Photos Size: 107374182400",
+      "Videos Size: 53687091200",
+      "Audio Size: 1073741824",
+      "Downloads Size: 3221225472",
+      "System Size: 12884901888",
+      "Other Size: 2147483648",
+      `Package Names: [${Array.from({ length: 300 }, (_, i) => `"com.example.pkg${i}"`).join(",")}]`,
+      `App Sizes: [${Array.from({ length: 300 }, (_, i) => String(1000000 + i)).join(",")}]`,
+      `App Data Sizes: [${Array.from({ length: 300 }, (_, i) => String(500000 + i)).join(",")}]`,
+      `Cache Sizes: [${Array.from({ length: 300 }, (_, i) => String(250000 + i)).join(",")}]`,
+    ].join("\n");
+
+    const { transport } = createVirtualStorageTransport({
+      initialNodes: { "/sdcard/Download": { kind: "dir" } },
+      diskstats: realisticDiskstats,
+    });
+    const analyzed = await analyzeStorage(transport, { path: "/sdcard" });
+    expect(analyzed.storageSummary).toEqual({
+      appSizeMb: 40960,
+      appDataSizeMb: 20480,
+      appCacheSizeMb: 5120,
+      photosSizeMb: 102400,
+      videosSizeMb: 51200,
+      audioSizeMb: 1024,
+      downloadsSizeMb: 3072,
+      otherSizeMb: 2048,
+    });
+    expect(JSON.stringify(analyzed)).not.toContain("com.example.pkg");
+
+    // Partial / negative / unrecognized diskstats
+    expect(
+      parseDiskstatsSummary("App Size: 1048576\nDownloads Size: 0\nOther Size: -1\n"),
+    ).toEqual({
+      appSizeMb: 1,
+      appDataSizeMb: null,
+      appCacheSizeMb: null,
+      photosSizeMb: null,
+      videosSizeMb: null,
+      audioSizeMb: null,
+      downloadsSizeMb: 0,
+      otherSizeMb: null,
+    });
+    expect(parseDiskstatsSummary("Latency: 1ms\nNo recognized fields\n")).toBeNull();
+    expect(parseMediaStoreSummaryOutput("5690831667 20409\n")).toEqual({
+      sizeBytes: 5690831667,
+      fileCount: 20409,
+    });
+    expect(parseMediaStoreSummaryOutput("Error while accessing provider\n")).toBeNull();
+    expect(parseMediaStoreSummaryOutput("100 1\n200 2\n")).toBeNull();
+    expect(
+      parseMediaStoreLargestFilesOutput("Error while accessing provider:media\n", "/sdcard", {
+        minSizeBytes: 0,
+        limit: 10,
+      }),
+    ).toEqual({ ok: false, files: [], capped: false, rawRowCount: 0 });
+    expect(
+      parseMediaStoreLargestFilesOutput("No result found.\n", "/sdcard", {
+        minSizeBytes: 0,
+        limit: 10,
+      }),
+    ).toEqual({ ok: true, files: [], capped: false, rawRowCount: 0 });
+
+    // Truncated or throwing diskstats degrades cleanly to null
+    const { transport: badDiskstatsTransport } = createVirtualStorageTransport({
+      initialNodes: { "/sdcard/Download": { kind: "dir" } },
+      onShell: (cmd) => {
+        if (cmd === "'dumpsys' 'diskstats'") {
+          return { stdout: "App Size: 1048576\n", stderr: "", exitCode: 0, truncated: true };
+        }
+        return undefined;
+      },
+    });
+    const degraded = await analyzeStorage(badDiskstatsTransport, { path: "/sdcard" });
+    expect(degraded.storageSummary).toBeNull();
+
+    // Overflow minSizeMb rejected cleanly before touching ADB
+    await expect(
+      analyzeStorage(transport, { path: "/sdcard", minSizeMb: 1e300 }),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENTS", retryable: false });
+  });
+
+  it("keeps default analyze (limit=20, with diskstats & Android/media) and list (limit=50) JSON payloads comfortably under 8 KB", async () => {
     const initialNodes: Record<string, VirtualNode> = {
       "/sdcard/Download": { kind: "dir", mtime: 1_700_000_000 },
+      "/sdcard/Android": { kind: "dir", mtime: 1_700_000_000 },
+      "/sdcard/Android/media": { kind: "dir", mtime: 1_700_000_000 },
+      "/sdcard/Android/media/com.whatsapp": { kind: "dir", mtime: 1_700_000_000 },
+      "/sdcard/Android/media/com.whatsapp/backup.mp4": {
+        kind: "file",
+        sizeBytes: 500 * 1024 * 1024,
+        mtime: 1_700_000_000,
+      },
       "/sdcard/.palmo-trash": { kind: "dir", mtime: 1_700_000_000 },
     };
     for (let i = 1; i <= 20; i += 1) {
@@ -1304,13 +2136,28 @@ describe("analyzeStorage & listStorage (read-only metadata)", () => {
       };
     }
 
-    const { transport } = createVirtualStorageTransport({ initialNodes });
+    const diskstats = [
+      "App Size: 42949672960",
+      "App Data Size: 21474836480",
+      "App Cache Size: 5368709120",
+      "Photos Size: 107374182400",
+      "Videos Size: 53687091200",
+      "Audio Size: 1073741824",
+      "Downloads Size: 3221225472",
+      "Other Size: 2147483648",
+      `Package Names: [${Array.from({ length: 200 }, (_, i) => `"com.pkg.${i}"`).join(",")}]`,
+      `App Sizes: [${Array.from({ length: 200 }, (_, i) => String(i * 4096)).join(",")}]`,
+    ].join("\n");
+
+    const { transport } = createVirtualStorageTransport({ initialNodes, diskstats });
     const analyzed = await analyzeStorage(transport, { path: "/sdcard" });
     const listed = await listStorage(transport, { path: "/sdcard/Download" });
 
     expect(analyzed.topDirectories).toHaveLength(20);
     expect(analyzed.largestFiles).toHaveLength(20);
     expect(analyzed.cleanupCandidates.staleApks).toHaveLength(20);
+    expect(analyzed.storageSummary).not.toBeNull();
+    expect(analyzed.excludedPaths).toEqual([STORAGE_ANDROID_DATA_ROOT, STORAGE_ANDROID_OBB_ROOT]);
     expect(listed.entries).toHaveLength(50);
 
     const analyzeBytes = Buffer.byteLength(JSON.stringify(analyzed), "utf8");

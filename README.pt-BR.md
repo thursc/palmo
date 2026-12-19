@@ -123,7 +123,8 @@ palmo undo <historyId>                                       # Reverte pacotes, 
 Inspecione metadados do armazenamento compartilhado do usuário (sem ler conteúdo de arquivos) e organize ou coloque itens em quarentena reversível, sem `rm -rf`:
 
 ```bash
-palmo storage analyze --path /sdcard --limit 20 --min-size-mb 10   # Maiores pastas, maiores arquivos, APKs candidatos em Download e lixeira
+palmo storage analyze --path /sdcard --limit 20 --min-size-mb 10   # Análise híbrida rápida (MediaStore + diskstats + pastas, APKs e lixeira)
+palmo storage analyze --include-android                            # Inclui /sdcard/Android/data e /sdcard/Android/obb (mais lento no FUSE)
 palmo storage list --path /sdcard/Download --limit 50              # Entradas diretas (apenas metadados)
 palmo storage trash /sdcard/Download/old.apk                       # Simulação (--dry-run padrão)
 palmo storage trash /sdcard/Download/old.apk --apply               # Move para /sdcard/.palmo-trash/<historyId>/
@@ -131,6 +132,7 @@ palmo storage move /sdcard/Download/doc.pdf /sdcard/Documents/doc.pdf --apply  #
 palmo undo <historyId>                                             # Restaura arquivos movidos ou em quarentena na ordem inversa
 ```
 
+- **Análise rápida amigável a FUSE:** `storage analyze` em `/sdcard` ignora por padrão as árvores FUSE lentas `/sdcard/Android/data` e `/sdcard/Android/obb` (informando-as em `excludedPaths`; use `--include-android` / `includeAndroid: true` para incluir), sumariza `/sdcard/Android/media` e `largestFiles` via índice somente-leitura do `MediaStore` com fallback automático para `find`, e adiciona totais agregados best-effort do `dumpsys diskstats` (`storageSummary`).
 - **Sandbox de caminho:** restrito estritamente a `/sdcard` (e `/storage/emulated/0`, canonizado para `/sdcard`); rejeita traversal (`..`/`.`), symlinks, sobrescritas, a raiz `/sdcard` e mutações dentro de `/sdcard/.palmo-trash`.
 - **Proteção `strict` (`--mode strict|open`):** o modo `strict` (padrão) bloqueia `trash` e `move` em `/sdcard/DCIM` (incluindo `DCIM/Camera`), `/sdcard/Android/data`, `/sdcard/Android/obb`, `Databases`/`Backups` do WhatsApp e qualquer ancestral que os contenha (respeitando `PALMO_FORCE_STRICT=1`).
 

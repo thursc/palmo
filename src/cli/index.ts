@@ -148,6 +148,7 @@ interface ParsedCliArgs {
   readonly storagePath?: string;
   readonly storageLimit?: number;
   readonly storageMinSizeMb?: number;
+  readonly storageIncludeAndroid?: boolean;
   readonly storageApply?: boolean;
   readonly storageMode?: GuardMode;
   readonly deviceSerial?: string;
@@ -276,6 +277,7 @@ export function formatHelpText(version = getCliVersion()): string {
     "  --path <path>            Target /sdcard directory for storage analyze|list (default: /sdcard)",
     "  --limit <n>              Max entries for storage analyze (default: 20) or list (default: 50, max: 200)",
     "  --min-size-mb <n>        Min file size in MB for storage analyze largestFiles (default: 10)",
+    "  --include-android        Include /sdcard/Android/data and /sdcard/Android/obb in storage analyze (slower)",
     "  --dry-run | --apply      Preview (default) or execute storage trash|move with undo history",
     "  --mode <strict|open>     Storage guard mode for trash|move (default: strict)",
     "",
@@ -405,6 +407,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let storagePath: string | undefined;
   let storageLimit: number | undefined;
   let storageMinSizeMb: number | undefined;
+  let storageIncludeAndroid = false;
   let deviceSerial: string | undefined;
   let appFilter: AppListFilter | undefined;
   let appQuery: string | undefined;
@@ -942,6 +945,11 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       continue;
     }
 
+    if (arg === "--include-android") {
+      storageIncludeAndroid = true;
+      continue;
+    }
+
     if (arg.startsWith("-")) {
       throw new PalmoError({
         code: "INVALID_ARGUMENTS",
@@ -1080,6 +1088,14 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     throw new PalmoError({
       code: "INVALID_ARGUMENTS",
       message: 'Option "--min-size-mb" is only valid for "palmo storage analyze".',
+      retryable: false,
+    });
+  }
+
+  if (storageIncludeAndroid && !(command === "storage" && storageSubcommand === "analyze")) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Option "--include-android" is only valid for "palmo storage analyze".',
       retryable: false,
     });
   }
@@ -1307,6 +1323,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     storagePath?: string;
     storageLimit?: number;
     storageMinSizeMb?: number;
+    storageIncludeAndroid?: boolean;
     storageApply?: boolean;
     storageMode?: GuardMode;
     deviceSerial?: string;
@@ -1346,6 +1363,9 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     }
     if (storageMinSizeMb !== undefined) {
       parsedResult.storageMinSizeMb = storageMinSizeMb;
+    }
+    if (storageIncludeAndroid) {
+      parsedResult.storageIncludeAndroid = true;
     }
     if (isStorageMutation) {
       parsedResult.storageApply = applyFlag;
@@ -1729,8 +1749,29 @@ function formatVerifyProfileText(result: VerifyProfileResult): string {
 function formatStorageAnalyzeText(result: StorageAnalyzeResult): string {
   const lines: string[] = [
     `Storage:   ${result.path} on ${result.serial} (limit=${result.limit}, minSizeMb=${result.minSizeMb})`,
-    `Top dirs:  ${result.topDirectories.length}`,
   ];
+
+  if (result.excludedPaths.length > 0) {
+    lines.push(`Excluded:  ${result.excludedPaths.join(", ")}`);
+  }
+
+  if (result.storageSummary !== null) {
+    const summaryParts: string[] = [];
+    const s = result.storageSummary;
+    if (s.appSizeMb !== null) summaryParts.push(`apps=${s.appSizeMb} MB`);
+    if (s.appDataSizeMb !== null) summaryParts.push(`appData=${s.appDataSizeMb} MB`);
+    if (s.appCacheSizeMb !== null) summaryParts.push(`appCache=${s.appCacheSizeMb} MB`);
+    if (s.photosSizeMb !== null) summaryParts.push(`photos=${s.photosSizeMb} MB`);
+    if (s.videosSizeMb !== null) summaryParts.push(`videos=${s.videosSizeMb} MB`);
+    if (s.audioSizeMb !== null) summaryParts.push(`audio=${s.audioSizeMb} MB`);
+    if (s.downloadsSizeMb !== null) summaryParts.push(`downloads=${s.downloadsSizeMb} MB`);
+    if (s.otherSizeMb !== null) summaryParts.push(`other=${s.otherSizeMb} MB`);
+    if (summaryParts.length > 0) {
+      lines.push(`Diskstats: ${summaryParts.join(", ")}`);
+    }
+  }
+
+  lines.push(`Top dirs:  ${result.topDirectories.length}`);
 
   for (const dir of result.topDirectories) {
     lines.push(`  - ${dir.sizeMb} MB  ${dir.path}`);
@@ -2364,6 +2405,7 @@ export async function runCli(
           path?: string;
           limit?: number;
           minSizeMb?: number;
+          includeAndroid?: boolean;
         } = {};
         if (parsed.deviceSerial !== undefined) {
           analyzeOpts.serial = parsed.deviceSerial;
@@ -2376,6 +2418,9 @@ export async function runCli(
         }
         if (parsed.storageMinSizeMb !== undefined) {
           analyzeOpts.minSizeMb = parsed.storageMinSizeMb;
+        }
+        if (parsed.storageIncludeAndroid === true) {
+          analyzeOpts.includeAndroid = true;
         }
         const result = await analyzeStorage(transport, analyzeOpts as AnalyzeStorageOptions);
         return {
