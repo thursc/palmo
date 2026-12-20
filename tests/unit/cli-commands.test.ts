@@ -1901,7 +1901,94 @@ describe("CLI storage subcommands", () => {
     expect(helpRes.stdout).toContain("storage <subcommand>");
     expect(helpRes.stdout).toContain("--include-android");
     expect(helpRes.stdout).toContain("10 tools");
+    expect(helpRes.stdout).toContain("PALMO_DEVICE");
 
     expect(createTransport).not.toHaveBeenCalled();
+  });
+
+  it("supports PALMO_DEVICE precedence, enriched AMBIGUOUS_DEVICE, and safe undo in CLI", async () => {
+    const dataDir = createTempDataDir();
+    const { transport } = makeFixtureTransport({
+      devices: [
+        { serial: "DEV-1", state: "device", model: "Pixel_9" },
+        { serial: "DEV-2", state: "device" },
+      ],
+    });
+
+    // AMBIGUOUS_DEVICE includes model when present and omits it when absent
+    const ambRes = await runCli(["info", "--json"], {
+      createTransport: () => transport,
+      env: { PALMO_DEVICE: "   " },
+    });
+    expect(ambRes.exitCode).toBe(1);
+    expect(JSON.parse(ambRes.stderr)).toMatchObject({
+      error: {
+        code: "AMBIGUOUS_DEVICE",
+        retryable: false,
+        message:
+          "Multiple Android devices connected: DEV-1 (device, model=Pixel_9), DEV-2 (device). Specify one via device (MCP), --device <serial> (CLI), or PALMO_DEVICE.",
+      },
+    });
+
+    // palmo devices ignores PALMO_DEVICE and lists all connected devices
+    const devicesRes = await runCli(["devices", "--json"], {
+      createTransport: () => transport,
+      env: { PALMO_DEVICE: "DEV-2" },
+    });
+    expect(devicesRes.exitCode).toBe(0);
+    const devicesJson = JSON.parse(devicesRes.stdout) as {
+      devices: Array<{ serial: string }>;
+    };
+    expect(devicesJson.devices.map((d) => d.serial)).toEqual(["DEV-1", "DEV-2"]);
+
+    // PALMO_DEVICE selects target device when --device is omitted
+    const infoEnvRes = await runCli(["info", "--json"], {
+      createTransport: () => transport,
+      env: { PALMO_DEVICE: "  DEV-2  " },
+    });
+    expect(infoEnvRes.exitCode).toBe(0);
+    expect(JSON.parse(infoEnvRes.stdout)).toMatchObject({ serial: "DEV-2" });
+
+    // Explicit --device overrides PALMO_DEVICE
+    const infoOverrideRes = await runCli(["info", "--device", "DEV-1", "--json"], {
+      createTransport: () => transport,
+      env: { PALMO_DEVICE: "DEV-2" },
+    });
+    expect(infoOverrideRes.exitCode).toBe(0);
+    expect(JSON.parse(infoOverrideRes.stdout)).toMatchObject({ serial: "DEV-1" });
+
+    // undo respects PALMO_DEVICE and blocks DEVICE_MISMATCH
+    const store = new HistoryStore({ dataDir });
+    await store.save({
+      id: "cli_env_undo",
+      createdAt: "2026-12-20T12:00:00.000Z",
+      serial: "DEV-1",
+      source: "debloat",
+      entries: [
+        { type: "package_disable", pkg: "com.example.app", previousState: "enabled" },
+      ],
+    });
+
+    const undoMismatch = await runCli(["undo", "cli_env_undo", "--json"], {
+      createTransport: () => transport,
+      dataDir,
+      env: { PALMO_DEVICE: "DEV-2" },
+    });
+    expect(undoMismatch.exitCode).toBe(1);
+    expect(JSON.parse(undoMismatch.stderr)).toMatchObject({
+      error: { code: "DEVICE_MISMATCH", retryable: false },
+    });
+
+    const undoMatch = await runCli(["undo", "cli_env_undo", "--json"], {
+      createTransport: () => transport,
+      dataDir,
+      env: { PALMO_DEVICE: "DEV-1" },
+    });
+    expect(undoMatch.exitCode).toBe(0);
+    expect(JSON.parse(undoMatch.stdout)).toMatchObject({
+      id: "cli_env_undo",
+      serial: "DEV-1",
+      revertedCount: 1,
+    });
   });
 });

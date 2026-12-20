@@ -137,6 +137,7 @@ export interface ApplyProfileOptions {
   readonly dryRun?: boolean;
   readonly policyOptions?: ProtectedPackageOptions;
   readonly uadCatalog?: UadCatalog;
+  readonly env?: NodeJS.ProcessEnv;
   readonly timeoutMs?: number;
 }
 
@@ -166,6 +167,7 @@ export interface ProfileDrift {
 
 export interface VerifyProfileOptions {
   readonly serial?: string;
+  readonly env?: NodeJS.ProcessEnv;
   readonly timeoutMs?: number;
 }
 
@@ -1563,7 +1565,7 @@ export async function applyProfile(
 ): Promise<ApplyProfileResult> {
   const profile = parseProfile(profileInput, profileInput?.name ?? "profile");
   const dryRun = options.dryRun ?? false;
-  const device = await resolveDevice(transport, options.serial);
+  const device = await resolveDevice(transport, options.serial, options.env);
 
   if (dryRun) {
     const inspection = await inspectProfileAgainstDevice(transport, device.serial, profile, {
@@ -1759,7 +1761,7 @@ export async function verifyProfile(
   options: VerifyProfileOptions = {},
 ): Promise<VerifyProfileResult> {
   const profile = parseProfile(profileInput, profileInput?.name ?? "profile");
-  const device = await resolveDevice(transport, options.serial);
+  const device = await resolveDevice(transport, options.serial, options.env);
 
   const inspection = await inspectProfileAgainstDevice(transport, device.serial, profile, {
     enforcePolicy: false,

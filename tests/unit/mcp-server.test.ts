@@ -2079,6 +2079,121 @@ describe("Palmo MCP server (stdio tools contract)", () => {
     expect(snapshotCache.size).toBe(0);
     expect(snapshotCache.get("EMU-001")).toBeUndefined();
   });
+
+  it("supports PALMO_DEVICE precedence, enriched AMBIGUOUS_DEVICE, safe undo, and pinned-serial tool descriptions", async () => {
+    const dataDir = createTempDir();
+    const { transport } = createMockTransport({
+      devices: [
+        { serial: "EMU-001", state: "device", model: "Pixel_9" },
+        { serial: "SAM-002", state: "device" },
+      ],
+    });
+
+    const store = new HistoryStore({ dataDir });
+    await store.save({
+      id: "mcp_env_undo",
+      createdAt: "2026-12-20T12:00:00.000Z",
+      serial: "EMU-001",
+      source: "debloat",
+      entries: [
+        { type: "package_disable", pkg: "com.example.user", previousState: "enabled" },
+      ],
+    });
+
+    const { client, close } = await connectTestClient({
+      transport,
+      dataDir,
+      env: { PALMO_DEVICE: "  SAM-002  " },
+    });
+
+    try {
+      // Verify refined device descriptions on all target-device tools
+      const listedTools = await client.listTools();
+      for (const tool of listedTools.tools) {
+        const props = tool.inputSchema.properties as
+          | Record<string, { description?: string }>
+          | undefined;
+        const deviceDesc = props?.device?.description ?? "";
+        if (tool.name === "device_list") {
+          expect(deviceDesc.length).toBeGreaterThan(0);
+        } else {
+          expect(deviceDesc).toContain("device_list");
+          expect(deviceDesc).toContain("PALMO_DEVICE");
+        }
+      }
+
+      // device_list ignores PALMO_DEVICE and returns all connected devices
+      const listRes = await client.callTool({ name: "device_list", arguments: {} });
+      expect(listRes.isError).not.toBe(true);
+      const listPayload = getSingleTextJson(listRes) as {
+        count: number;
+        devices: Array<{ serial: string }>;
+      };
+      expect(listPayload.count).toBe(2);
+      expect(listPayload.devices.map((d) => d.serial)).toEqual(["EMU-001", "SAM-002"]);
+
+      // Omitting device uses trimmed PALMO_DEVICE
+      const infoEnvRes = await client.callTool({ name: "device_info", arguments: {} });
+      expect(infoEnvRes.isError).not.toBe(true);
+      expect(getSingleTextJson(infoEnvRes)).toMatchObject({ serial: "SAM-002" });
+
+      // Explicit device overrides PALMO_DEVICE
+      const infoExplicitRes = await client.callTool({
+        name: "device_info",
+        arguments: { device: "EMU-001" },
+      });
+      expect(infoExplicitRes.isError).not.toBe(true);
+      expect(getSingleTextJson(infoExplicitRes)).toMatchObject({ serial: "EMU-001" });
+
+      // undo fails closed with DEVICE_MISMATCH when PALMO_DEVICE points to another device
+      const undoMismatchRes = await client.callTool({
+        name: "undo",
+        arguments: { historyId: "mcp_env_undo" },
+      });
+      expect(undoMismatchRes.isError).toBe(true);
+      expect(getSingleTextJson(undoMismatchRes)).toMatchObject({
+        error: { code: "DEVICE_MISMATCH", retryable: false },
+      });
+
+      // Explicit device on undo overrides mismatched PALMO_DEVICE and succeeds
+      const undoExplicitRes = await client.callTool({
+        name: "undo",
+        arguments: { historyId: "mcp_env_undo", device: "EMU-001" },
+      });
+      expect(undoExplicitRes.isError).not.toBe(true);
+      expect(getSingleTextJson(undoExplicitRes)).toMatchObject({
+        id: "mcp_env_undo",
+        serial: "EMU-001",
+        revertedCount: 1,
+      });
+    } finally {
+      await close();
+    }
+
+    // Blank PALMO_DEVICE falls back to enriched AMBIGUOUS_DEVICE
+    const blankClient = await connectTestClient({
+      transport,
+      dataDir,
+      env: { PALMO_DEVICE: "   " },
+    });
+    try {
+      const ambRes = await blankClient.client.callTool({
+        name: "device_diag",
+        arguments: {},
+      });
+      expect(ambRes.isError).toBe(true);
+      expect(getSingleTextJson(ambRes)).toMatchObject({
+        error: {
+          code: "AMBIGUOUS_DEVICE",
+          retryable: false,
+          message:
+            "Multiple Android devices connected: EMU-001 (device, model=Pixel_9), SAM-002 (device). Specify one via device (MCP), --device <serial> (CLI), or PALMO_DEVICE.",
+        },
+      });
+    } finally {
+      await blankClient.close();
+    }
+  });
 });
 
 describe("Portable skills/palmo/SKILL.md", () => {
@@ -2105,6 +2220,9 @@ describe("Portable skills/palmo/SKILL.md", () => {
     expect(content).toContain("dry-run");
     expect(content).toContain("POLICY_BLOCKED");
     expect(content).toContain("STALE_UI_STATE");
+    expect(content).toContain("AMBIGUOUS_DEVICE");
+    expect(content).toContain("PALMO_DEVICE");
+    expect(content).toContain("adb kill-server");
     expect(content).toContain("mcpServers");
     expect(content).toContain("mcp_servers");
     expect(content).toContain('"transport": "stdio"');

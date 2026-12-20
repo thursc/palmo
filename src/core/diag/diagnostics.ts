@@ -612,8 +612,9 @@ export async function listEnrichedDevices(
 export async function getDeviceInfo(
   transport: AdbTransport,
   requestedSerial?: string,
+  env?: NodeJS.ProcessEnv,
 ): Promise<DeviceInfo> {
-  const device = await resolveDevice(transport, requestedSerial);
+  const device = await resolveDevice(transport, requestedSerial, env);
 
   return transport.enqueue(device.serial, async () => {
     const props = await transport.getDeviceProps(device.serial, DEVICE_INFO_PROP_KEYS);
@@ -662,8 +663,9 @@ export async function getDeviceInfo(
 export async function getDeviceDiag(
   transport: AdbTransport,
   requestedSerial?: string,
+  env?: NodeJS.ProcessEnv,
 ): Promise<DeviceDiag> {
-  const device = await resolveDevice(transport, requestedSerial);
+  const device = await resolveDevice(transport, requestedSerial, env);
 
   return transport.enqueue(device.serial, async () => {
     const props = await transport.getDeviceProps(device.serial, DEVICE_DIAG_PROP_KEYS);

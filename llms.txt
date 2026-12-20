@@ -5,7 +5,7 @@
 ## Core Facts
 
 - Runtime: Node.js `>= 24` LTS (Strict ESM TypeScript), `oxlint`, `vitest`.
-- Transport: local ADB (`127.0.0.1:5037`, USB or Wi-Fi) + optional verified `scrcpy-server` v3.3.4 (`palmo scrcpy sync`) for `< 50 ms` warm UI input + optional `ffmpeg` for `scrcpy` screenshot decoding.
+- Transport: local ADB (`127.0.0.1:5037`, USB or Wi-Fi) with multi-device serial pinning (`--device <serial>` / MCP `device`, per-session `PALMO_DEVICE` default, fail-closed `AMBIGUOUS_DEVICE` with models) + optional verified `scrcpy-server` v3.3.4 (`palmo scrcpy sync`) for `< 50 ms` warm UI input + optional `ffmpeg` for `scrcpy` screenshot decoding.
 - MCP server: `palmo mcp` (`stdio`-only, 10 tools): `device_list`, `device_info`, `device_diag`, `app_manage`, `debloat`, `profile_apply`, `storage_manage`, `undo`, `ui_snapshot`, `ui_act`.
 - Security defaults: fail-closed `strict` UI guard (blocks sensitive banking/2FA apps, `FLAG_SECURE`, lockscreen, expanded notification shade, `KEYCODE_NOTIFICATION`; host-lockable via `PALMO_FORCE_STRICT=1`), anti-bootloop OEM protection (`policies/oem-protected.yaml`), `--dry-run` default and pre-mutation reversible `undo` history, `/sdcard`-only storage quarantine (`.palmo-trash/<id>/`, zero `rm -rf`), and `http(s)`-only `open-url`.
 - Fast defaults: compact `< 4 KB` MCP UI snapshots (`e1..eN` + `stateHash`), short-TTL guard-verified snapshot cache, parallel read-only ADB queries, and hybrid `MediaStore` + `dumpsys diskstats` + `du` storage analysis (`< 8 KB` MCP cap).

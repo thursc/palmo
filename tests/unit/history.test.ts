@@ -368,6 +368,96 @@ describe("undoHistory", () => {
     expect((await store.load("serial_check")).undoneAt).toBeUndefined();
   });
 
+  it("respects PALMO_DEVICE in undoHistory without ever reverting another device's record", async () => {
+    const store = new HistoryStore({ dataDir: createTempDataDir() });
+    await store.save({
+      id: "env_serial_check",
+      createdAt: "2026-12-18T11:00:00.000Z",
+      serial: "DEV-ORIG",
+      source: "debloat",
+      entries: [
+        { type: "package_disable", pkg: "com.example.app", previousState: "enabled" },
+      ],
+    });
+
+    const multi = makeMockTransport({
+      devices: [
+        { serial: "DEV-ORIG", state: "device", model: "Pixel_9" },
+        { serial: "DEV-OTHER", state: "device", model: "SM-A556E" },
+      ],
+    });
+
+    // Mismatched PALMO_DEVICE must reject with DEVICE_MISMATCH and execute zero commands
+    await expect(
+      undoHistory(multi.transport, store, "env_serial_check", undefined, {
+        PALMO_DEVICE: "DEV-OTHER",
+      }),
+    ).rejects.toMatchObject({
+      code: "DEVICE_MISMATCH",
+      retryable: false,
+    });
+    expect(multi.commands).toEqual([]);
+
+    // Even when only DEV-ORIG is connected, a mismatched PALMO_DEVICE must fail closed
+    const single = makeMockTransport({
+      devices: [{ serial: "DEV-ORIG", state: "device" }],
+    });
+    await expect(
+      undoHistory(single.transport, store, "env_serial_check", undefined, {
+        PALMO_DEVICE: "DEV-OTHER",
+      }),
+    ).rejects.toMatchObject({
+      code: "DEVICE_MISMATCH",
+      retryable: false,
+    });
+    expect(single.commands).toEqual([]);
+
+    // Blank PALMO_DEVICE falls back to normal ambiguity check when multiple devices are connected
+    await expect(
+      undoHistory(multi.transport, store, "env_serial_check", undefined, {
+        PALMO_DEVICE: "   ",
+      }),
+    ).rejects.toMatchObject({
+      code: "AMBIGUOUS_DEVICE",
+      retryable: false,
+    });
+    expect(multi.commands).toEqual([]);
+
+    // Matching PALMO_DEVICE succeeds cleanly across multiple devices
+    const undoneViaEnv = await undoHistory(
+      multi.transport,
+      store,
+      "env_serial_check",
+      undefined,
+      { PALMO_DEVICE: "  DEV-ORIG  " },
+    );
+    expect(undoneViaEnv.serial).toBe("DEV-ORIG");
+    expect(undoneViaEnv.revertedCount).toBe(1);
+    expect(multi.commands).toEqual([
+      "'pm' 'enable' '--user' '0' 'com.example.app'",
+    ]);
+
+    // Explicit requestedSerial overrides mismatched PALMO_DEVICE
+    await store.save({
+      id: "env_override_check",
+      createdAt: "2026-12-18T11:05:00.000Z",
+      serial: "DEV-ORIG",
+      source: "debloat",
+      entries: [
+        { type: "package_disable", pkg: "com.example.app2", previousState: "enabled" },
+      ],
+    });
+    const undoneViaExplicit = await undoHistory(
+      multi.transport,
+      store,
+      "env_override_check",
+      "DEV-ORIG",
+      { PALMO_DEVICE: "DEV-OTHER" },
+    );
+    expect(undoneViaExplicit.serial).toBe("DEV-ORIG");
+    expect(undoneViaExplicit.revertedCount).toBe(1);
+  });
+
   it("propagates errors and does NOT mark undoneAt if any undo step fails", async () => {
     const store = new HistoryStore({ dataDir: createTempDataDir() });
     await store.save({

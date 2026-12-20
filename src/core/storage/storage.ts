@@ -102,6 +102,7 @@ export interface AnalyzeStorageOptions {
   readonly limit?: number;
   readonly minSizeMb?: number;
   readonly includeAndroid?: boolean;
+  readonly env?: NodeJS.ProcessEnv;
   readonly timeoutMs?: number;
 }
 
@@ -132,6 +133,7 @@ export interface ListStorageOptions {
   readonly serial?: string;
   readonly path?: string;
   readonly limit?: number;
+  readonly env?: NodeJS.ProcessEnv;
   readonly timeoutMs?: number;
 }
 
@@ -1180,7 +1182,7 @@ export async function analyzeStorage(
   const concurrentShellOpts = buildConcurrentShellOptions(analyzeTimeoutMs);
   const diskstatsShellOpts = buildConcurrentShellOptions(diskstatsTimeoutMs);
 
-  const device = await resolveDevice(transport, opts.serial);
+  const device = await resolveDevice(transport, opts.serial, opts.env);
 
   return transport.enqueue(device.serial, async () => {
     const [targetProbeSettled, downloadProbeSettled, trashProbeSettled] = await Promise.allSettled([
@@ -1461,7 +1463,7 @@ export async function listStorage(
   const limit = validatePositiveLimit(opts.limit, DEFAULT_LIST_LIMIT);
   const shellOpts = buildShellOptions(opts.timeoutMs);
 
-  const device = await resolveDevice(transport, opts.serial);
+  const device = await resolveDevice(transport, opts.serial, opts.env);
 
   return transport.enqueue(device.serial, async () => {
     const targetKind = await probeStoragePath(transport, device.serial, targetPath, shellOpts);
@@ -1569,7 +1571,7 @@ export async function trashStorage(
     normalizedTargets.push(canonical);
   }
 
-  const device = await resolveDevice(transport, opts.serial);
+  const device = await resolveDevice(transport, opts.serial, opts.env);
 
   return transport.enqueue(device.serial, async () => {
     const trashRootKind = await probeStoragePath(
@@ -1923,7 +1925,7 @@ export async function moveStorage(
     });
   }
 
-  const device = await resolveDevice(transport, opts.serial);
+  const device = await resolveDevice(transport, opts.serial, opts.env);
 
   return transport.enqueue(device.serial, async () => {
     const fromKind = await probeStoragePath(transport, device.serial, from, shellOpts);

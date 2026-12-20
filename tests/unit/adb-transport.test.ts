@@ -122,13 +122,71 @@ describe("resolveDevice", () => {
     expect(device.serial).toBe("SER1");
   });
 
-  it("throws AMBIGUOUS_DEVICE when multiple devices exist and no serial is specified", async () => {
+  it("throws AMBIGUOUS_DEVICE with model info and MCP/CLI/env guidance when multiple devices exist and no serial is specified", async () => {
+    const transport = makeStubTransport([
+      { serial: "SER1", state: "device", model: "Pixel_9" },
+      { serial: "SER2", state: "offline" },
+      { serial: "SER3", state: "device", model: "   " },
+    ]);
+    await expect(resolveDevice(transport, undefined, {})).rejects.toMatchObject({
+      code: "AMBIGUOUS_DEVICE",
+      retryable: false,
+      message:
+        "Multiple Android devices connected: SER1 (device, model=Pixel_9), SER2 (offline), SER3 (device). Specify one via device (MCP), --device <serial> (CLI), or PALMO_DEVICE.",
+    });
+  });
+
+  it("uses trimmed PALMO_DEVICE from env when no explicit serial is requested", async () => {
+    const transport = makeStubTransport([
+      { serial: "SER1", state: "device", model: "Pixel_9" },
+      { serial: "SER2", state: "device", model: "SM-A556E" },
+    ]);
+    const device = await resolveDevice(transport, undefined, { PALMO_DEVICE: "  SER2  " });
+    expect(device.serial).toBe("SER2");
+  });
+
+  it("gives explicit requestedSerial precedence over PALMO_DEVICE", async () => {
     const transport = makeStubTransport([
       { serial: "SER1", state: "device" },
-      { serial: "SER2", state: "offline" },
+      { serial: "SER2", state: "device" },
     ]);
-    await expect(resolveDevice(transport)).rejects.toMatchObject({
+    const device = await resolveDevice(transport, "SER1", { PALMO_DEVICE: "SER2" });
+    expect(device.serial).toBe("SER1");
+  });
+
+  it("treats empty or whitespace-only PALMO_DEVICE as unset", async () => {
+    const singleTransport = makeStubTransport([{ serial: "SER1", state: "device" }]);
+    const resolved = await resolveDevice(singleTransport, undefined, { PALMO_DEVICE: "   " });
+    expect(resolved.serial).toBe("SER1");
+
+    const multiTransport = makeStubTransport([
+      { serial: "SER1", state: "device", model: "Pixel_9" },
+      { serial: "SER2", state: "device" },
+    ]);
+    await expect(
+      resolveDevice(multiTransport, undefined, { PALMO_DEVICE: "" }),
+    ).rejects.toMatchObject({
       code: "AMBIGUOUS_DEVICE",
+      retryable: false,
+    });
+  });
+
+  it("throws DEVICE_NOT_FOUND when PALMO_DEVICE does not match any connected device", async () => {
+    const transport = makeStubTransport([{ serial: "SER1", state: "device" }]);
+    await expect(
+      resolveDevice(transport, undefined, { PALMO_DEVICE: "MISSING" }),
+    ).rejects.toMatchObject({
+      code: "DEVICE_NOT_FOUND",
+      retryable: false,
+    });
+  });
+
+  it("rejects empty explicit requestedSerial even when PALMO_DEVICE is set", async () => {
+    const transport = makeStubTransport([{ serial: "SER1", state: "device" }]);
+    await expect(
+      resolveDevice(transport, "   ", { PALMO_DEVICE: "SER1" }),
+    ).rejects.toMatchObject({
+      code: "INVALID_ARGUMENTS",
       retryable: false,
     });
   });

@@ -306,7 +306,7 @@ export function formatHelpText(version = getCliVersion()): string {
     "  --pkg <pkg>              Limit debloat evaluation to specific package(s) (repeatable)",
     "",
     "Global Options:",
-    "  -d, --device <serial>    Target a specific device serial",
+    "  -d, --device <serial>    Target a specific device serial (overrides PALMO_DEVICE)",
     "  --json                   Output structured JSON (errors emitted as { error } on stderr)",
     "  -h, --help               Show this help message",
     "  -v, --version            Show the CLI version",
@@ -2120,6 +2120,7 @@ export async function runCli(
         includeAdvanced: boolean;
         action?: DebloatAction;
         packages?: readonly string[];
+        env?: NodeJS.ProcessEnv;
       } = {
         dryRun: parsed.debloatApply !== true,
         includeAdvanced: parsed.debloatIncludeAdvanced === true,
@@ -2132,6 +2133,9 @@ export async function runCli(
       }
       if (parsed.debloatPackages !== undefined) {
         debloatOptions.packages = parsed.debloatPackages;
+      }
+      if (deps.env !== undefined) {
+        debloatOptions.env = deps.env;
       }
 
       transport = createTransport();
@@ -2161,11 +2165,14 @@ export async function runCli(
       }
       const store = new HistoryStore(storeOptions);
 
-      const applyOptions: { serial?: string; dryRun: boolean } = {
+      const applyOptions: { serial?: string; dryRun: boolean; env?: NodeJS.ProcessEnv } = {
         dryRun: parsed.profileDryRun === true,
       };
       if (parsed.deviceSerial !== undefined) {
         applyOptions.serial = parsed.deviceSerial;
+      }
+      if (deps.env !== undefined) {
+        applyOptions.env = deps.env;
       }
 
       transport = createTransport();
@@ -2186,9 +2193,12 @@ export async function runCli(
 
     if (parsed.command === "verify") {
       const profile = await loadProfile(parsed.positionalArg ?? "");
-      const verifyOptions: { serial?: string } = {};
+      const verifyOptions: { serial?: string; env?: NodeJS.ProcessEnv } = {};
       if (parsed.deviceSerial !== undefined) {
         verifyOptions.serial = parsed.deviceSerial;
+      }
+      if (deps.env !== undefined) {
+        verifyOptions.env = deps.env;
       }
 
       transport = createTransport();
@@ -2294,7 +2304,7 @@ export async function runCli(
     }
 
     if (parsed.command === "info") {
-      const info = await getDeviceInfo(transport, parsed.deviceSerial);
+      const info = await getDeviceInfo(transport, parsed.deviceSerial, deps.env);
       return {
         exitCode: 0,
         stdout: parsed.json
@@ -2305,7 +2315,7 @@ export async function runCli(
     }
 
     if (parsed.command === "diag") {
-      const diag = await getDeviceDiag(transport, parsed.deviceSerial);
+      const diag = await getDeviceDiag(transport, parsed.deviceSerial, deps.env);
       return {
         exitCode: 0,
         stdout: parsed.json
@@ -2316,12 +2326,15 @@ export async function runCli(
     }
 
     if (parsed.command === "apps") {
-      const listOpts: { filter?: AppListFilter; query?: string } = {};
+      const listOpts: { filter?: AppListFilter; query?: string; env?: NodeJS.ProcessEnv } = {};
       if (parsed.appFilter !== undefined) {
         listOpts.filter = parsed.appFilter;
       }
       if (parsed.appQuery !== undefined) {
         listOpts.query = parsed.appQuery;
+      }
+      if (deps.env !== undefined) {
+        listOpts.env = deps.env;
       }
       const result = await listApps(
         transport,
@@ -2342,6 +2355,7 @@ export async function runCli(
         transport,
         parsed.deviceSerial,
         parsed.positionalArg ?? "",
+        deps.env !== undefined ? { env: deps.env } : undefined,
       );
       return {
         exitCode: 0,
@@ -2357,6 +2371,7 @@ export async function runCli(
         transport,
         parsed.deviceSerial,
         parsed.positionalArg ?? "",
+        deps.env !== undefined ? { env: deps.env } : undefined,
       );
       return {
         exitCode: 0,
@@ -2372,6 +2387,7 @@ export async function runCli(
         transport,
         parsed.deviceSerial,
         parsed.positionalArg ?? "",
+        deps.env !== undefined ? { env: deps.env } : undefined,
       );
       return {
         exitCode: 0,
@@ -2387,6 +2403,7 @@ export async function runCli(
         transport,
         parsed.deviceSerial,
         parsed.positionalArg ?? "",
+        deps.env !== undefined ? { env: deps.env } : undefined,
       );
       return {
         exitCode: 0,
@@ -2406,6 +2423,7 @@ export async function runCli(
           limit?: number;
           minSizeMb?: number;
           includeAndroid?: boolean;
+          env?: NodeJS.ProcessEnv;
         } = {};
         if (parsed.deviceSerial !== undefined) {
           analyzeOpts.serial = parsed.deviceSerial;
@@ -2422,6 +2440,9 @@ export async function runCli(
         if (parsed.storageIncludeAndroid === true) {
           analyzeOpts.includeAndroid = true;
         }
+        if (deps.env !== undefined) {
+          analyzeOpts.env = deps.env;
+        }
         const result = await analyzeStorage(transport, analyzeOpts as AnalyzeStorageOptions);
         return {
           exitCode: 0,
@@ -2437,6 +2458,7 @@ export async function runCli(
           serial?: string;
           path?: string;
           limit?: number;
+          env?: NodeJS.ProcessEnv;
         } = {};
         if (parsed.deviceSerial !== undefined) {
           listOpts.serial = parsed.deviceSerial;
@@ -2446,6 +2468,9 @@ export async function runCli(
         }
         if (parsed.storageLimit !== undefined) {
           listOpts.limit = parsed.storageLimit;
+        }
+        if (deps.env !== undefined) {
+          listOpts.env = deps.env;
         }
         const result = await listStorage(transport, listOpts as ListStorageOptions);
         return {
@@ -2601,6 +2626,7 @@ export async function runCli(
       store,
       parsed.positionalArg ?? "",
       parsed.deviceSerial,
+      deps.env,
     );
     return {
       exitCode: 0,

@@ -214,6 +214,17 @@ Copy [`skills/palmo/SKILL.md`](./skills/palmo/SKILL.md) into your agent harness 
 
 ---
 
+## Multi-Device & Parallel Agents
+
+Palmo works out of the box with multiple Android devices connected simultaneously over USB and Wi-Fi ADB, including parallel CLI or MCP agent sessions:
+
+- **Pin the target serial:** run `device_list` (or `palmo devices`) once and pass `device: "<serial>"` / `--device <serial>` on every call — even with a single device connected — to prevent `AMBIGUOUS_DEVICE` if another device attaches mid-session.
+- **Per-session default (`PALMO_DEVICE`):** set `PALMO_DEVICE=<serial>` for a terminal or MCP process; explicit `device` / `--device` always takes precedence, while `device_list` / `palmo devices` always lists all connected devices.
+- **Parallel isolation & concurrency limits:** within a single CLI/MCP process, `SerialQueue` serializes mutations per serial without blocking other devices; `scrcpy` sessions, UI snapshot caches, and atomic `.tmp` writes (`history/`, `cache/`, `bin/`) stay isolated across devices and processes. Because `SerialQueue` is in-process (not a cross-process lock), assign one mutating agent/session per device serial.
+- **Shared ADB daemon:** all USB and Wi-Fi devices share `127.0.0.1:5037` — never run `adb kill-server` while other sessions may be active.
+
+---
+
 ## Security & Privacy Summary
 
 - **Fail-closed `strict` UI guard:** blocks `snap`, `screenshot`, and `act` when a sensitive app ([`policies/sensitive-apps.yaml`](./policies/sensitive-apps.yaml)), `FLAG_SECURE` window, lock screen (`KEYGUARD_ACTIVE`), expanded notification shade (`NOTIFICATION_SHADE_ACTIVE`), or unparseable system output is detected. Blocks `KEYCODE_NOTIFICATION` in `strict` mode, never reads notifications or clipboard, and supports `PALMO_FORCE_STRICT=1` to lock out `open` mode on personal hosts.
@@ -231,6 +242,7 @@ See [`SECURITY.md`](./SECURITY.md) for the full threat model and vulnerability r
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `PALMO_DATA_DIR` | `%LOCALAPPDATA%\palmo` (Windows) · `~/.local/share/palmo` (Linux/macOS) | Local cache (`uad_lists.json`, `scrcpy-server-v3.3.4`) and `undo` history |
+| `PALMO_DEVICE` | *(unset)* | Default target device serial when `--device` / MCP `device` is omitted (overridden by explicit serial; ignored by `palmo devices` / `device_list`) |
 | `PALMO_ADB_PATH` | `adb` on `PATH` | Explicit path to the `adb` binary |
 | `PALMO_SCRCPY_SERVER_PATH` | Auto-detected at `PALMO_DATA_DIR/bin/scrcpy-server-v3.3.4` | Manual override for a local `scrcpy-server` v3.x binary |
 | `PALMO_FFMPEG_PATH` | `ffmpeg` on `PATH` | Manual override for `ffmpeg` used in `scrcpy` frame decoding |

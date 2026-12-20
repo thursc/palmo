@@ -80,6 +80,7 @@ export interface RunDebloatOptions {
   readonly action?: DebloatAction;
   readonly packages?: readonly string[];
   readonly policyOptions?: ProtectedPackageOptions;
+  readonly env?: NodeJS.ProcessEnv;
   readonly timeoutMs?: number;
 }
 
@@ -460,7 +461,7 @@ export async function runDebloat(
     requestedPackages = [...deduped];
   }
 
-  const device = await resolveDevice(transport, opts.serial);
+  const device = await resolveDevice(transport, opts.serial, opts.env);
   const planArgs = {
     includeAdvanced,
     action,

@@ -9,6 +9,7 @@ import {
 import { z } from "zod";
 
 import {
+  resolveDefaultDeviceSerial,
   TangoAdbTransport,
   type AdbTransport,
 } from "../core/adb/transport.js";
@@ -138,27 +139,26 @@ const GuardModeSchema = z.enum(["strict", "open"]);
 const UiDriverSchema = z.enum(UI_DRIVERS);
 const UiSnapshotFormatSchema = z.enum(["compact", "full"]);
 
+const TARGET_DEVICE_DESCRIPTION =
+  "Target device serial from device_list (recommended to pin on every call; falls back to PALMO_DEVICE or the sole connected device when omitted).";
+
 const DeviceListInputSchema = z
   .object({
     device: OptionalNonEmptyStringSchema.describe(
-      "Optional target device serial to filter the list.",
+      "Optional device serial to filter the list (omit to discover all connected devices).",
     ),
   })
   .strict();
 
 const DeviceInfoInputSchema = z
   .object({
-    device: OptionalNonEmptyStringSchema.describe(
-      "Optional target device serial (auto-selected when 1 device is connected).",
-    ),
+    device: OptionalNonEmptyStringSchema.describe(TARGET_DEVICE_DESCRIPTION),
   })
   .strict();
 
 const DeviceDiagInputSchema = z
   .object({
-    device: OptionalNonEmptyStringSchema.describe(
-      "Optional target device serial (auto-selected when 1 device is connected).",
-    ),
+    device: OptionalNonEmptyStringSchema.describe(TARGET_DEVICE_DESCRIPTION),
   })
   .strict();
 
@@ -167,7 +167,7 @@ const AppManageInputSchema = z
     action: z
       .enum(["list", "install", "launch", "stop", "open-url"])
       .describe("App management operation to execute."),
-    device: OptionalNonEmptyStringSchema.describe("Optional target device serial."),
+    device: OptionalNonEmptyStringSchema.describe(TARGET_DEVICE_DESCRIPTION),
     filter: z
       .enum(APP_LIST_FILTERS)
       .optional()
@@ -196,7 +196,7 @@ const DebloatInputSchema = z
         'Debloat action: "sync" updates local UAD-ng catalog, "dry-run" (default) previews safe removals, "apply" executes with undo history.',
       ),
     device: OptionalNonEmptyStringSchema.describe(
-      'Optional target device serial (not applicable to action="sync").',
+      'Target device serial from device_list (recommended to pin on every call; falls back to PALMO_DEVICE or the sole connected device; not applicable to action="sync").',
     ),
     includeAdvanced: z
       .boolean()
@@ -228,7 +228,7 @@ const ProfileApplyInputSchema = z
     profilePath: NonEmptyStringSchema.describe(
       "Path to the declarative YAML device profile file.",
     ),
-    device: OptionalNonEmptyStringSchema.describe("Optional target device serial."),
+    device: OptionalNonEmptyStringSchema.describe(TARGET_DEVICE_DESCRIPTION),
   })
   .strict();
 
@@ -239,7 +239,7 @@ const StorageManageInputSchema = z
       .describe(
         'Sandboxed /sdcard storage operation: "analyze" (read-only breakdown), "list" (direct metadata listing), "trash" (reversible quarantine, dryRun=true by default), or "move" (reversible rename/organize, dryRun=true by default).',
       ),
-    device: OptionalNonEmptyStringSchema.describe("Optional target device serial."),
+    device: OptionalNonEmptyStringSchema.describe(TARGET_DEVICE_DESCRIPTION),
     path: OptionalNonEmptyStringSchema.describe(
       'Target /sdcard directory path for action="analyze" or "list" (default: "/sdcard").',
     ),
@@ -302,7 +302,7 @@ const UndoInputSchema = z
       "History record ID returned by debloat, profile_apply, or storage_manage.",
     ),
     device: OptionalNonEmptyStringSchema.describe(
-      "Optional target device serial (must match the recorded serial when provided).",
+      "Target device serial from device_list (recommended to pin; falls back to PALMO_DEVICE or the sole connected device and must match the recorded serial).",
     ),
   })
   .strict();
@@ -315,7 +315,7 @@ const UiSnapshotInputSchema = z
       .describe(
         '"snapshot" (default) returns compact clickable elements e1..eN + stateHash; "screenshot" returns a resized PNG image.',
       ),
-    device: OptionalNonEmptyStringSchema.describe("Optional target device serial."),
+    device: OptionalNonEmptyStringSchema.describe(TARGET_DEVICE_DESCRIPTION),
     guardMode: GuardModeSchema.default("strict").describe(
       'Privacy guard mode: "strict" (default, blocks sensitive apps/FLAG_SECURE/keyguard) or "open".',
     ),
@@ -366,7 +366,7 @@ const UiActInputSchema = z
       .boolean()
       .optional()
       .describe("Capture and include a fresh UI snapshot after the action batch succeeds."),
-    device: OptionalNonEmptyStringSchema.describe("Optional target device serial."),
+    device: OptionalNonEmptyStringSchema.describe(TARGET_DEVICE_DESCRIPTION),
     guardMode: GuardModeSchema.default("strict").describe(
       'Privacy guard mode: "strict" (default) or "open".',
     ),
@@ -582,8 +582,13 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   let transportClosePromise: Promise<void> | undefined;
 
   const invalidateSnapshotCache = (serial?: string): void => {
-    if (serial !== undefined) {
-      snapshotCache.invalidate(serial);
+    const trimmed = serial?.trim();
+    const target =
+      trimmed !== undefined && trimmed.length > 0
+        ? trimmed
+        : resolveDefaultDeviceSerial(deps.env);
+    if (target !== undefined) {
+      snapshotCache.invalidate(target);
     } else {
       snapshotCache.clear();
     }
@@ -800,7 +805,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
       openWorldHint: false,
     },
     execute: async (args) => {
-      const info = await getDeviceInfo(getTransport(), args.device);
+      const info = await getDeviceInfo(getTransport(), args.device, deps.env);
       return formatJsonResult({
         ...info,
         guardMode: "strict" as const,
@@ -820,7 +825,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
       openWorldHint: false,
     },
     execute: async (args) => {
-      const diag = await getDeviceDiag(getTransport(), args.device);
+      const diag = await getDeviceDiag(getTransport(), args.device, deps.env);
       return formatJsonResult(diag);
     },
   });
@@ -844,12 +849,15 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
             packageName: args.packageName,
             url: args.url,
           });
-          const listOpts: { filter?: AppListFilter; query?: string } = {};
+          const listOpts: { filter?: AppListFilter; query?: string; env?: NodeJS.ProcessEnv } = {};
           if (args.filter !== undefined) {
             listOpts.filter = args.filter;
           }
           if (args.query !== undefined) {
             listOpts.query = args.query;
+          }
+          if (deps.env !== undefined) {
+            listOpts.env = deps.env;
           }
           const result = await listApps(
             getTransport(),
@@ -872,7 +880,12 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
               retryable: false,
             });
           }
-          const result = await installApp(getTransport(), args.device, args.apkPath);
+          const result = await installApp(
+            getTransport(),
+            args.device,
+            args.apkPath,
+            deps.env !== undefined ? { env: deps.env } : undefined,
+          );
           return formatJsonResult(result);
         }
         case "launch": {
@@ -890,7 +903,12 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
             });
           }
           try {
-            const result = await launchApp(getTransport(), args.device, args.packageName);
+            const result = await launchApp(
+              getTransport(),
+              args.device,
+              args.packageName,
+              deps.env !== undefined ? { env: deps.env } : undefined,
+            );
             snapshotCache.invalidate(result.serial);
             return formatJsonResult(result);
           } catch (error) {
@@ -913,7 +931,12 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
             });
           }
           try {
-            const result = await stopApp(getTransport(), args.device, args.packageName);
+            const result = await stopApp(
+              getTransport(),
+              args.device,
+              args.packageName,
+              deps.env !== undefined ? { env: deps.env } : undefined,
+            );
             snapshotCache.invalidate(result.serial);
             return formatJsonResult(result);
           } catch (error) {
@@ -936,7 +959,12 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
             });
           }
           try {
-            const result = await openUrl(getTransport(), args.device, args.url);
+            const result = await openUrl(
+              getTransport(),
+              args.device,
+              args.url,
+              deps.env !== undefined ? { env: deps.env } : undefined,
+            );
             snapshotCache.invalidate(result.serial);
             return formatJsonResult(result);
           } catch (error) {
@@ -990,6 +1018,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
         includeAdvanced: boolean;
         action?: DebloatAction;
         packages?: readonly string[];
+        env?: NodeJS.ProcessEnv;
       } = {
         dryRun: args.action !== "apply",
         includeAdvanced: args.includeAdvanced === true,
@@ -1002,6 +1031,9 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
       }
       if (args.packages !== undefined) {
         debloatOpts.packages = args.packages;
+      }
+      if (deps.env !== undefined) {
+        debloatOpts.env = deps.env;
       }
 
       try {
@@ -1039,9 +1071,12 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
       const profile = await loadProfile(args.profilePath);
 
       if (args.action === "verify") {
-        const verifyOpts: { serial?: string } = {};
+        const verifyOpts: { serial?: string; env?: NodeJS.ProcessEnv } = {};
         if (args.device !== undefined) {
           verifyOpts.serial = args.device;
+        }
+        if (deps.env !== undefined) {
+          verifyOpts.env = deps.env;
         }
         const result = await verifyProfile(
           getTransport(),
@@ -1052,11 +1087,14 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
       }
 
       const store = buildHistoryStore(deps);
-      const applyOpts: { serial?: string; dryRun: boolean } = {
+      const applyOpts: { serial?: string; dryRun: boolean; env?: NodeJS.ProcessEnv } = {
         dryRun: args.action !== "apply",
       };
       if (args.device !== undefined) {
         applyOpts.serial = args.device;
+      }
+      if (deps.env !== undefined) {
+        applyOpts.env = deps.env;
       }
 
       try {
@@ -1106,6 +1144,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
             limit?: number;
             minSizeMb?: number;
             includeAndroid?: boolean;
+            env?: NodeJS.ProcessEnv;
           } = {};
           if (args.device !== undefined) {
             analyzeOpts.serial = args.device;
@@ -1121,6 +1160,9 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
           }
           if (args.includeAndroid !== undefined) {
             analyzeOpts.includeAndroid = args.includeAndroid;
+          }
+          if (deps.env !== undefined) {
+            analyzeOpts.env = deps.env;
           }
           const result = await analyzeStorage(
             getTransport(),
@@ -1142,6 +1184,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
             serial?: string;
             path?: string;
             limit?: number;
+            env?: NodeJS.ProcessEnv;
           } = {};
           if (args.device !== undefined) {
             listOpts.serial = args.device;
@@ -1151,6 +1194,9 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
           }
           if (args.limit !== undefined) {
             listOpts.limit = args.limit;
+          }
+          if (deps.env !== undefined) {
+            listOpts.env = deps.env;
           }
           const result = await listStorage(
             getTransport(),
@@ -1285,6 +1331,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
           store,
           args.historyId,
           args.device,
+          deps.env,
         );
         snapshotCache.invalidate(result.serial);
         return formatJsonResult(result);

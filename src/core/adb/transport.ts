@@ -297,9 +297,28 @@ export function parseGetPropOutput(output: string): Record<string, string> {
   return result;
 }
 
+export function resolveDefaultDeviceSerial(
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const raw = env.PALMO_DEVICE;
+  if (raw === undefined) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function formatAmbiguousDeviceEntry(device: AdbDeviceSummary): string {
+  const model = device.model?.trim();
+  return model !== undefined && model.length > 0
+    ? `${device.serial} (${device.state}, model=${model})`
+    : `${device.serial} (${device.state})`;
+}
+
 export async function resolveDevice(
   transport: AdbTransport,
   requestedSerial?: string,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<AdbDeviceSummary> {
   const normalizedSerial = requestedSerial?.trim();
   if (requestedSerial !== undefined && (normalizedSerial === undefined || normalizedSerial.length === 0)) {
@@ -310,14 +329,15 @@ export async function resolveDevice(
     });
   }
 
+  const effectiveSerial = normalizedSerial ?? resolveDefaultDeviceSerial(env);
   const devices = await transport.listDevices();
 
-  if (normalizedSerial !== undefined) {
-    const matched = devices.find((device) => device.serial === normalizedSerial);
+  if (effectiveSerial !== undefined) {
+    const matched = devices.find((device) => device.serial === effectiveSerial);
     if (!matched) {
       throw new PalmoError({
         code: "DEVICE_NOT_FOUND",
-        message: `Android device "${normalizedSerial}" was not found.`,
+        message: `Android device "${effectiveSerial}" was not found.`,
         retryable: false,
       });
     }
@@ -333,10 +353,10 @@ export async function resolveDevice(
   }
 
   if (devices.length > 1) {
-    const listed = devices.map((device) => `${device.serial} (${device.state})`).join(", ");
+    const listed = devices.map(formatAmbiguousDeviceEntry).join(", ");
     throw new PalmoError({
       code: "AMBIGUOUS_DEVICE",
-      message: `Multiple Android devices connected: ${listed}. Specify one with --device <serial>.`,
+      message: `Multiple Android devices connected: ${listed}. Specify one via device (MCP), --device <serial> (CLI), or PALMO_DEVICE.`,
       retryable: false,
     });
   }

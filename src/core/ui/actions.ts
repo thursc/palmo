@@ -482,7 +482,7 @@ export async function runUiActions(
     snapshotOpts.env = options.env;
   }
 
-  const device = await resolveDevice(transport, serial);
+  const device = await resolveDevice(transport, serial, options.env ?? options.guardOptions?.env);
 
   return transport.enqueue(device.serial, async () => {
     const anyActionUsesRef = actions.some(

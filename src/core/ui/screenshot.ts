@@ -712,7 +712,7 @@ export async function captureScreenshot(
   }
 
   const accessOptions = resolveUiAccessOptions(options.guardOptions, options.env);
-  const device = await resolveDevice(transport, serial);
+  const device = await resolveDevice(transport, serial, options.env ?? options.guardOptions?.env);
 
   if (!useScrcpy && typeof transport.shellBinary !== "function") {
     throw new PalmoError({

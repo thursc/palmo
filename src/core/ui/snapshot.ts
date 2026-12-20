@@ -1025,7 +1025,7 @@ export async function captureUiSnapshot(
   validateOptionalTimeout(options.timeoutMs);
 
   const accessOptions = resolveUiAccessOptions(options.guardOptions, options.env);
-  const device = await resolveDevice(transport, serial);
+  const device = await resolveDevice(transport, serial, options.env ?? options.guardOptions?.env);
   return transport.enqueue(device.serial, async () => {
     try {
       const captured = await captureUiSnapshotWithContextInQueue(

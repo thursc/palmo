@@ -30,7 +30,7 @@ Use **Palmo** whenever you need to diagnose, manage apps, optimize, or operate A
 - **Reversibility (`undo`):** keep the `historyId` returned by `debloat`, `profile_apply`, or `storage_manage` and call `undo` (`{ "historyId": "<id>" }`) to revert packages, `settings`, `appops`, `standbyBuckets`, and quarantined/moved `/sdcard` files.
 - **Reboot persistence:** after mutating packages with `debloat` (`apply`) or `profile_apply`, wait ~15 seconds before running `adb reboot` (or reboot from the device UI) so Android's `PackageManagerService` flushes package state to disk.
 - **Safe URLs only:** `app_manage` with `action: "open-url"` accepts only `http://` and `https://` (never `tel:`, `sms:`, `ussd:`, or `intent://`).
-- **Multiple devices:** pass `device` (`--device <serial>` in the CLI) whenever more than one Android device is connected.
+- **Multiple devices & parallel agents:** call `device_list` once at the start of a session and pin `device: "<serial>"` (`--device <serial>` in the CLI) on **every** subsequent call — even when only 1 device is currently connected — so plugging in another device mid-session never triggers `AMBIGUOUS_DEVICE` (or set `PALMO_DEVICE=<serial>` as a per-session default). **Never** run `adb kill-server` when other devices or parallel sessions may be active.
 
 ## MCP Wiring (`stdio`-only)
 
@@ -76,10 +76,10 @@ Without MCP active, the exact same workflows run directly from the CLI with stru
 
 ```bash
 palmo devices --json
-palmo diag --json
-palmo apps --user --query maps --json
-palmo debloat --dry-run --json
-palmo storage analyze --json
-palmo snap --compact --json
+palmo diag --device <serial> --json
+palmo apps --device <serial> --user --query maps --json
+palmo debloat --device <serial> --dry-run --json
+palmo storage analyze --device <serial> --json
+palmo snap --device <serial> --compact --json
 palmo scrcpy sync --json   # optional: caches verified scrcpy-server v3.3.4 (auto-detected)
 ```

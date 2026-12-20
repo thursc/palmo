@@ -214,6 +214,17 @@ Copie [`skills/palmo/SKILL.md`](./skills/palmo/SKILL.md) para a pasta de skills 
 
 ---
 
+## Múltiplos Dispositivos e Agentes Paralelos
+
+O Palmo funciona de fábrica com vários aparelhos Android conectados ao mesmo tempo via ADB USB e Wi-Fi, inclusive com sessões paralelas de CLI ou agentes MCP:
+
+- **Fixe o serial alvo:** rode `device_list` (ou `palmo devices`) uma vez e passe `device: "<serial>"` / `--device <serial>` em todas as chamadas seguintes — mesmo com apenas 1 aparelho conectado — para evitar `AMBIGUOUS_DEVICE` caso outro dispositivo seja conectado durante a sessão.
+- **Padrão por sessão (`PALMO_DEVICE`):** defina `PALMO_DEVICE=<serial>` em um terminal ou processo MCP; `device` / `--device` explícito sempre tem precedência, enquanto `device_list` / `palmo devices` continua listando todos os aparelhos conectados.
+- **Isolamento em paralelo e limite de concorrência:** dentro de um mesmo processo CLI/MCP, a `SerialQueue` serializa mutações por serial sem bloquear outros dispositivos; sessões `scrcpy`, cache de snapshots de UI e escritas atômicas via `.tmp` (`history/`, `cache/`, `bin/`) permanecem isolados entre aparelhos e processos. Como a `SerialQueue` é em memória por processo (sem lock entre processos), use apenas um agente/sessão de mutação por serial.
+- **Daemon ADB compartilhado:** todos os aparelhos USB e Wi-Fi compartilham `127.0.0.1:5037` — nunca rode `adb kill-server` enquanto outras sessões puderem estar ativas.
+
+---
+
 ## Resumo de Segurança e Privacidade
 
 - **Guarda `strict` (*fail-closed*):** bloqueia `snap`, `screenshot` e `act` ao detectar app sensível ([`policies/sensitive-apps.yaml`](./policies/sensitive-apps.yaml)), janela `FLAG_SECURE`, tela de bloqueio (`KEYGUARD_ACTIVE`), gaveta de notificações aberta (`NOTIFICATION_SHADE_ACTIVE`) ou saída malformada do sistema. Também bloqueia `KEYCODE_NOTIFICATION` em `strict`, nunca lê notificações nem área de transferência e suporta `PALMO_FORCE_STRICT=1` para recusar o modo `open` no host.
@@ -231,6 +242,7 @@ Veja [`SECURITY.md`](./SECURITY.md) para o modelo de ameaças completo e o canal
 | Variável | Padrão | Uso |
 | :--- | :--- | :--- |
 | `PALMO_DATA_DIR` | `%LOCALAPPDATA%\palmo` (Windows) · `~/.local/share/palmo` (Linux/macOS) | Cache local (`uad_lists.json`, `scrcpy-server-v3.3.4`) e histórico `undo` |
+| `PALMO_DEVICE` | *(não definida)* | Serial padrão do aparelho alvo quando `--device` / MCP `device` for omitido (sobrescrito por serial explícito; ignorado por `palmo devices` / `device_list`) |
 | `PALMO_ADB_PATH` | `adb` no `PATH` | Caminho explícito para o binário `adb` |
 | `PALMO_SCRCPY_SERVER_PATH` | Auto-detectado em `PALMO_DATA_DIR/bin/scrcpy-server-v3.3.4` | Override manual para um binário local `scrcpy-server` v3.x |
 | `PALMO_FFMPEG_PATH` | `ffmpeg` no `PATH` | Override manual do `ffmpeg` para decodificação de frames via `scrcpy` |

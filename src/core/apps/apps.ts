@@ -30,6 +30,15 @@ export interface ListAppsOptions {
   readonly query?: string;
   readonly userId?: number;
   readonly timeoutMs?: number;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+export interface InstallAppOptions extends InstallApkOptions {
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+export interface AppExecOptions extends ShellExecOptions {
+  readonly env?: NodeJS.ProcessEnv;
 }
 
 export interface ListAppsResult {
@@ -396,15 +405,44 @@ export async function listApps(
 
   normalizeAppQuery(options.query);
 
-  const device = await resolveDevice(transport, serial);
+  const device = await resolveDevice(transport, serial, options.env);
   return listAppsForSerial(transport, device.serial, options);
+}
+
+function toShellExecOptions(options: AppExecOptions): ShellExecOptions {
+  const shellOpts: {
+    timeoutMs?: number;
+    maxOutputBytes?: number;
+    allowConcurrent?: boolean;
+  } = {};
+  if (options.timeoutMs !== undefined) {
+    shellOpts.timeoutMs = options.timeoutMs;
+  }
+  if (options.maxOutputBytes !== undefined) {
+    shellOpts.maxOutputBytes = options.maxOutputBytes;
+  }
+  if (options.allowConcurrent !== undefined) {
+    shellOpts.allowConcurrent = options.allowConcurrent;
+  }
+  return shellOpts;
+}
+
+function toInstallApkOptions(options: InstallAppOptions): InstallApkOptions {
+  const apkOpts: { timeoutMs?: number; maxOutputBytes?: number } = {};
+  if (options.timeoutMs !== undefined) {
+    apkOpts.timeoutMs = options.timeoutMs;
+  }
+  if (options.maxOutputBytes !== undefined) {
+    apkOpts.maxOutputBytes = options.maxOutputBytes;
+  }
+  return apkOpts;
 }
 
 export async function installApp(
   transport: AdbTransport,
   serial: string | undefined,
   apkPath: string,
-  options: InstallApkOptions = {},
+  options: InstallAppOptions = {},
 ): Promise<InstallAppResult> {
   if (apkPath.trim().length === 0 || apkPath.includes("\0")) {
     throw new PalmoError({
@@ -462,7 +500,7 @@ export async function installApp(
     });
   }
 
-  const device = await resolveDevice(transport, serial);
+  const device = await resolveDevice(transport, serial, options.env);
   if (typeof transport.installApk !== "function") {
     throw new PalmoError({
       code: "UNSUPPORTED_TRANSPORT",
@@ -471,7 +509,11 @@ export async function installApp(
     });
   }
 
-  const res = await transport.installApk(device.serial, resolvedPath, options);
+  const res = await transport.installApk(
+    device.serial,
+    resolvedPath,
+    toInstallApkOptions(options),
+  );
   assertShellSucceeded(res, "APP_INSTALL_FAILED", "Installing APK");
 
   if (!/^\s*Success\s*$/m.test(res.stdout)) {
@@ -496,10 +538,11 @@ export async function launchApp(
   transport: AdbTransport,
   serial: string | undefined,
   packageName: string,
-  options: ShellExecOptions = {},
+  options: AppExecOptions = {},
 ): Promise<LaunchAppResult> {
   const pkg = validatePackageName(packageName);
-  const device = await resolveDevice(transport, serial);
+  const device = await resolveDevice(transport, serial, options.env);
+  const shellOpts = toShellExecOptions(options);
 
   return transport.enqueue(device.serial, async () => {
     const resolveCmd = buildShellCommand([
@@ -509,7 +552,7 @@ export async function launchApp(
       "--brief",
       pkg,
     ]);
-    const resolveRes = await transport.shell(device.serial, resolveCmd, options);
+    const resolveRes = await transport.shell(device.serial, resolveCmd, shellOpts);
     assertShellSucceeded(
       resolveRes,
       "APP_LAUNCH_FAILED",
@@ -526,7 +569,7 @@ export async function launchApp(
     }
 
     const startCmd = buildShellCommand(["am", "start", "-n", component]);
-    const startRes = await transport.shell(device.serial, startCmd, options);
+    const startRes = await transport.shell(device.serial, startCmd, shellOpts);
     assertShellSucceeded(startRes, "APP_LAUNCH_FAILED", `Launching "${pkg}"`);
 
     if (
@@ -556,14 +599,15 @@ export async function stopApp(
   transport: AdbTransport,
   serial: string | undefined,
   packageName: string,
-  options: ShellExecOptions = {},
+  options: AppExecOptions = {},
 ): Promise<StopAppResult> {
   const pkg = validatePackageName(packageName);
-  const device = await resolveDevice(transport, serial);
+  const device = await resolveDevice(transport, serial, options.env);
+  const shellOpts = toShellExecOptions(options);
 
   return transport.enqueue(device.serial, async () => {
     const cmd = buildShellCommand(["am", "force-stop", pkg]);
-    const res = await transport.shell(device.serial, cmd, options);
+    const res = await transport.shell(device.serial, cmd, shellOpts);
     assertShellSucceeded(res, "APP_STOP_FAILED", `Stopping "${pkg}"`);
 
     if (res.stdout.trim().length > 0) {
@@ -586,10 +630,11 @@ export async function openUrl(
   transport: AdbTransport,
   serial: string | undefined,
   rawUrl: string,
-  options: ShellExecOptions = {},
+  options: AppExecOptions = {},
 ): Promise<OpenUrlResult> {
   const safeUrl = validateSafeHttpUrl(rawUrl);
-  const device = await resolveDevice(transport, serial);
+  const device = await resolveDevice(transport, serial, options.env);
+  const shellOpts = toShellExecOptions(options);
 
   return transport.enqueue(device.serial, async () => {
     const cmd = buildShellCommand([
@@ -600,7 +645,7 @@ export async function openUrl(
       "-d",
       safeUrl,
     ]);
-    const res = await transport.shell(device.serial, cmd, options);
+    const res = await transport.shell(device.serial, cmd, shellOpts);
     assertShellSucceeded(res, "OPEN_URL_FAILED", `Opening URL "${safeUrl}"`);
 
     if (res.exitCode === null && !/^\s*Starting:\s+Intent\b/im.test(res.stdout)) {

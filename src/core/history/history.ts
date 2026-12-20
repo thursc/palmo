@@ -20,7 +20,11 @@ import {
   type SettingNamespace,
   type StorageProbeKind,
 } from "../adb/escape.js";
-import { resolveDevice, type AdbTransport } from "../adb/transport.js";
+import {
+  resolveDefaultDeviceSerial,
+  resolveDevice,
+  type AdbTransport,
+} from "../adb/transport.js";
 import { resolvePalmoDataDir } from "../paths.js";
 import { PalmoError } from "../types.js";
 
@@ -1014,6 +1018,7 @@ export async function undoHistory(
   store: HistoryStore,
   id: string,
   requestedSerial?: string,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<UndoResult> {
   const initialRecord = await store.load(id);
 
@@ -1043,15 +1048,27 @@ export async function undoHistory(
         retryable: false,
       });
     }
-    await resolveDevice(transport, targetSerial);
+    await resolveDevice(transport, targetSerial, env);
   } else {
-    const targetDevice = await resolveDevice(transport);
-    if (targetDevice.serial !== targetSerial) {
-      throw new PalmoError({
-        code: "DEVICE_MISMATCH",
-        message: `Connected device "${targetDevice.serial}" does not match history record "${initialRecord.id}" device "${targetSerial}".`,
-        retryable: false,
-      });
+    const defaultSerial = resolveDefaultDeviceSerial(env);
+    if (defaultSerial !== undefined) {
+      if (defaultSerial !== targetSerial) {
+        throw new PalmoError({
+          code: "DEVICE_MISMATCH",
+          message: `History record "${initialRecord.id}" belongs to device "${targetSerial}", not "${defaultSerial}" (from PALMO_DEVICE).`,
+          retryable: false,
+        });
+      }
+      await resolveDevice(transport, targetSerial, env);
+    } else {
+      const targetDevice = await resolveDevice(transport, undefined, env);
+      if (targetDevice.serial !== targetSerial) {
+        throw new PalmoError({
+          code: "DEVICE_MISMATCH",
+          message: `Connected device "${targetDevice.serial}" does not match history record "${initialRecord.id}" device "${targetSerial}".`,
+          retryable: false,
+        });
+      }
     }
   }
 
