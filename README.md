@@ -2,6 +2,10 @@ English | [Português (Brasil)](./README.pt-BR.md)
 
 # Palmo
 
+[![CI](https://github.com/thursc/palmo/actions/workflows/ci.yml/badge.svg)](https://github.com/thursc/palmo/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-4B5563)](./LICENSE)
+[![Node.js >=24](https://img.shields.io/badge/Node.js-%3E%3D24-339933)](./package.json)
+
 **Safe, fast, reversible Android control for AI agents and terminals — over USB or Wi-Fi, with no root and no companion app.**
 
 Local CLI, `stdio` MCP server (10 tools), and portable agent skill for diagnosing, optimizing, cleaning, and operating Android phones and tablets. MIT-licensed, model-agnostic, and harness-agnostic.

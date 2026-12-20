@@ -2,6 +2,10 @@
 
 # Palmo
 
+[![CI](https://github.com/thursc/palmo/actions/workflows/ci.yml/badge.svg)](https://github.com/thursc/palmo/actions/workflows/ci.yml)
+[![Licença: MIT](https://img.shields.io/badge/License-MIT-4B5563)](./LICENSE)
+[![Node.js >=24](https://img.shields.io/badge/Node.js-%3E%3D24-339933)](./package.json)
+
 **Controle de Android rápido, seguro e reversível para agentes de IA e terminal — via USB ou Wi-Fi, sem root e sem app no celular.**
 
 CLI local, servidor MCP `stdio` (10 ferramentas) e skill portável para diagnosticar, otimizar, limpar e operar celulares e tablets Android. Licença MIT, agnóstico de modelo e agnóstico de harness.
