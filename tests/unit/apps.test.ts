@@ -727,4 +727,306 @@ describe("launchApp, stopApp, and openUrl", () => {
       {},
     );
   });
+
+  it("accepts benign AOSP am start warnings (with/without period, exitCode 0 or null) in launchApp and openUrl", async () => {
+    const benignWarnings = [
+      "Warning: Activity not started, its current task has been brought to the front",
+      "Warning: Activity not started, its current task has been brought to the front.",
+      "Warning: Activity not started, intent has been delivered to currently running top-most instance",
+      "Warning: Activity not started, intent has been delivered to currently running top-most instance.",
+    ] as const;
+
+    for (const warning of benignWarnings) {
+      for (const exitCode of [0, null] as const) {
+        const launchMock = makeMockTransport({
+          shellImpl: (_serial, cmd) => {
+            if (cmd.includes("'resolve-activity'")) {
+              return {
+                stdout: "priority=0\ncom.example.app/.MainActivity\n",
+                stderr: "",
+                exitCode: 0,
+                truncated: false,
+              };
+            }
+            return {
+              stdout: "Starting: Intent { cmp=com.example.app/.MainActivity }\r\n",
+              stderr: `${warning}\r\n`,
+              exitCode,
+              truncated: false,
+            };
+          },
+        });
+
+        await expect(launchApp(launchMock.transport, undefined, "com.example.app")).resolves.toEqual({
+          serial: "PIX-001",
+          packageName: "com.example.app",
+          component: "com.example.app/.MainActivity",
+          launched: true,
+        });
+
+        const urlMock = makeMockTransport({
+          shellImpl: () => ({
+            stdout: "Starting: Intent { act=android.intent.action.VIEW dat=https://example.com/ }\r\n",
+            stderr: `${warning}\n`,
+            exitCode,
+            truncated: false,
+          }),
+        });
+
+        await expect(openUrl(urlMock.transport, undefined, "https://example.com/")).resolves.toEqual({
+          serial: "PIX-001",
+          url: "https://example.com/",
+          opened: true,
+        });
+      }
+    }
+
+    // Also allow benign warning emitted on stdout (e.g. legacy shell protocol with exitCode=null)
+    const stdoutWarnMock = makeMockTransport({
+      shellImpl: () => ({
+        stdout: [
+          "Starting: Intent { act=android.intent.action.VIEW dat=https://example.com/ }",
+          "Warning: Activity not started, its current task has been brought to the front",
+        ].join("\r\n"),
+        stderr: "",
+        exitCode: null,
+        truncated: false,
+      }),
+    });
+    await expect(openUrl(stdoutWarnMock.transport, undefined, "https://example.com/")).resolves.toMatchObject({
+      opened: true,
+    });
+
+    // Positive regressions: error-like tokens inside dat=, cmp=, or pkg= of Starting: Intent { ... } must NOT false-positive
+    const benign = "Warning: Activity not started, its current task has been brought to the front";
+    const safeIntentLines: readonly {
+      readonly pkg: string;
+      readonly component: string;
+      readonly url: string;
+      readonly stdout: string;
+    }[] = [
+      {
+        pkg: "com.securityexception.app",
+        component: "com.securityexception.app/.Main",
+        url: "https://example.org/a;Failure",
+        stdout: "Starting: Intent { dat=https://example.org/a;Failure }\n",
+      },
+      {
+        pkg: "com.securityexception.app",
+        component: "com.securityexception.app/.Main",
+        url: "https://example.org/Error:test?e=Exception",
+        stdout: "Starting: Intent { act=android.intent.action.VIEW dat=https://example.org/Error:test?e=Exception }\n",
+      },
+      {
+        pkg: "com.securityexception.app",
+        component: "com.securityexception.app/.Main",
+        url: "https://example.org/docs",
+        stdout: "Starting: Intent { pkg=com.securityexception.app cmp=com.securityexception.app/.Main }\n",
+      },
+    ];
+
+    for (const tc of safeIntentLines) {
+      for (const stderr of ["", `${benign}\n`]) {
+        const launchSafeMock = makeMockTransport({
+          shellImpl: (_serial, cmd) => {
+            if (cmd.includes("'resolve-activity'")) {
+              return {
+                stdout: `priority=0\n${tc.component}\n`,
+                stderr: "",
+                exitCode: 0,
+                truncated: false,
+              };
+            }
+            return {
+              stdout: tc.stdout,
+              stderr,
+              exitCode: 0,
+              truncated: false,
+            };
+          },
+        });
+        await expect(launchApp(launchSafeMock.transport, undefined, tc.pkg)).resolves.toEqual({
+          serial: "PIX-001",
+          packageName: tc.pkg,
+          component: tc.component,
+          launched: true,
+        });
+
+        const urlSafeMock = makeMockTransport({
+          shellImpl: () => ({
+            stdout: tc.stdout,
+            stderr,
+            exitCode: 0,
+            truncated: false,
+          }),
+        });
+        await expect(openUrl(urlSafeMock.transport, undefined, tc.url)).resolves.toEqual({
+          serial: "PIX-001",
+          url: tc.url,
+          opened: true,
+        });
+      }
+    }
+  });
+
+  it("rejects unknown warnings, mixed stderr, non-zero exitCode, missing Starting: Intent, or stdout errors in launchApp and openUrl", async () => {
+    const benign = "Warning: Activity not started, its current task has been brought to the front";
+    const startLine = "Starting: Intent { cmp=com.example.app/.MainActivity }\n";
+
+    const failingCases: readonly { label: string; result: ShellExecResult }[] = [
+      {
+        label: "unknown Warning in stderr",
+        result: {
+          stdout: startLine,
+          stderr: "Warning: Activity not started because the current activity is being kept for the user.\n",
+          exitCode: 0,
+          truncated: false,
+        },
+      },
+      {
+        label: "benign warning mixed with another stderr line",
+        result: {
+          stdout: startLine,
+          stderr: `${benign}\r\nUnexpected extra stderr line\r\n`,
+          exitCode: 0,
+          truncated: false,
+        },
+      },
+      {
+        label: "non-zero exitCode with benign warning and Starting: Intent",
+        result: {
+          stdout: startLine,
+          stderr: `${benign}\n`,
+          exitCode: 1,
+          truncated: false,
+        },
+      },
+      {
+        label: "stdout contains Error: alongside benign warning",
+        result: {
+          stdout: `${startLine}Error: Activity class does not exist.\n`,
+          stderr: `${benign}\n`,
+          exitCode: 0,
+          truncated: false,
+        },
+      },
+      {
+        label: "stdout contains prefixed am: Error: alongside benign warning",
+        result: {
+          stdout: `${startLine}am: Error: launch failed\n`,
+          stderr: `${benign}\n`,
+          exitCode: 0,
+          truncated: false,
+        },
+      },
+      {
+        label: "stdout contains bracket-prefixed [am]Error: alongside benign warning",
+        result: {
+          stdout: `${startLine}[am]Error: launch failed\n`,
+          stderr: `${benign}\n`,
+          exitCode: 0,
+          truncated: false,
+        },
+      },
+      {
+        label: "stdout contains Error: on the Starting: Intent line itself outside dat=/cmp=",
+        result: {
+          stdout: "Starting: Intent { dat=https://example.org/a } Error: launch failed\n",
+          stderr: `${benign}\n`,
+          exitCode: 0,
+          truncated: false,
+        },
+      },
+      {
+        label: "stdout contains prefixed unknown Warning: alongside benign warning",
+        result: {
+          stdout: `${startLine}am: Warning: unexpected state\n`,
+          stderr: `${benign}\n`,
+          exitCode: 0,
+          truncated: false,
+        },
+      },
+      {
+        label: "stdout contains SecurityException alongside benign warning",
+        result: {
+          stdout: `${startLine}java.lang.SecurityException: Permission Denial\n`,
+          stderr: `${benign}\n`,
+          exitCode: null,
+          truncated: false,
+        },
+      },
+      {
+        label: "stdout omits Starting: Intent alongside benign warning",
+        result: {
+          stdout: "",
+          stderr: `${benign}\n`,
+          exitCode: 0,
+          truncated: false,
+        },
+      },
+      {
+        label: "exitCode null without Starting: Intent",
+        result: {
+          stdout: "Status: ok\n",
+          stderr: "",
+          exitCode: null,
+          truncated: false,
+        },
+      },
+      {
+        label: "truncated output with benign warning",
+        result: {
+          stdout: startLine,
+          stderr: `${benign}\n`,
+          exitCode: 0,
+          truncated: true,
+        },
+      },
+    ];
+
+    for (const tc of failingCases) {
+      const launchMock = makeMockTransport({
+        shellImpl: (_serial, cmd) => {
+          if (cmd.includes("'resolve-activity'")) {
+            return {
+              stdout: "priority=0\ncom.example.app/.MainActivity\n",
+              stderr: "",
+              exitCode: 0,
+              truncated: false,
+            };
+          }
+          return tc.result;
+        },
+      });
+      await expect(
+        launchApp(launchMock.transport, undefined, "com.example.app"),
+        `launchApp should reject: ${tc.label}`,
+      ).rejects.toMatchObject({
+        code: "APP_LAUNCH_FAILED",
+      });
+
+      const urlMock = makeMockTransport({
+        shellImpl: () => tc.result,
+      });
+      await expect(
+        openUrl(urlMock.transport, undefined, "https://example.com/"),
+        `openUrl should reject: ${tc.label}`,
+      ).rejects.toMatchObject({
+        code: "OPEN_URL_FAILED",
+      });
+    }
+
+    // assertShellSucceeded for stop/list remains strict and still rejects benign am start warnings on stderr
+    const stopWarnMock = makeMockTransport({
+      shellImpl: () => ({
+        stdout: "",
+        stderr: `${benign}\n`,
+        exitCode: 0,
+        truncated: false,
+      }),
+    });
+    await expect(stopApp(stopWarnMock.transport, undefined, "com.example.app")).rejects.toMatchObject({
+      code: "APP_STOP_FAILED",
+    });
+  });
 });

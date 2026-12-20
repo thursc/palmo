@@ -169,6 +169,8 @@ palmo scrcpy sync                                            # Opcional: baixa e
 palmo snap                                                   # Árvore compacta de elementos clicáveis (e1..eN) + stateHash (--compact com --json)
 palmo act --actions '[{"type":"tap","ref":"e1"}]' \
   --expected-hash <stateHash> --then-snapshot                # Executa lote de tap/type/swipe/key/wait
+palmo act --actions-file actions.json --then-snapshot        # Lote shell-safe via arquivo JSON UTF-8 (máx. 64 KiB; PowerShell/Linux/macOS)
+palmo act --actions - --json < actions.json                  # Ou via stdin (máx. 64 KiB; no PowerShell: Get-Content -Raw actions.json | palmo act --actions -)
 palmo screenshot --out screen.png                            # Screenshot PNG redimensionado sob demanda
 ```
 

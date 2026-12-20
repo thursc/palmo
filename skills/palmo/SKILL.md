@@ -81,5 +81,6 @@ palmo apps --device <serial> --user --query maps --json
 palmo debloat --device <serial> --dry-run --json
 palmo storage analyze --device <serial> --json
 palmo snap --device <serial> --compact --json
+palmo act --device <serial> --actions-file actions.json --json   # or pipe JSON via --actions - (max 64 KiB)
 palmo scrcpy sync --json   # optional: caches verified scrcpy-server v3.3.4 (auto-detected)
 ```

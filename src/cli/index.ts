@@ -1,7 +1,14 @@
 #!/usr/bin/env node
 
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import {
+  constants as fsConstants,
+  existsSync,
+  readFileSync,
+  realpathSync,
+  type BigIntStats,
+} from "node:fs";
+import { lstat, open, readlink, type FileHandle } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -114,6 +121,7 @@ export interface CliDependencies {
   readonly fetchImpl?: typeof fetch;
   readonly scrcpyExpectedSha256?: string;
   readonly runMcpServer?: (options: RunStdioMcpServerOptions) => Promise<void>;
+  readonly readStdin?: (maxBytes: number) => Promise<string>;
 }
 
 type CliCommand =
@@ -167,9 +175,34 @@ interface ParsedCliArgs {
   readonly allowUi?: boolean;
   readonly screenshotOut?: string;
   readonly actActionsJson?: string;
+  readonly actActionsFile?: string;
   readonly actExpectedHash?: string;
   readonly actThenSnapshot?: boolean;
   readonly json: boolean;
+}
+
+export const MAX_ACT_ACTIONS_BYTES = 64 * 1024;
+
+export interface StdinLikeStream {
+  readonly isTTY?: boolean;
+  readonly readableEnded?: boolean;
+  on(event: "data", listener: (chunk: Buffer | string) => void): unknown;
+  on(event: "end", listener: () => void): unknown;
+  on(event: "close", listener: () => void): unknown;
+  on(event: "error", listener: (error: Error) => void): unknown;
+  off(event: "data", listener: (chunk: Buffer | string) => void): unknown;
+  off(event: "end", listener: () => void): unknown;
+  off(event: "close", listener: () => void): unknown;
+  off(event: "error", listener: (error: Error) => void): unknown;
+  pause(): unknown;
+  resume(): unknown;
+  destroy?: () => unknown;
+}
+
+export interface ActionsFileFsOps {
+  readonly lstat: (targetPath: string, opts: { readonly bigint: true }) => Promise<BigIntStats>;
+  readonly readlink: (targetPath: string) => Promise<string>;
+  readonly open: (targetPath: string, flags: number) => Promise<Pick<FileHandle, "stat" | "read" | "close">>;
 }
 
 const SUPPORTED_COMMANDS: ReadonlySet<string> = new Set<CliCommand>([
@@ -266,7 +299,7 @@ export function formatHelpText(version = getCliVersion()): string {
     "  undo <id>                Revert recorded changes from history/<id>.json in reverse order",
     "  snap                     Capture compact UI element tree (e1..eN) and stateHash",
     "  screenshot               Capture an on-demand PNG screenshot ([--out <file.png>])",
-    "  act                      Execute a UI action batch (--actions '<json>')",
+    "  act                      Execute a UI action batch (--actions '<json>|-' or --actions-file <path>)",
     "  mcp                      Start the stdio-only MCP server (10 tools, JSON-RPC on stdio)",
     "",
     "Storage Subcommands (/sdcard sandbox, dry-run by default for mutations):",
@@ -287,7 +320,8 @@ export function formatHelpText(version = getCliVersion()): string {
     "  --lock-ui                Block UI access in strict mode unless --allow-ui is also set",
     "  --allow-ui               Explicitly unlock UI access when --lock-ui is enabled",
     "  --out <file.png>         Save screenshot PNG to file (screenshot only)",
-    "  --actions <json>         JSON array of UI actions: tap|type|swipe|key|wait (act only)",
+    "  --actions <json|->       JSON array of UI actions: tap|type|swipe|key|wait, or '-' for stdin (act only)",
+    "  --actions-file <path>    Read UI actions JSON array from a UTF-8 file (max 64 KiB, act only)",
     "  --expected-hash <hash>   Abort act with STALE_UI_STATE if current hash differs (act only)",
     "  --then-snapshot          Capture and return a UI snapshot after act completes (act only)",
     "  --compact                Emit compact snapshot JSON when used with --json (snap, act)",
@@ -424,6 +458,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let allowUi = false;
   let screenshotOut: string | undefined;
   let actActionsJson: string | undefined;
+  let actActionsFile: string | undefined;
   let actExpectedHash: string | undefined;
   let actThenSnapshot = false;
   let json = false;
@@ -750,10 +785,14 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
         });
       }
       const next = argv[i + 1];
-      if (next === undefined || next.startsWith("-") || next.trim().length === 0) {
+      if (
+        next === undefined ||
+        (next !== "-" && next.startsWith("-")) ||
+        next.trim().length === 0
+      ) {
         throw new PalmoError({
           code: "INVALID_ARGUMENTS",
-          message: 'Option "--actions" requires a JSON array value.',
+          message: 'Option "--actions" requires a JSON array value or "-" to read from stdin.',
           retryable: false,
         });
       }
@@ -774,11 +813,52 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       if (value.trim().length === 0) {
         throw new PalmoError({
           code: "INVALID_ARGUMENTS",
-          message: 'Option "--actions" requires a non-empty JSON array value.',
+          message: 'Option "--actions" requires a non-empty JSON array value or "-" for stdin.',
           retryable: false,
         });
       }
       actActionsJson = value;
+      continue;
+    }
+
+    if (arg === "--actions-file") {
+      if (actActionsFile !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--actions-file" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("-") || next.trim().length === 0) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--actions-file" requires a file path.',
+          retryable: false,
+        });
+      }
+      actActionsFile = next;
+      i += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--actions-file=")) {
+      if (actActionsFile !== undefined) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--actions-file" cannot be specified more than once.',
+          retryable: false,
+        });
+      }
+      const value = arg.slice("--actions-file=".length);
+      if (value.trim().length === 0) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--actions-file" requires a non-empty file path.',
+          retryable: false,
+        });
+      }
+      actActionsFile = value;
       continue;
     }
 
@@ -1185,21 +1265,32 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   }
 
   const hasActOnlyFlags =
-    actActionsJson !== undefined || actExpectedHash !== undefined || actThenSnapshot;
+    actActionsJson !== undefined ||
+    actActionsFile !== undefined ||
+    actExpectedHash !== undefined ||
+    actThenSnapshot;
   if (hasActOnlyFlags && command !== "act") {
     throw new PalmoError({
       code: "INVALID_ARGUMENTS",
       message:
-        'Action options (--actions, --expected-hash, --then-snapshot) are only valid for "palmo act".',
+        'Action options (--actions, --actions-file, --expected-hash, --then-snapshot) are only valid for "palmo act".',
       retryable: false,
     });
   }
 
-  if (command === "act" && actActionsJson === undefined) {
+  if (actActionsJson !== undefined && actActionsFile !== undefined) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Options "--actions" and "--actions-file" are mutually exclusive.',
+      retryable: false,
+    });
+  }
+
+  if (command === "act" && actActionsJson === undefined && actActionsFile === undefined) {
     throw new PalmoError({
       code: "INVALID_ARGUMENTS",
       message:
-        'Command "act" requires "--actions <json>". Usage: palmo act --actions \'[{"type":"tap","ref":"e1"}]\'.',
+        'Command "act" requires "--actions <json|->" or "--actions-file <path>". Usage: palmo act --actions \'[{"type":"tap","ref":"e1"}]\'.',
       retryable: false,
     });
   }
@@ -1342,6 +1433,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     allowUi?: boolean;
     screenshotOut?: string;
     actActionsJson?: string;
+    actActionsFile?: string;
     actExpectedHash?: string;
     actThenSnapshot?: boolean;
     json: boolean;
@@ -1415,12 +1507,445 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     if (actActionsJson !== undefined) {
       parsedResult.actActionsJson = actActionsJson;
     }
+    if (actActionsFile !== undefined) {
+      parsedResult.actActionsFile = actActionsFile;
+    }
     if (actExpectedHash !== undefined) {
       parsedResult.actExpectedHash = actExpectedHash;
     }
     parsedResult.actThenSnapshot = actThenSnapshot;
   }
   return parsedResult;
+}
+
+function decodeStrictUtf8(bytes: Uint8Array, sourceLabel: string): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Invalid UTF-8 encoding in ${sourceLabel}: ${detail}`,
+      retryable: false,
+    });
+  }
+}
+
+export async function readStdinUtf8(
+  maxBytes: number,
+  stream: StdinLikeStream = process.stdin,
+): Promise<string> {
+  if (stream.isTTY === true) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Option "--actions -" requires piped or redirected stdin (stdin is a TTY).',
+      retryable: false,
+    });
+  }
+  if (stream.readableEnded === true) {
+    return "";
+  }
+
+  return new Promise<string>((resolvePromise, rejectPromise) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const cleanup = (): void => {
+      stream.off("data", onData);
+      stream.off("end", onEnd);
+      stream.off("close", onClose);
+      stream.off("error", onError);
+    };
+
+    const fail = (error: PalmoError, destroyStream: boolean): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      chunks.length = 0;
+      stream.pause();
+      if (destroyStream && typeof stream.destroy === "function") {
+        stream.destroy();
+      }
+      rejectPromise(error);
+    };
+
+    const onData = (chunk: Buffer | string): void => {
+      if (settled) {
+        return;
+      }
+      const chunkBytes =
+        typeof chunk === "string" ? Buffer.byteLength(chunk, "utf8") : chunk.byteLength;
+      if (totalBytes + chunkBytes > maxBytes) {
+        fail(
+          new PalmoError({
+            code: "INVALID_ARGUMENTS",
+            message: `Actions payload from stdin exceeds the ${maxBytes}-byte limit.`,
+            retryable: false,
+          }),
+          true,
+        );
+        return;
+      }
+      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      totalBytes += buf.byteLength;
+      chunks.push(buf);
+    };
+
+    const onEnd = (): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      try {
+        resolvePromise(
+          decodeStrictUtf8(Buffer.concat(chunks, totalBytes), '"--actions -" (stdin)'),
+        );
+      } catch (error) {
+        rejectPromise(error);
+      }
+    };
+
+    const onClose = (): void => {
+      if (settled) {
+        return;
+      }
+      fail(
+        new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: "Actions stdin stream closed before reaching end of input.",
+          retryable: false,
+        }),
+        false,
+      );
+    };
+
+    const onError = (error: Error): void => {
+      fail(
+        new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: `Failed to read actions JSON from stdin: ${error.message}`,
+          retryable: false,
+        }),
+        true,
+      );
+    };
+
+    stream.on("data", onData);
+    stream.on("end", onEnd);
+    stream.on("close", onClose);
+    stream.on("error", onError);
+    stream.resume();
+  });
+}
+
+const DEFAULT_ACTIONS_FILE_FS_OPS: ActionsFileFsOps = {
+  lstat: (targetPath, opts) => lstat(targetPath, opts),
+  readlink: (targetPath) => readlink(targetPath),
+  open: (targetPath, flags) => open(targetPath, flags),
+};
+
+const DARWIN_SYSTEM_ROOT_SYMLINKS: Readonly<Record<string, string>> = {
+  "/var": "private/var",
+  "/tmp": "private/tmp",
+  "/etc": "private/etc",
+};
+
+interface AncestorIdentity {
+  readonly path: string;
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly allowDarwinSystemLink: boolean;
+}
+
+async function isAllowedDarwinSystemSymlink(
+  ancestorPath: string,
+  fsOps: ActionsFileFsOps,
+): Promise<boolean> {
+  if (process.platform !== "darwin") {
+    return false;
+  }
+  const expectedTarget = DARWIN_SYSTEM_ROOT_SYMLINKS[ancestorPath];
+  if (expectedTarget === undefined) {
+    return false;
+  }
+  try {
+    const actualTarget = await fsOps.readlink(ancestorPath);
+    return actualTarget === expectedTarget || actualTarget === `/${expectedTarget}`;
+  } catch {
+    return false;
+  }
+}
+
+async function assertNoSymlinkAncestors(
+  resolvedPath: string,
+  fsOps: ActionsFileFsOps,
+): Promise<readonly AncestorIdentity[]> {
+  const ancestors: string[] = [];
+  let current = dirname(resolvedPath);
+  while (true) {
+    const parent = dirname(current);
+    if (parent === current) {
+      break;
+    }
+    ancestors.push(current);
+    current = parent;
+  }
+  ancestors.reverse();
+
+  const identities: AncestorIdentity[] = [];
+  for (const ancestorPath of ancestors) {
+    let stats: BigIntStats;
+    try {
+      stats = await fsOps.lstat(ancestorPath, { bigint: true });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: `Cannot inspect actions file ancestor "${ancestorPath}": ${detail}`,
+        retryable: false,
+      });
+    }
+
+    if (stats.isSymbolicLink()) {
+      const allowedDarwin = await isAllowedDarwinSystemSymlink(ancestorPath, fsOps);
+      if (!allowedDarwin) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: `Refusing to read "--actions-file" through symlink ancestor "${ancestorPath}".`,
+          retryable: false,
+        });
+      }
+      if (stats.ino === 0n) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: `Cannot verify identity of actions file ancestor "${ancestorPath}".`,
+          retryable: false,
+        });
+      }
+      identities.push({
+        path: ancestorPath,
+        dev: stats.dev,
+        ino: stats.ino,
+        allowDarwinSystemLink: true,
+      });
+      continue;
+    }
+
+    if (!stats.isDirectory()) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: `Actions file ancestor is not a directory: "${ancestorPath}".`,
+        retryable: false,
+      });
+    }
+
+    if (stats.ino === 0n) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: `Cannot verify identity of actions file ancestor "${ancestorPath}".`,
+        retryable: false,
+      });
+    }
+
+    identities.push({
+      path: ancestorPath,
+      dev: stats.dev,
+      ino: stats.ino,
+      allowDarwinSystemLink: false,
+    });
+  }
+
+  return identities;
+}
+
+export async function readActionsFileUtf8(
+  filePath: string,
+  maxBytes: number,
+  fsOps: ActionsFileFsOps = DEFAULT_ACTIONS_FILE_FS_OPS,
+): Promise<string> {
+  if (filePath.trim().length === 0 || filePath.includes("\0")) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: 'Option "--actions-file" requires a valid file path without NUL bytes.',
+      retryable: false,
+    });
+  }
+
+  const resolvedPath = resolve(filePath);
+  const ancestorIdentities = await assertNoSymlinkAncestors(resolvedPath, fsOps);
+
+  let linkStats: BigIntStats;
+  try {
+    linkStats = await fsOps.lstat(resolvedPath, { bigint: true });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Cannot read actions file "${resolvedPath}": ${detail}`,
+      retryable: false,
+    });
+  }
+
+  if (linkStats.isSymbolicLink()) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Refusing to read symlink for "--actions-file": "${resolvedPath}".`,
+      retryable: false,
+    });
+  }
+
+  if (!linkStats.isFile()) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Actions file path is not a regular file: "${resolvedPath}".`,
+      retryable: false,
+    });
+  }
+
+  if (linkStats.ino === 0n) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Cannot verify file identity for actions file "${resolvedPath}".`,
+      retryable: false,
+    });
+  }
+
+  const maxBytesBigInt = BigInt(maxBytes);
+  if (linkStats.size > maxBytesBigInt) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Actions file "${resolvedPath}" exceeds the ${maxBytes}-byte limit.`,
+      retryable: false,
+    });
+  }
+
+  const noFollowFlag =
+    typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+  const nonBlockFlag =
+    typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0;
+  let handle: Pick<FileHandle, "stat" | "read" | "close"> | undefined;
+  let primaryError: unknown;
+  let contentResult: string | undefined;
+
+  try {
+    handle = await fsOps.open(resolvedPath, fsConstants.O_RDONLY | noFollowFlag | nonBlockFlag);
+    const fileStats = await handle.stat({ bigint: true });
+    if (!fileStats.isFile()) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: `Actions file path is not a regular file: "${resolvedPath}".`,
+        retryable: false,
+      });
+    }
+    if (
+      fileStats.ino === 0n ||
+      fileStats.ino !== linkStats.ino ||
+      fileStats.dev !== linkStats.dev
+    ) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: `Actions file "${resolvedPath}" changed or has unverifiable identity while opening.`,
+        retryable: false,
+      });
+    }
+    if (fileStats.size > maxBytesBigInt) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: `Actions file "${resolvedPath}" exceeds the ${maxBytes}-byte limit.`,
+        retryable: false,
+      });
+    }
+
+    // Re-verify ancestors after open to catch intermediate directory swap races.
+    for (const expected of ancestorIdentities) {
+      const currentAncestorStats = await fsOps.lstat(expected.path, { bigint: true });
+      if (
+        (!expected.allowDarwinSystemLink &&
+          (currentAncestorStats.isSymbolicLink() || !currentAncestorStats.isDirectory())) ||
+        currentAncestorStats.ino === 0n ||
+        currentAncestorStats.ino !== expected.ino ||
+        currentAncestorStats.dev !== expected.dev
+      ) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: `Actions file ancestor "${expected.path}" changed while opening.`,
+          retryable: false,
+        });
+      }
+    }
+
+    const buffer = Buffer.allocUnsafe(maxBytes + 1);
+    let totalBytes = 0;
+    while (totalBytes < buffer.length) {
+      const { bytesRead } = await handle.read(
+        buffer,
+        totalBytes,
+        buffer.length - totalBytes,
+        null,
+      );
+      if (bytesRead === 0) {
+        break;
+      }
+      totalBytes += bytesRead;
+    }
+
+    if (totalBytes > maxBytes) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: `Actions file "${resolvedPath}" exceeds the ${maxBytes}-byte limit.`,
+        retryable: false,
+      });
+    }
+
+    const content = decodeStrictUtf8(
+      buffer.subarray(0, totalBytes),
+      `actions file "${resolvedPath}"`,
+    );
+    if (content.trim().length === 0) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: `Actions file "${resolvedPath}" is empty.`,
+        retryable: false,
+      });
+    }
+
+    contentResult = content;
+  } catch (error) {
+    primaryError =
+      error instanceof PalmoError
+        ? error
+        : new PalmoError({
+            code: "INVALID_ARGUMENTS",
+            message: `Cannot read actions file "${resolvedPath}": ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+            retryable: false,
+          });
+  } finally {
+    if (handle !== undefined) {
+      try {
+        await handle.close();
+      } catch (closeError) {
+        if (primaryError === undefined) {
+          const detail = closeError instanceof Error ? closeError.message : String(closeError);
+          primaryError = new PalmoError({
+            code: "INVALID_ARGUMENTS",
+            message: `Failed to close actions file "${resolvedPath}": ${detail}`,
+            retryable: false,
+          });
+        }
+      }
+    }
+  }
+
+  if (primaryError !== undefined) {
+    throw primaryError;
+  }
+  return contentResult ?? "";
 }
 
 function formatErrorResult(error: unknown, json: boolean): CliResult {
@@ -2217,14 +2742,58 @@ export async function runCli(
     }
 
     if (parsed.command === "act") {
+      let rawActionsJson: string;
+      let actionsSourceLabel: string;
+
+      if (parsed.actActionsFile !== undefined) {
+        actionsSourceLabel = '"--actions-file"';
+        rawActionsJson = await readActionsFileUtf8(
+          parsed.actActionsFile,
+          MAX_ACT_ACTIONS_BYTES,
+        );
+      } else if (parsed.actActionsJson === "-") {
+        actionsSourceLabel = '"--actions -" (stdin)';
+        const stdinReader = deps.readStdin ?? readStdinUtf8;
+        try {
+          rawActionsJson = await stdinReader(MAX_ACT_ACTIONS_BYTES);
+        } catch (error) {
+          if (error instanceof PalmoError) {
+            throw error;
+          }
+          const detail = error instanceof Error ? error.message : String(error);
+          throw new PalmoError({
+            code: "INVALID_ARGUMENTS",
+            message: `Failed to read actions JSON from stdin: ${detail}`,
+            retryable: false,
+          });
+        }
+        if (Buffer.byteLength(rawActionsJson, "utf8") > MAX_ACT_ACTIONS_BYTES) {
+          throw new PalmoError({
+            code: "INVALID_ARGUMENTS",
+            message: `Actions payload from stdin exceeds the ${MAX_ACT_ACTIONS_BYTES}-byte limit.`,
+            retryable: false,
+          });
+        }
+        if (rawActionsJson.trim().length === 0) {
+          throw new PalmoError({
+            code: "INVALID_ARGUMENTS",
+            message: 'Option "--actions -" received an empty stdin payload.',
+            retryable: false,
+          });
+        }
+      } else {
+        actionsSourceLabel = '"--actions"';
+        rawActionsJson = parsed.actActionsJson ?? "";
+      }
+
       let parsedActions: unknown;
       try {
-        parsedActions = JSON.parse(parsed.actActionsJson ?? "");
+        parsedActions = JSON.parse(rawActionsJson);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         throw new PalmoError({
           code: "INVALID_ARGUMENTS",
-          message: `Invalid JSON in "--actions": ${detail}`,
+          message: `Invalid JSON in ${actionsSourceLabel}: ${detail}`,
           retryable: false,
         });
       }

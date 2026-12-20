@@ -97,6 +97,29 @@ const ANDROID_SHELL_FAILURE_RE =
   /^(?:Error:|Failure\b|Exception\b|SecurityException\b|Permission Denial|Permission denied|Operation not permitted|Unknown package:|Can't find service:|Usage:|Killed|Aborted|Segmentation fault|sh:)/im;
 const ANDROID_EXCEPTION_TOKEN_RE =
   /\b(?:NameNotFoundException|SecurityException|IllegalArgumentException|IllegalStateException|RemoteException|Permission Denial|Permission denied|Operation not permitted|unable to resolve Intent|does not exist|inaccessible or not found|No such file or directory)\b/i;
+const BENIGN_AM_START_WARNING_RE =
+  /^Warning: Activity not started, (?:its current task has been brought to the front|intent has been delivered to currently running top-most instance)\.?$/;
+const AM_START_CONFIRMATION_RE = /^\s*Starting:\s+Intent\b/im;
+const AM_START_ERROR_TOKEN_RE =
+  /\b(?:Error:|Error\s+type\s+\d+\b|Failure\b|[A-Za-z0-9_.$]*Exception\b)/i;
+
+function stripAmStartIntentFields(line: string): string {
+  const match = /^Starting:\s+Intent\s*\{/i.exec(line);
+  if (match === null) {
+    return line;
+  }
+  const openBraceIndex = match[0].length - 1;
+  const closeBraceIndex = line.indexOf("}", openBraceIndex + 1);
+  if (closeBraceIndex === -1) {
+    return line;
+  }
+  const prefix = line.slice(0, openBraceIndex + 1);
+  const body = line
+    .slice(openBraceIndex + 1, closeBraceIndex)
+    .replace(/(^|\s)(dat|cmp|pkg)=\S+/gi, "$1$2=");
+  const suffix = line.slice(closeBraceIndex);
+  return `${prefix}${body}${suffix}`;
+}
 
 function getErrnoCode(error: unknown): string | undefined {
   if (
@@ -299,6 +322,97 @@ function assertShellSucceeded(
     throw new PalmoError({
       code: errorCode,
       message: `${actionLabel} failed: ${firstLine(trimmedStdout)}`,
+      retryable: false,
+    });
+  }
+}
+
+function assertAmStartSucceeded(
+  res: ShellExecResult,
+  errorCode: string,
+  actionLabel: string,
+): void {
+  if (res.truncated) {
+    throw new PalmoError({
+      code: errorCode,
+      message: `${actionLabel} output exceeded the safe buffer limit.`,
+      retryable: false,
+    });
+  }
+
+  if (res.exitCode !== null && res.exitCode !== 0) {
+    const detail = firstLine(res.stderr) || firstLine(res.stdout) || `exit code ${res.exitCode}`;
+    throw new PalmoError({
+      code: errorCode,
+      message: `${actionLabel} failed: ${detail}`,
+      retryable: false,
+    });
+  }
+
+  const stderrLines = res.stderr
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  for (const line of stderrLines) {
+    if (!BENIGN_AM_START_WARNING_RE.test(line)) {
+      throw new PalmoError({
+        code: errorCode,
+        message: `${actionLabel} failed: ${line}`,
+        retryable: false,
+      });
+    }
+  }
+  const hasBenignStderrWarning = stderrLines.length > 0;
+
+  let hasBenignStdoutWarning = false;
+  const trimmedStdout = res.stdout.trim();
+  if (trimmedStdout.length > 0) {
+    const stdoutLines = trimmedStdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+
+    for (const line of stdoutLines) {
+      const sanitizedLine = stripAmStartIntentFields(line);
+      if (
+        ANDROID_SHELL_FAILURE_RE.test(sanitizedLine) ||
+        ANDROID_EXCEPTION_TOKEN_RE.test(sanitizedLine) ||
+        AM_START_ERROR_TOKEN_RE.test(sanitizedLine)
+      ) {
+        throw new PalmoError({
+          code: errorCode,
+          message: `${actionLabel} failed: ${line}`,
+          retryable: false,
+        });
+      }
+      if (/^Starting:\s+Intent\b/i.test(line)) {
+        continue;
+      }
+      if (/\bWarning:/i.test(line)) {
+        if (BENIGN_AM_START_WARNING_RE.test(line)) {
+          hasBenignStdoutWarning = true;
+          continue;
+        }
+        throw new PalmoError({
+          code: errorCode,
+          message: `${actionLabel} failed: ${line}`,
+          retryable: false,
+        });
+      }
+    }
+  }
+
+  const hasStartConfirmation = AM_START_CONFIRMATION_RE.test(res.stdout);
+  if ((hasBenignStderrWarning || hasBenignStdoutWarning || res.exitCode === null) && !hasStartConfirmation) {
+    const detail =
+      firstLine(res.stdout) ||
+      firstLine(res.stderr) ||
+      (res.exitCode === null
+        ? "am start did not return launch confirmation (exitCode=null)."
+        : "am start did not return launch confirmation.");
+    throw new PalmoError({
+      code: errorCode,
+      message: `${actionLabel} failed: ${detail}`,
       retryable: false,
     });
   }
@@ -553,8 +667,12 @@ export async function launchApp(
       pkg,
     ]);
     const resolveRes = await transport.shell(device.serial, resolveCmd, shellOpts);
+    const resolveNonComponentStdout = resolveRes.stdout
+      .split(/\r?\n/)
+      .filter((line) => parseResolvedActivityComponent(line, pkg) === null)
+      .join("\n");
     assertShellSucceeded(
-      resolveRes,
+      { ...resolveRes, stdout: resolveNonComponentStdout },
       "APP_LAUNCH_FAILED",
       `Resolving launcher activity for "${pkg}"`,
     );
@@ -570,21 +688,7 @@ export async function launchApp(
 
     const startCmd = buildShellCommand(["am", "start", "-n", component]);
     const startRes = await transport.shell(device.serial, startCmd, shellOpts);
-    assertShellSucceeded(startRes, "APP_LAUNCH_FAILED", `Launching "${pkg}"`);
-
-    if (
-      startRes.exitCode === null &&
-      !/^\s*Starting:\s+Intent\b/im.test(startRes.stdout)
-    ) {
-      const detail =
-        firstLine(startRes.stdout) ||
-        "am start did not return launch confirmation (exitCode=null).";
-      throw new PalmoError({
-        code: "APP_LAUNCH_FAILED",
-        message: `Launching "${pkg}" failed: ${detail}`,
-        retryable: false,
-      });
-    }
+    assertAmStartSucceeded(startRes, "APP_LAUNCH_FAILED", `Launching "${pkg}"`);
 
     return {
       serial: device.serial,
@@ -646,18 +750,7 @@ export async function openUrl(
       safeUrl,
     ]);
     const res = await transport.shell(device.serial, cmd, shellOpts);
-    assertShellSucceeded(res, "OPEN_URL_FAILED", `Opening URL "${safeUrl}"`);
-
-    if (res.exitCode === null && !/^\s*Starting:\s+Intent\b/im.test(res.stdout)) {
-      const detail =
-        firstLine(res.stdout) ||
-        "am start did not return launch confirmation (exitCode=null).";
-      throw new PalmoError({
-        code: "OPEN_URL_FAILED",
-        message: `Opening URL "${safeUrl}" failed: ${detail}`,
-        retryable: false,
-      });
-    }
+    assertAmStartSucceeded(res, "OPEN_URL_FAILED", `Opening URL "${safeUrl}"`);
 
     return {
       serial: device.serial,

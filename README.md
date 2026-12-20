@@ -169,6 +169,8 @@ palmo scrcpy sync                                            # Optional: cache v
 palmo snap                                                   # Compact clickable element tree (e1..eN) + stateHash (--compact with --json)
 palmo act --actions '[{"type":"tap","ref":"e1"}]' \
   --expected-hash <stateHash> --then-snapshot                # Run tap/type/swipe/key/wait batch
+palmo act --actions-file actions.json --then-snapshot        # Shell-safe batch from UTF-8 JSON file (max 64 KiB; PowerShell/Linux/macOS)
+palmo act --actions - --json < actions.json                  # Or read batch JSON from stdin (max 64 KiB; PowerShell: Get-Content -Raw actions.json | palmo act --actions -)
 palmo screenshot --out screen.png                            # On-demand resized PNG screenshot
 ```
 

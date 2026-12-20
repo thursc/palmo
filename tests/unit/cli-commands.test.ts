@@ -1,11 +1,28 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  constants as fsConstants,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+  type BigIntStats,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { runCli } from "../../src/cli/index.js";
+import {
+  MAX_ACT_ACTIONS_BYTES,
+  readActionsFileUtf8,
+  readStdinUtf8,
+  runCli,
+  type ActionsFileFsOps,
+} from "../../src/cli/index.js";
 import type { AdbDeviceSummary, AdbTransport } from "../../src/core/adb/transport.js";
 import { HistoryStore } from "../../src/core/history/history.js";
 import { resolveScrcpyServerCachePath } from "../../src/core/paths.js";
@@ -998,6 +1015,8 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
     expect(helpRes.stdout).toContain("--expected-hash");
     expect(helpRes.stdout).toContain("--then-snapshot");
     expect(helpRes.stdout).toContain("--compact");
+    expect(helpRes.stdout).toContain("--actions <json|->");
+    expect(helpRes.stdout).toContain("--actions-file <path>");
     expect(helpRes.stdout).toContain("--query");
   });
 
@@ -1291,6 +1310,503 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
       });
     }
     expect(createTransportSpy).not.toHaveBeenCalled();
+  });
+
+  it("supports palmo act with --actions - (stdin) and --actions-file <path>, enforcing size, symlink, and exclusivity rules", async () => {
+    const dir = createTempDataDir();
+    const inputCmds: string[] = [];
+
+    const transport: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "UI-001", state: "device" as const }]),
+      getDeviceProps: vi.fn(async () => ({})),
+      shell: vi.fn(async (_serial, command) => {
+        const cmd = Array.isArray(command) ? command.join(" ") : command;
+        if (cmd.includes("dumpsys activity activities")) {
+          return { stdout: SAFE_ACTIVITIES, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("dumpsys window windows")) {
+          return { stdout: SAFE_WINDOWS, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("'cat'")) {
+          return { stdout: SAMPLE_UI_XML, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("'input'")) {
+          inputCmds.push(cmd);
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }),
+      enqueue: vi.fn(async (_serial, task) => task()),
+      close: vi.fn(async () => undefined),
+    };
+
+    const sampleActions = JSON.stringify([
+      { type: "tap", x: 120, y: 240 },
+      { type: "key", key: "ENTER" },
+    ]);
+
+    // 1. --actions - (stdin) success
+    const readStdinSpy = vi.fn(async (maxBytes: number) => {
+      expect(maxBytes).toBe(64 * 1024);
+      return sampleActions;
+    });
+    const stdinOkRes = await runCli(["act", "--actions", "-", "--json"], {
+      createTransport: () => transport,
+      readStdin: readStdinSpy,
+      dataDir: dir,
+      env: {},
+    });
+    expect(stdinOkRes.exitCode).toBe(0);
+    expect(readStdinSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(stdinOkRes.stdout)).toMatchObject({ executedCount: 2 });
+    expect(inputCmds).toEqual(["'input' 'tap' '120' '240'", "'input' 'keyevent' 'ENTER'"]);
+
+    // 1b. --actions=- (equals form) also reads stdin
+    const stdinEqRes = await runCli(["act", "--actions=-", "--json"], {
+      createTransport: () => transport,
+      readStdin: async () => '[{"type":"key","key":"HOME"}]',
+      dataDir: dir,
+      env: {},
+    });
+    expect(stdinEqRes.exitCode).toBe(0);
+    expect(JSON.parse(stdinEqRes.stdout)).toMatchObject({ executedCount: 1 });
+
+    // 2. --actions-file <path> and --actions-file=<path> success (regular file in os.tmpdir)
+    inputCmds.length = 0;
+    const actionsFile = path.join(dir, "actions.json");
+    writeFileSync(actionsFile, sampleActions, "utf8");
+    const fileOkRes = await runCli(["act", "--actions-file", actionsFile, "--json"], {
+      createTransport: () => transport,
+      dataDir: dir,
+      env: {},
+    });
+    expect(fileOkRes.exitCode).toBe(0);
+    expect(JSON.parse(fileOkRes.stdout)).toMatchObject({ executedCount: 2 });
+    expect(inputCmds).toEqual(["'input' 'tap' '120' '240'", "'input' 'keyevent' 'ENTER'"]);
+
+    inputCmds.length = 0;
+    const fileEqOkRes = await runCli(["act", `--actions-file=${actionsFile}`, "--json"], {
+      createTransport: () => transport,
+      dataDir: dir,
+      env: {},
+    });
+    expect(fileEqOkRes.exitCode).toBe(0);
+    expect(JSON.parse(fileEqOkRes.stdout)).toMatchObject({ executedCount: 2 });
+    expect(inputCmds).toEqual(["'input' 'tap' '120' '240'", "'input' 'keyevent' 'ENTER'"]);
+
+    // 2b. Exact 65536-byte valid JSON succeeds in both --actions - and --actions-file
+    const baseValidAction = '[{"type":"key","key":"ENTER"}]';
+    const exactMaxValidJson = `[${" ".repeat(MAX_ACT_ACTIONS_BYTES - baseValidAction.length)}${baseValidAction.slice(1)}`;
+    const overMaxValidJson = `[${" ".repeat(MAX_ACT_ACTIONS_BYTES + 1 - baseValidAction.length)}${baseValidAction.slice(1)}`;
+    expect(Buffer.byteLength(exactMaxValidJson, "utf8")).toBe(65_536);
+    expect(Buffer.byteLength(overMaxValidJson, "utf8")).toBe(65_537);
+
+    const exactFile = path.join(dir, "exact-64k.json");
+    writeFileSync(exactFile, exactMaxValidJson, "utf8");
+    const exactFileRes = await runCli(["act", "--actions-file", exactFile, "--json"], {
+      createTransport: () => transport,
+      dataDir: dir,
+      env: {},
+    });
+    expect(exactFileRes.exitCode).toBe(0);
+    expect(JSON.parse(exactFileRes.stdout)).toMatchObject({ executedCount: 1 });
+
+    const exactStdinStream = new PassThrough();
+    exactStdinStream.end(Buffer.from(exactMaxValidJson, "utf8"));
+    const exactStdinRes = await runCli(["act", "--actions", "-", "--json"], {
+      createTransport: () => transport,
+      readStdin: (maxBytes) => readStdinUtf8(maxBytes, exactStdinStream),
+      dataDir: dir,
+      env: {},
+    });
+    expect(exactStdinRes.exitCode).toBe(0);
+    expect(JSON.parse(exactStdinRes.stdout)).toMatchObject({ executedCount: 1 });
+
+    const createTransportSpy = vi.fn(() => {
+      throw new Error("should not touch transport on invalid --actions / --actions-file input");
+    });
+
+    // 3. --actions - error cases: empty, whitespace, invalid JSON, valid JSON at 65537 bytes
+    for (const badPayload of ["", "   \r\n\t  ", "{not-json"]) {
+      const res = await runCli(["act", "--actions", "-", "--json"], {
+        createTransport: createTransportSpy,
+        readStdin: async () => badPayload,
+      });
+      expect(res.exitCode).toBe(1);
+      expect(JSON.parse(res.stderr)).toMatchObject({
+        error: { code: "INVALID_ARGUMENTS", retryable: false },
+      });
+    }
+
+    const overMaxInjectedRes = await runCli(["act", "--actions", "-", "--json"], {
+      createTransport: createTransportSpy,
+      readStdin: async () => overMaxValidJson,
+    });
+    expect(overMaxInjectedRes.exitCode).toBe(1);
+    expect(JSON.parse(overMaxInjectedRes.stderr)).toMatchObject({
+      error: { code: "INVALID_ARGUMENTS", retryable: false },
+    });
+    expect(overMaxInjectedRes.stderr).toContain("65536-byte limit");
+
+    const overMaxRealStream = new PassThrough();
+    overMaxRealStream.end(Buffer.from(overMaxValidJson, "utf8"));
+    const overMaxRealStdinRes = await runCli(["act", "--actions", "-", "--json"], {
+      createTransport: createTransportSpy,
+      readStdin: (maxBytes) => readStdinUtf8(maxBytes, overMaxRealStream),
+    });
+    expect(overMaxRealStdinRes.exitCode).toBe(1);
+    expect(JSON.parse(overMaxRealStdinRes.stderr)).toMatchObject({
+      error: { code: "INVALID_ARGUMENTS", retryable: false },
+    });
+    expect(overMaxRealStdinRes.stderr).toContain("65536-byte limit");
+
+    // 4. --actions-file error cases: missing, directory, empty, invalid UTF-8, valid JSON at 65537 bytes, non-directory parent
+    const missingFile = path.join(dir, "does-not-exist.json");
+    const subDir = path.join(dir, "subdir");
+    mkdirSync(subDir);
+    const subDirFile = path.join(subDir, "actions.json");
+    writeFileSync(subDirFile, sampleActions, "utf8");
+    const emptyFile = path.join(dir, "empty.json");
+    writeFileSync(emptyFile, "  \n ", "utf8");
+    const bigValidFile = path.join(dir, "too-large-valid.json");
+    writeFileSync(bigValidFile, overMaxValidJson, "utf8");
+    const invalidUtf8File = path.join(dir, "invalid-utf8.json");
+    writeFileSync(
+      invalidUtf8File,
+      Buffer.concat([
+        Buffer.from('[{"type":"type","text":"', "utf8"),
+        Buffer.from([0xff]),
+        Buffer.from('"}]', "utf8"),
+      ]),
+    );
+    const nonDirParentFile = path.join(actionsFile, "child.json");
+
+    for (const badPath of [missingFile, subDir, emptyFile, nonDirParentFile]) {
+      const res = await runCli(["act", "--actions-file", badPath, "--json"], {
+        createTransport: createTransportSpy,
+      });
+      expect(res.exitCode).toBe(1);
+      expect(JSON.parse(res.stderr)).toMatchObject({
+        error: { code: "INVALID_ARGUMENTS", retryable: false },
+      });
+    }
+
+    const bigFileRes = await runCli(["act", "--actions-file", bigValidFile, "--json"], {
+      createTransport: createTransportSpy,
+    });
+    expect(bigFileRes.exitCode).toBe(1);
+    expect(JSON.parse(bigFileRes.stderr)).toMatchObject({
+      error: { code: "INVALID_ARGUMENTS", retryable: false },
+    });
+    expect(bigFileRes.stderr).toContain("65536-byte limit");
+
+    const invalidUtf8FileRes = await runCli(["act", "--actions-file", invalidUtf8File, "--json"], {
+      createTransport: createTransportSpy,
+    });
+    expect(invalidUtf8FileRes.exitCode).toBe(1);
+    expect(JSON.parse(invalidUtf8FileRes.stderr)).toMatchObject({
+      error: { code: "INVALID_ARGUMENTS", retryable: false },
+    });
+    expect(invalidUtf8FileRes.stderr).toContain("Invalid UTF-8");
+
+    // 5. --actions-file leaf symlink AND intermediate symlink/junction ancestor rejection
+    const symlinkPath = path.join(dir, "actions-link.json");
+    try {
+      symlinkSync(actionsFile, symlinkPath, "file");
+      const linkRes = await runCli(["act", `--actions-file=${symlinkPath}`, "--json"], {
+        createTransport: createTransportSpy,
+      });
+      expect(linkRes.exitCode).toBe(1);
+      expect(JSON.parse(linkRes.stderr)).toMatchObject({
+        error: { code: "INVALID_ARGUMENTS", retryable: false },
+      });
+      expect(linkRes.stderr).toContain("symlink");
+    } catch (error) {
+      const code =
+        typeof error === "object" && error !== null && "code" in error
+          ? String(error.code)
+          : "";
+      if (code !== "EPERM" && code !== "EACCES") {
+        throw error;
+      }
+    }
+
+    // Intermediate symlink/junction directory: <dirLink>/actions.json MUST be rejected
+    const dirLinkPath = path.join(dir, "actions-dir-link");
+    let createdDirLink = false;
+    try {
+      symlinkSync(subDir, dirLinkPath, process.platform === "win32" ? "junction" : "dir");
+      createdDirLink = true;
+    } catch (error) {
+      const code =
+        typeof error === "object" && error !== null && "code" in error
+          ? String(error.code)
+          : "";
+      if (code !== "EPERM" && code !== "EACCES") {
+        throw error;
+      }
+    }
+    if (createdDirLink) {
+      const leafLinkRes = await runCli(["act", `--actions-file=${dirLinkPath}`, "--json"], {
+        createTransport: createTransportSpy,
+      });
+      expect(leafLinkRes.exitCode).toBe(1);
+      expect(JSON.parse(leafLinkRes.stderr)).toMatchObject({
+        error: { code: "INVALID_ARGUMENTS", retryable: false },
+      });
+      expect(leafLinkRes.stderr).toContain("symlink");
+
+      const ancestorLinkRes = await runCli(
+        ["act", "--actions-file", path.join(dirLinkPath, "actions.json"), "--json"],
+        { createTransport: createTransportSpy },
+      );
+      expect(ancestorLinkRes.exitCode).toBe(1);
+      expect(JSON.parse(ancestorLinkRes.stderr)).toMatchObject({
+        error: { code: "INVALID_ARGUMENTS", retryable: false },
+      });
+      expect(ancestorLinkRes.stderr).toContain("symlink ancestor");
+    }
+
+    // 6. Mutual exclusion, duplicates, missing/empty values, --actions-file outside act, missing both
+    const invalidCombos: readonly (readonly string[])[] = [
+      ["act", "--actions", sampleActions, "--actions-file", actionsFile, "--json"],
+      ["act", "--actions", "-", "--actions-file", actionsFile, "--json"],
+      ["act", "--actions", sampleActions, "--actions", sampleActions, "--json"],
+      ["act", "--actions-file", actionsFile, "--actions-file", actionsFile, "--json"],
+      ["act", "--actions", "", "--json"],
+      ["act", "--actions=", "--json"],
+      ["act", "--actions-file", "", "--json"],
+      ["act", "--actions-file=", "--json"],
+      ["act", "--actions-file", "--json"],
+      ["snap", "--actions-file", actionsFile, "--json"],
+      ["devices", `--actions-file=${actionsFile}`, "--json"],
+    ];
+    for (const args of invalidCombos) {
+      const res = await runCli(args, { createTransport: createTransportSpy });
+      expect(res.exitCode).toBe(1);
+      expect(JSON.parse(res.stderr)).toMatchObject({
+        error: { code: "INVALID_ARGUMENTS", retryable: false },
+      });
+    }
+
+    const missingBothRes = await runCli(["act", "--json"], {
+      createTransport: createTransportSpy,
+    });
+    expect(missingBothRes.exitCode).toBe(1);
+    const missingBothErr = JSON.parse(missingBothRes.stderr) as {
+      error: { code: string; message: string; retryable: boolean };
+    };
+    expect(missingBothErr.error.code).toBe("INVALID_ARGUMENTS");
+    expect(missingBothErr.error.message).toContain("--actions <json|->");
+    expect(missingBothErr.error.message).toContain("--actions-file <path>");
+
+    expect(createTransportSpy).not.toHaveBeenCalled();
+  });
+
+  it("exercises readStdinUtf8 directly for multi-chunk UTF-8, TTY, errors, premature close, invalid UTF-8, and overflow cleanup", async () => {
+    // 1. Multi-chunk stream with a multi-byte UTF-8 character ("é" = 0xC3 0xA9) split across chunks
+    const multiChunk = new PassThrough();
+    const readPromise = readStdinUtf8(MAX_ACT_ACTIONS_BYTES, multiChunk);
+    multiChunk.write(Buffer.concat([Buffer.from('[{"type":"type","text":"caf', "utf8"), Buffer.from([0xc3])]));
+    multiChunk.end(Buffer.concat([Buffer.from([0xa9]), Buffer.from('"}]', "utf8")]));
+    await expect(readPromise).resolves.toBe('[{"type":"type","text":"café"}]');
+
+    // 2. TTY stream rejected immediately
+    const ttyStream = Object.assign(new PassThrough(), { isTTY: true });
+    await expect(readStdinUtf8(MAX_ACT_ACTIONS_BYTES, ttyStream)).rejects.toMatchObject({
+      code: "INVALID_ARGUMENTS",
+      retryable: false,
+    });
+
+    // 3. Stream error event rejected with INVALID_ARGUMENTS
+    const errStream = new PassThrough();
+    const errPromise = readStdinUtf8(MAX_ACT_ACTIONS_BYTES, errStream);
+    errStream.destroy(new Error("broken pipe"));
+    await expect(errPromise).rejects.toMatchObject({
+      code: "INVALID_ARGUMENTS",
+      retryable: false,
+    });
+
+    // 4. Premature close without end rejects deterministically (does not hang)
+    const closedStream = new PassThrough();
+    const closedPromise = readStdinUtf8(MAX_ACT_ACTIONS_BYTES, closedStream);
+    closedStream.destroy();
+    await expect(closedPromise).rejects.toMatchObject({
+      code: "INVALID_ARGUMENTS",
+      retryable: false,
+    });
+
+    // 5. Invalid UTF-8 bytes rejected (never silently replaced with U+FFFD)
+    const badUtf8Stream = new PassThrough();
+    badUtf8Stream.end(Buffer.from([0x7b, 0xff, 0x7d]));
+    await expect(readStdinUtf8(MAX_ACT_ACTIONS_BYTES, badUtf8Stream)).rejects.toMatchObject({
+      code: "INVALID_ARGUMENTS",
+      retryable: false,
+    });
+
+    // 6. Overflow cleans up listeners, pauses/destroys stream, and reports byte limit
+    const overflowStream = new PassThrough();
+    const pauseSpy = vi.spyOn(overflowStream, "pause");
+    const destroySpy = vi.spyOn(overflowStream, "destroy");
+    const overflowPromise = readStdinUtf8(16, overflowStream);
+    overflowStream.write(Buffer.from("0123456789", "utf8"));
+    overflowStream.write(Buffer.from("0123456789", "utf8"));
+    await expect(overflowPromise).rejects.toMatchObject({
+      code: "INVALID_ARGUMENTS",
+      retryable: false,
+    });
+    expect(pauseSpy).toHaveBeenCalled();
+    expect(destroySpy).toHaveBeenCalled();
+    expect(overflowStream.destroyed).toBe(true);
+    expect(overflowStream.listenerCount("data")).toBe(0);
+    expect(overflowStream.listenerCount("end")).toBe(0);
+    expect(overflowStream.listenerCount("close")).toBe(0);
+    expect(overflowStream.listenerCount("error")).toBe(0);
+  });
+
+  it("hardens readActionsFileUtf8 against EACCES, O_NONBLOCK/O_NOFOLLOW flags, unverifiable/changed inodes, TOCTOU growth, and close errors", async () => {
+    const dir = createTempDataDir();
+    const targetPath = path.join(dir, "mock-actions.json");
+
+    function makeBigIntStat(opts: {
+      isFile?: boolean;
+      isDir?: boolean;
+      isSym?: boolean;
+      dev?: bigint;
+      ino?: bigint;
+      size?: bigint;
+    }): BigIntStats {
+      return {
+        isFile: () => opts.isFile ?? false,
+        isDirectory: () => opts.isDir ?? false,
+        isSymbolicLink: () => opts.isSym ?? false,
+        dev: opts.dev ?? 100n,
+        ino: opts.ino ?? 200n,
+        size: opts.size ?? 16n,
+      } as unknown as BigIntStats;
+    }
+
+    const baseLstat = async (p: string): Promise<BigIntStats> =>
+      path.resolve(p) === path.resolve(targetPath)
+        ? makeBigIntStat({ isFile: true, dev: 10n, ino: 999n, size: 16n })
+        : makeBigIntStat({ isDir: true, dev: 10n, ino: 500n });
+
+    // 1. Verifies open() flags include O_RDONLY | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0) and rejects EACCES
+    const expectedFlags =
+      fsConstants.O_RDONLY |
+      (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0) |
+      (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
+    const openEaccesSpy = vi.fn(async () => {
+      const err = new Error("EACCES: permission denied") as NodeJS.ErrnoException;
+      err.code = "EACCES";
+      throw err;
+    });
+    const eaccesOps: ActionsFileFsOps = {
+      lstat: baseLstat,
+      readlink: async () => "",
+      open: openEaccesSpy,
+    };
+    await expect(readActionsFileUtf8(targetPath, 64, eaccesOps)).rejects.toMatchObject({
+      code: "INVALID_ARGUMENTS",
+      retryable: false,
+    });
+    expect(openEaccesSpy).toHaveBeenCalledWith(path.resolve(targetPath), expectedFlags);
+
+    // 2. Rejects unverifiable inode (ino === 0n)
+    const zeroInoOps: ActionsFileFsOps = {
+      lstat: async (p) =>
+        path.resolve(p) === path.resolve(targetPath)
+          ? makeBigIntStat({ isFile: true, dev: 10n, ino: 0n, size: 16n })
+          : makeBigIntStat({ isDir: true, dev: 10n, ino: 500n }),
+      readlink: async () => "",
+      open: vi.fn(),
+    };
+    await expect(readActionsFileUtf8(targetPath, 64, zeroInoOps)).rejects.toMatchObject({
+      code: "INVALID_ARGUMENTS",
+      retryable: false,
+    });
+
+    // 3. Rejects inode mismatch between lstat and fh.stat (TOCTOU swap) and closes handle
+    const swapCloseSpy = vi.fn(async () => undefined);
+    const swapOps: ActionsFileFsOps = {
+      lstat: baseLstat,
+      readlink: async () => "",
+      open: async () => ({
+        stat: async () => makeBigIntStat({ isFile: true, dev: 10n, ino: 1000n, size: 16n }),
+        read: vi.fn(),
+        close: swapCloseSpy,
+      }) as unknown as Awaited<ReturnType<ActionsFileFsOps["open"]>>,
+    };
+    await expect(readActionsFileUtf8(targetPath, 64, swapOps)).rejects.toMatchObject({
+      code: "INVALID_ARGUMENTS",
+      retryable: false,
+    });
+    expect(swapCloseSpy).toHaveBeenCalledTimes(1);
+
+    // 4. Rejects TOCTOU file growth past maxBytes during bounded read
+    let readCalls = 0;
+    const growthCloseSpy = vi.fn(async () => undefined);
+    const growthOps: ActionsFileFsOps = {
+      lstat: baseLstat,
+      readlink: async () => "",
+      open: async () => ({
+        stat: async () => makeBigIntStat({ isFile: true, dev: 10n, ino: 999n, size: 16n }),
+        read: async (buf: Buffer, offset: number, length: number) => {
+          readCalls += 1;
+          if (readCalls > 1) {
+            return { bytesRead: 0, buffer: buf };
+          }
+          const payload = Buffer.alloc(length, 0x20);
+          payload.copy(buf, offset);
+          return { bytesRead: length, buffer: buf };
+        },
+        close: growthCloseSpy,
+      }) as unknown as Awaited<ReturnType<ActionsFileFsOps["open"]>>,
+    };
+    await expect(readActionsFileUtf8(targetPath, 32, growthOps)).rejects.toMatchObject({
+      code: "INVALID_ARGUMENTS",
+      retryable: false,
+    });
+    expect(growthCloseSpy).toHaveBeenCalledTimes(1);
+
+    // 5. Does not swallow isolated handle.close() error, and preserves primary error when both fail
+    let closeOnlyReads = 0;
+    const closeFailOps: ActionsFileFsOps = {
+      lstat: baseLstat,
+      readlink: async () => "",
+      open: async () => ({
+        stat: async () => makeBigIntStat({ isFile: true, dev: 10n, ino: 999n, size: 2n }),
+        read: async (buf: Buffer, offset: number) => {
+          closeOnlyReads += 1;
+          if (closeOnlyReads > 1) {
+            return { bytesRead: 0, buffer: buf };
+          }
+          const bytes = Buffer.from("[]", "utf8");
+          bytes.copy(buf, offset);
+          return { bytesRead: bytes.length, buffer: buf };
+        },
+        close: async () => {
+          throw new Error("EIO on close");
+        },
+      }) as unknown as Awaited<ReturnType<ActionsFileFsOps["open"]>>,
+    };
+    await expect(readActionsFileUtf8(targetPath, 64, closeFailOps)).rejects.toThrow(/EIO on close/);
+
+    const primaryAndCloseFailOps: ActionsFileFsOps = {
+      lstat: baseLstat,
+      readlink: async () => "",
+      open: async () => ({
+        stat: async () => makeBigIntStat({ isFile: true, dev: 10n, ino: 999n, size: 2n }),
+        read: async () => {
+          throw new Error("primary EBADF");
+        },
+        close: async () => {
+          throw new Error("secondary close error");
+        },
+      }) as unknown as Awaited<ReturnType<ActionsFileFsOps["open"]>>,
+    };
+    await expect(readActionsFileUtf8(targetPath, 64, primaryAndCloseFailOps)).rejects.toThrow(
+      /primary EBADF/,
+    );
   });
 });
 
