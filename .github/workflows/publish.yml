@@ -1,0 +1,125 @@
+name: Publish
+
+permissions: {}
+
+on:
+  release:
+    types: [published]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: ${{ !github.event.release.draft }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
+          cache: "npm"
+
+      - name: Validate release metadata and npm version
+        id: validate
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_DRAFT: ${{ github.event.release.draft }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+          ACTUAL_REF: ${{ github.ref }}
+        run: |
+          NPM_VERSION="$(npm --version)" node --input-type=module -e '
+            import fs from "node:fs";
+
+            const tag = process.env.RELEASE_TAG ?? "";
+            const isDraft = process.env.RELEASE_DRAFT === "true";
+            const isPrerelease = process.env.RELEASE_PRERELEASE === "true";
+            const actualRef = process.env.ACTUAL_REF ?? "";
+
+            if (isDraft) {
+              console.error("Refusing to publish a draft release.");
+              process.exit(1);
+            }
+
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const version = typeof pkg.version === "string" ? pkg.version : "";
+            const semverRe = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$/;
+            if (!semverRe.test(version)) {
+              console.error(`Invalid package.json version: ${JSON.stringify(version)}`);
+              process.exit(1);
+            }
+
+            const expectedTag = `v${version}`;
+            if (tag !== expectedTag) {
+              console.error(`Release tag (${tag}) does not match package.json version (${expectedTag}).`);
+              process.exit(1);
+            }
+
+            const expectedRef = `refs/tags/${expectedTag}`;
+            if (actualRef !== expectedRef) {
+              console.error(`Workflow ref (${actualRef}) does not match expected tag ref (${expectedRef}).`);
+              process.exit(1);
+            }
+
+            const isSemverPrerelease = version.includes("-");
+            if (isSemverPrerelease && !isPrerelease) {
+              console.error(`Prerelease version (${version}) must be published as a GitHub prerelease.`);
+              process.exit(1);
+            }
+
+            const distTag = isPrerelease ? "next" : "latest";
+
+            const npmVersion = (process.env.NPM_VERSION ?? "").trim();
+            const match = npmVersion.match(/^(\d+)\.(\d+)\.(\d+)$/);
+            if (!match) {
+              console.error(`Could not parse npm version: ${npmVersion}`);
+              process.exit(1);
+            }
+            const [major, minor, patch] = match.slice(1).map(Number);
+            const meetsMin =
+              major > 11 ||
+              (major === 11 && minor > 5) ||
+              (major === 11 && minor === 5 && patch >= 1);
+            if (!meetsMin) {
+              console.error(`npm >= 11.5.1 is required for OIDC Trusted Publishing; found ${npmVersion}.`);
+              process.exit(1);
+            }
+
+            const outputPath = process.env.GITHUB_OUTPUT;
+            if (!outputPath) {
+              console.error("GITHUB_OUTPUT is not set.");
+              process.exit(1);
+            }
+            fs.appendFileSync(outputPath, `dist_tag=${distTag}\n`, "utf8");
+            console.log(`Validated ${pkg.name}@${version} (tag=${tag}, dist-tag=${distTag}, npm=${npmVersion}).`);
+          '
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Test
+        run: npm test
+
+      - name: Publish to npm
+        env:
+          NPM_DIST_TAG: ${{ steps.validate.outputs.dist_tag }}
+        run: npm publish --provenance --access public --tag "$NPM_DIST_TAG"

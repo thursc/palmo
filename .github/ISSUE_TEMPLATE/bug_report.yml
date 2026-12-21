@@ -1,0 +1,89 @@
+name: Bug report
+description: Report a reproducible bug in the Palmo CLI, MCP server, or core modules.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug!
+        - **Security issue?** Do **not** open a public issue — report it privately via [GitHub Security Advisories](https://github.com/thursc/palmo/security/advisories/new) (see `SECURITY.md`).
+        - **Privacy:** Redact real device serials, personal account data, screenshots, and raw private dumps before submitting.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - CLI
+        - MCP server
+        - UI control (snap / act / screenshot / scrcpy)
+        - Debloat / UAD
+        - Profiles (apply / verify)
+        - Storage (analyze / list / trash / move)
+        - Undo / History
+        - ADB / Multi-device
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the actual behavior and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Exact CLI command or MCP tool call (including flags and guard mode, without sensitive personal data).
+      placeholder: |
+        1. Run `palmo ...`
+        2. Observe ...
+    validations:
+      required: true
+
+  - type: input
+    id: palmo_version
+    attributes:
+      label: Palmo version
+      placeholder: "e.g. 0.1.0 or commit SHA"
+    validations:
+      required: true
+
+  - type: input
+    id: host_env
+    attributes:
+      label: Host OS and Node.js version
+      placeholder: "e.g. Windows 11 / Ubuntu 24.04 / macOS 15, Node v24.x"
+    validations:
+      required: true
+
+  - type: input
+    id: android_env
+    attributes:
+      label: Android version and OEM (if applicable)
+      placeholder: "e.g. Android 16, Samsung One UI 8 (do not include device serial)"
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs or error output
+      description: Paste any relevant structured error JSON or stack trace with private data redacted.
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Privacy & security check
+      options:
+        - label: I have redacted device serials, personal screenshots, and raw private device dumps.
+          required: true
+        - label: This is not an undisclosed security vulnerability.
+          required: true

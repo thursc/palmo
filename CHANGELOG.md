@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Automated npm Trusted Publishing (OIDC) release workflow (`.github/workflows/publish.yml`) with provenance attestation, release-tag verification, and prerelease dist-tag support (`next`).
+- Community documentation and templates (`CHANGELOG.md`, `CONTRIBUTING.md`, GitHub issue forms, and pull request template).
+
+### Changed
+- Scoped the npm package to `@thursc/palmo` and documented `npm` / `npx` installation.
+- Upgraded GitHub Actions CI to `actions/checkout@v7` and `actions/setup-node@v7` on Node.js 24, and enabled workflow concurrency cancellation for repeated pushes and pull requests.
+
+## [0.1.0] - 2026-12-21
+
+### Added
+- Local CLI (`palmo`) and `stdio`-only MCP server (`palmo mcp`) exposing 10 tools (`device_list`, `device_info`, `device_diag`, `app_manage`, `debloat`, `profile_apply`, `storage_manage`, `undo`, `ui_snapshot`, `ui_act`) plus a portable agent skill (`skills/palmo/SKILL.md`).
+- USB and Wireless ADB device targeting (`-d` / `--device`, `PALMO_DEVICE`) with fail-closed multi-device ambiguity checks and parallel-agent guidance.
+- Fail-closed `strict` UI guard (sensitive apps, `FLAG_SECURE`, lock screen, notification shade, host-enforced `PALMO_FORCE_STRICT=1`), `expectedStateHash` drift protection, compact `e1..eN` snapshot trees with guard-verified caching, shell-safe `--actions-file` / `--actions -` stdin batching, and optional warm `scrcpy-server` v3.3.4 control channel (`palmo scrcpy sync`, SHA-256 verified).
+- Safe system debloat powered by the community UAD-ng catalog (`palmo uad sync`), anti-bootloop OEM protection lists (including POCO Launcher), reversible `disable`, `suspend`, and `uninstall` actions, and exact reverse-order `palmo undo <historyId>`.
+- Declarative YAML device profiles (`palmo apply`, `palmo verify`) with example profiles (`personal-safe`, `kiosk-display`, `automation-device`).
+- Sandboxed `/sdcard` storage analysis (`palmo storage analyze`, `list`) using hybrid `MediaStore`, `dumpsys diskstats`, and FUSE-safe directory sizing, reversible quarantine (`trash`) under `/sdcard/.palmo-trash/` with zero `rm -rf`, and reversible in-sandbox moves/renames (`move`).
+- English and Brazilian Portuguese documentation (`README.md`, `README.pt-BR.md`, `SECURITY.md`, `docs/architecture.md`, `docs/linux-server-24x7.md`, `llms.txt`).
+
+### Fixed
+- Android 16/17 compatibility for activity/window focus metadata parsing, Toybox `du` per-directory sizing, OEM `settings list` keys, `appops` `Default` mode, and benign `am start` warnings.
+- Automatic fallback to standard ADB when `scrcpy` startup fails under `--driver auto`.
+
+[Unreleased]: https://github.com/thursc/palmo/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/thursc/palmo/releases/tag/v0.1.0
