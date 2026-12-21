@@ -34,7 +34,7 @@ Use **Palmo** whenever you need to diagnose, manage apps, optimize, or operate A
 
 ## MCP Wiring (`stdio`-only)
 
-Prerequisite: run `npm run build` inside the Palmo repository (or install `palmo` globally via `npm link`).
+Install globally (`npm install -g @thursc/palmo`), invoke directly with `npx -y @thursc/palmo mcp`, or build locally from source (`npm run build` / `npm link`).
 
 ### JSON MCP Clients (`mcpServers`)
 
@@ -42,8 +42,8 @@ Prerequisite: run `npm run build` inside the Palmo repository (or install `palmo
 {
   "mcpServers": {
     "palmo": {
-      "command": "node",
-      "args": ["/path/to/palmo/dist/cli/index.js", "mcp"]
+      "command": "npx",
+      "args": ["-y", "@thursc/palmo", "mcp"]
     }
   }
 }
@@ -54,8 +54,8 @@ Prerequisite: run `npm run build` inside the Palmo repository (or install `palmo
 ```yaml
 mcp_servers:
   palmo:
-    command: "palmo"
-    args: ["mcp"]
+    command: "npx"
+    args: ["-y", "@thursc/palmo", "mcp"]
 ```
 
 ### Explicit `stdio` Transport (JSON)

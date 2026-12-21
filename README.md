@@ -3,6 +3,7 @@ English | [Português (Brasil)](./README.pt-BR.md)
 # Palmo
 
 [![CI](https://github.com/thursc/palmo/actions/workflows/ci.yml/badge.svg)](https://github.com/thursc/palmo/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/@thursc/palmo)](https://www.npmjs.com/package/@thursc/palmo)
 [![License: MIT](https://img.shields.io/badge/License-MIT-4B5563)](./LICENSE)
 [![Node.js >=24](https://img.shields.io/badge/Node.js-%3E%3D24-339933)](./package.json)
 
@@ -77,8 +78,16 @@ Core diagnostics, app management, settings-only profiles, and standard ADB UI co
    - **Xiaomi / POCO / Redmi:** also enable **USB debugging (Security settings)** to allow UI tap and text injection.
    - **OnePlus / OPPO / Realme (OxygenOS / ColorOS):** enable **Disable permission monitoring** in **Developer options** so ADB installs and settings/UI actions succeed.
 
-### 3. Clone, Build, and Verify
+### 3. Install and Verify
 
+**Via npm (fastest):**
+```bash
+npm install -g @thursc/palmo
+palmo devices
+```
+*(Or run without installing globally: `npx -y @thursc/palmo devices`.)*
+
+**Or from source:**
 ```bash
 git clone https://github.com/thursc/palmo.git
 cd palmo
@@ -192,22 +201,22 @@ palmo screenshot --out screen.png                            # On-demand resized
 {
   "mcpServers": {
     "palmo": {
-      "command": "palmo",
-      "args": ["mcp"]
+      "command": "npx",
+      "args": ["-y", "@thursc/palmo", "mcp"]
     }
   }
 }
 ```
 
-*(Without `npm link`, set `"command": "node"` and `"args": ["/path/to/palmo/dist/cli/index.js", "mcp"]`.)*
+*(If installed globally via `npm install -g @thursc/palmo` or `npm link`, use `"command": "palmo"` and `"args": ["mcp"]`; from source without linking, point `"command": "node"` to `"/path/to/palmo/dist/cli/index.js"`.)*
 
 ### YAML MCP Clients (`mcp_servers`)
 
 ```yaml
 mcp_servers:
   palmo:
-    command: "palmo"
-    args: ["mcp"]
+    command: "npx"
+    args: ["-y", "@thursc/palmo", "mcp"]
 ```
 
 ### Portable Agent Skill
