@@ -12,7 +12,7 @@ Use **Palmo** whenever you need to diagnose, manage apps, optimize, or operate A
 1. **Tier 1 — Direct system commands over ADB (preferred, instant):**
    - `device_list`, `device_info`, `device_diag`: list devices, battery, wakelocks, RAM, display size, and `/data` usage.
    - `app_manage`: `list` (pass `query` to filter package names compactly), `install`, `launch`, `stop`, `open-url` (`http://` and `https://` only).
-   - `debloat`: `sync` (updates external UAD-ng cache), `dry-run` (default), and `apply`.
+   - `debloat`: `sync` (updates external UAD-ng cache), `dry-run` (default), and `apply` (`mode: "disable" | "suspend" | "uninstall"`; prefer `mode: "suspend"` / `--action suspend` as a safe, reversible alternative on modern OEMs such as HyperOS / Android 16–17 where `disable-user` is blocked).
    - `profile_apply`: `dry-run` (default), `apply` (idempotent), and `verify` for any declarative YAML profile.
    - `storage_manage`: fast read-only `analyze` (hybrid `MediaStore` + `dumpsys diskstats`, excluding `/sdcard/Android/data|obb` unless `includeAndroid: true`) and `list` under `/sdcard`, plus reversible `trash` (quarantine into `/sdcard/.palmo-trash`, never `rm -rf`) and `move` (`dryRun: true` and `guardMode: "strict"` by default).
    - `undo`: reverts changes recorded in `history/<historyId>.json` in exact reverse order.

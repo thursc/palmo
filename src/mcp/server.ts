@@ -206,7 +206,7 @@ const DebloatInputSchema = z
       .enum(DEBLOAT_ACTIONS)
       .optional()
       .describe(
-        'Removal mode for dry-run/apply: "disable" (default) or "uninstall" (system APKs only, -k --user 0).',
+        'Removal mode for dry-run/apply: "disable" (default), "suspend" (pm suspend --user 0, reversible via unsuspend; useful on modern OEMs where disable-user is blocked), or "uninstall" (system APKs only, -k --user 0).',
       ),
     packages: z
       .array(NonEmptyStringSchema)

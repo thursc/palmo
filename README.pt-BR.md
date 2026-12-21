@@ -130,7 +130,7 @@ palmo debloat --apply               # Aplica desativações seguras e retorna um
 palmo undo <historyId>              # Desfaz alterações registradas na ordem inversa exata
 ```
 
-Flags opcionais de `debloat`: `--include-advanced`, `--action disable|uninstall` (`uninstall` exige APKs confirmados em partição de sistema) e `--pkg <pacote>` (repetível).
+Flags opcionais de `debloat`: `--include-advanced`, `--action disable|suspend|uninstall` (`suspend` é uma alternativa segura e reversível em OEMs modernos como HyperOS/Android 16–17 onde `disable-user` é bloqueado; `uninstall` exige APKs confirmados em partição de sistema) e `--pkg <pacote>` (repetível).
 
 ### Perfis YAML declarativos
 Exemplos prontos em [`profiles/examples/`](./profiles/examples/) (`personal-safe.yaml`, `kiosk-display.yaml`, `automation-device.yaml`). Guarde perfis pessoais em `profiles/local/` (ignorado pelo Git).
@@ -144,7 +144,7 @@ palmo undo <historyId>                                       # Reverte pacotes, 
 
 > **Nota:** Aplicar um perfil altera apenas o estado do aparelho (`packages`, `settings`, `appops`, `standbyBuckets`). Os campos `guardMode` e `lockUiByDefault` são metadados declarativos e **não** ficam persistidos para chamadas futuras — informe `--mode` (`guardMode`) e `--lock-ui` (`lockUiByDefault`) explicitamente em cada chamada CLI ou MCP de UI.
 >
-> **Dica antes de reiniciar:** Após desativar ou desinstalar pacotes com `palmo apply` ou `palmo debloat --apply`, aguarde ~15 segundos antes de rodar `adb reboot` (ou reinicie pelo menu do próprio aparelho) para o `PackageManagerService` do Android gravar as alterações de pacotes em disco.
+> **Dica antes de reiniciar:** Após desativar, suspender ou desinstalar pacotes com `palmo apply` ou `palmo debloat --apply`, aguarde ~15 segundos antes de rodar `adb reboot` (ou reinicie pelo menu do próprio aparelho) para o `PackageManagerService` do Android gravar as alterações de pacotes em disco.
 
 ### Análise de Armazenamento e Quarentena Reversível (Sandbox `/sdcard`)
 Inspecione metadados do armazenamento compartilhado do usuário (sem ler conteúdo de arquivos) e organize ou coloque itens em quarentena reversível, sem `rm -rf`:

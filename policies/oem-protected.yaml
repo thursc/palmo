@@ -54,6 +54,7 @@ oems:
     - com.miui.powerkeeper
     - com.xiaomi.joyose
     - com.miui.home
+    - com.mi.android.globallauncher
     - com.miui.daemon
     - com.miui.rom
     - com.miui.core

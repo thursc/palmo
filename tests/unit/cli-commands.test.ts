@@ -607,6 +607,130 @@ describe("CLI commands (devices, info, diag)", () => {
     expect(closeSpy).toHaveBeenCalledTimes(3);
   });
 
+  it("runs palmo debloat --action suspend (dry-run -> apply -> undo) end-to-end", async () => {
+    const dataDir = createTempDataDir();
+    const uadPayload = {
+      "com.oem.bloat": {
+        list: "Oem",
+        description: "Removable OEM bloat",
+        removal: "Recommended",
+      },
+      "com.oem.suspended": {
+        list: "Oem",
+        description: "Already suspended OEM bloat",
+        removal: "Recommended",
+      },
+    };
+    const fetchImpl = vi.fn(
+      async () => new Response(JSON.stringify(uadPayload), { status: 200 }),
+    ) as unknown as typeof fetch;
+
+    const syncRes = await runCli(["uad", "sync", "--json"], { dataDir, fetchImpl });
+    expect(syncRes.exitCode).toBe(0);
+
+    const executedShellCmds: string[] = [];
+    const suspendedSet = new Set<string>(["com.oem.suspended"]);
+    const transport: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "XIA-009", state: "device" as const }]),
+      getDeviceProps: vi.fn(async () => ({
+        "ro.product.manufacturer": "Xiaomi",
+        "ro.product.brand": "POCO",
+        "ro.miui.ui.version.name": "V816",
+      })),
+      enqueue: vi.fn(async (_serial, task) => task()),
+      shell: vi.fn(async (_serial, command) => {
+        const cmd = Array.isArray(command) ? command.join(" ") : command;
+        executedShellCmds.push(cmd);
+        if (cmd === "'pm' 'list' 'packages' '-f' '-s' '--user' '0'") {
+          return {
+            stdout: [
+              "package:/system/app/Bloat/Bloat.apk=com.oem.bloat",
+              "package:/system/app/Susp/Susp.apk=com.oem.suspended",
+            ].join("\n") + "\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.startsWith("'dumpsys' 'package' ")) {
+          const pkg = /'([^']+)'$/.exec(cmd)?.[1] ?? "";
+          return {
+            stdout: `Packages:\n  Package [${pkg}] (1):\n    User 0: installed=true suspended=${String(suspendedSet.has(pkg))}\n`,
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.startsWith("'pm' 'suspend' '--user' '0' ")) {
+          const pkg = /'([^']+)'$/.exec(cmd)?.[1] ?? "";
+          suspendedSet.add(pkg);
+          return {
+            stdout: `Package ${pkg} new suspended state: true\n`,
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.startsWith("'pm' 'unsuspend' '--user' '0' ")) {
+          const pkg = /'([^']+)'$/.exec(cmd)?.[1] ?? "";
+          suspendedSet.delete(pkg);
+          return {
+            stdout: `Package ${pkg} new suspended state: false\n`,
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }),
+    };
+
+    const dryRes = await runCli(["debloat", "--action", "suspend", "--json"], {
+      dataDir,
+      createTransport: () => transport,
+    });
+    expect(dryRes.exitCode).toBe(0);
+    expect(JSON.parse(dryRes.stdout)).toMatchObject({
+      dryRun: true,
+      action: "suspend",
+      historyId: null,
+      planned: [expect.objectContaining({ packageName: "com.oem.bloat", action: "suspend" })],
+      skipped: [expect.objectContaining({ packageName: "com.oem.suspended", reason: "ALREADY_SUSPENDED" })],
+    });
+    expect(executedShellCmds.some((c) => c.includes("'pm' 'suspend'"))).toBe(false);
+
+    executedShellCmds.length = 0;
+    const applyRes = await runCli(["debloat", "--apply", "--action=suspend", "--json"], {
+      dataDir,
+      createTransport: () => transport,
+    });
+    expect(applyRes.exitCode).toBe(0);
+    const applyJson = JSON.parse(applyRes.stdout) as {
+      dryRun: boolean;
+      action: string;
+      historyId: string;
+      applied: Array<{ packageName: string }>;
+    };
+    expect(applyJson.dryRun).toBe(false);
+    expect(applyJson.action).toBe("suspend");
+    expect(applyJson.historyId).toMatch(/^debloat_/);
+    expect(applyJson.applied.map((a) => a.packageName)).toEqual(["com.oem.bloat"]);
+    expect(suspendedSet.has("com.oem.bloat")).toBe(true);
+
+    executedShellCmds.length = 0;
+    const undoRes = await runCli(["undo", applyJson.historyId, "--json"], {
+      dataDir,
+      createTransport: () => transport,
+    });
+    expect(undoRes.exitCode).toBe(0);
+    expect(JSON.parse(undoRes.stdout)).toMatchObject({
+      id: applyJson.historyId,
+      revertedCount: 1,
+    });
+    expect(executedShellCmds).toEqual(["'pm' 'unsuspend' '--user' '0' 'com.oem.bloat'"]);
+    expect(suspendedSet.has("com.oem.bloat")).toBe(false);
+  });
+
   it("rejects invalid argument combinations for apps, uad, and debloat commands", async () => {
     const invalidInvocations: readonly (readonly string[])[] = [
       ["apps", "--user", "--system", "--json"],

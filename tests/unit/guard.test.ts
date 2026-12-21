@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { parse as parseYaml } from "yaml";
 
 import type { AdbTransport, ShellExecResult } from "../../src/core/adb/transport.js";
 import {
@@ -23,6 +24,7 @@ import {
   parseWindowsDump,
 } from "../../src/core/guard/guard.js";
 import {
+  getDefaultPolicyPath,
   SCRCPY_SERVER_FILENAME,
   resolvePalmoDataDir,
   resolveScrcpyServerCachePath,
@@ -177,8 +179,39 @@ describe("policy loading and anti-bootloop protection", () => {
     expect(oemPolicy.common).toContain("com.android.systemui");
     expect(oemPolicy.oems.samsung).toContain("com.samsung.android.lool");
     expect(oemPolicy.oems.xiaomi).toContain("com.miui.securitycenter");
+    expect(oemPolicy.oems.xiaomi).toContain("com.mi.android.globallauncher");
     expect(oemPolicy.oems.oplus).toContain("com.oplus.exsystemservice");
     expect(oemPolicy.oems.oplus).toContain("com.oneplus.security");
+
+    // Raw YAML hygiene: zero duplicate entries across common and every OEM section,
+    // plus all AOSP and com.google.android.* critical equivalents present.
+    const rawOemYaml = parseYaml(
+      readFileSync(getDefaultPolicyPath("oem-protected.yaml"), "utf8"),
+    ) as {
+      common: string[];
+      oems: Record<string, string[]>;
+    };
+    expect(new Set(rawOemYaml.common).size).toBe(rawOemYaml.common.length);
+    for (const patterns of Object.values(rawOemYaml.oems)) {
+      expect(new Set(patterns).size).toBe(patterns.length);
+    }
+    for (const expectedCommon of [
+      "com.android.webview",
+      "com.google.android.webview",
+      "com.android.networkstack*",
+      "com.google.android.networkstack*",
+      "com.android.captiveportallogin",
+      "com.google.android.captiveportallogin",
+      "com.android.ext.services",
+      "com.google.android.ext.services",
+      "com.android.wifi.resources",
+      "com.google.android.wifi.resources",
+      "com.android.inputmethod.latin",
+      "com.google.android.inputmethod.latin",
+    ]) {
+      expect(rawOemYaml.common).toContain(expectedCommon);
+    }
+    expect(rawOemYaml.oems.xiaomi).toContain("com.mi.android.globallauncher");
 
     const sensitivePolicy = loadSensitiveAppsPolicy();
     expect(sensitivePolicy.version).toBe(1);
@@ -260,6 +293,7 @@ describe("policy loading and anti-bootloop protection", () => {
       "com.miui.powerkeeper",
       "com.xiaomi.joyose",
       "com.miui.home",
+      "com.mi.android.globallauncher",
       "com.miui.daemon",
     ]) {
       expect(isProtectedPackage(pkg, "xiaomi")).toBe(true);

@@ -108,6 +108,8 @@ function makeDebloatTransport(options: {
   installedLines: readonly string[];
   systemLines?: readonly string[];
   disabledLines?: readonly string[];
+  suspendedPackages?: readonly string[];
+  onInspectPackage?: (pkg: string) => Promise<ShellExecResult> | ShellExecResult;
   onMutate?: (cmd: string) => Promise<ShellExecResult> | ShellExecResult;
 }): {
   readonly transport: AdbTransport;
@@ -176,6 +178,25 @@ function makeDebloatTransport(options: {
           truncated: false,
         };
       }
+      if (cmd.startsWith("'dumpsys' 'package' ")) {
+        const pkgMatch = /'([^']+)'$/.exec(cmd);
+        const pkg = pkgMatch?.[1] ?? "unknown";
+        if (options.onInspectPackage !== undefined) {
+          return await options.onInspectPackage(pkg);
+        }
+        const isSuspended = (options.suspendedPackages ?? []).includes(pkg);
+        return {
+          stdout: [
+            "Packages:",
+            `  Package [${pkg}] (123456):`,
+            `    User 0: ceDataInode=100 installed=true hidden=false suspended=${String(isSuspended)} stopped=false`,
+            "",
+          ].join("\n"),
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
 
       if (options.onMutate !== undefined) {
         return await options.onMutate(cmd);
@@ -186,6 +207,26 @@ function makeDebloatTransport(options: {
         const pkg = pkgMatch?.[1] ?? "unknown";
         return {
           stdout: `Package ${pkg} new state: disabled-user\n`,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("'pm' 'suspend'")) {
+        const pkgMatch = /'([^']+)'$/.exec(cmd);
+        const pkg = pkgMatch?.[1] ?? "unknown";
+        return {
+          stdout: `Package ${pkg} new suspended state: true\n`,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("'pm' 'unsuspend'")) {
+        const pkgMatch = /'([^']+)'$/.exec(cmd);
+        const pkg = pkgMatch?.[1] ?? "unknown";
+        return {
+          stdout: `Package ${pkg} new suspended state: false\n`,
           stderr: "",
           exitCode: 0,
           truncated: false,
@@ -847,5 +888,427 @@ describe("runDebloat (safety invariants & HistoryStore integration)", () => {
       code: "INVALID_PACKAGE_NAME",
     });
     expect(transport.listDevices).not.toHaveBeenCalled();
+  });
+
+  it("supports action=suspend in dry-run and apply, skips already-suspended packages idempotently, and reverts via undoHistory", async () => {
+    const dataDir = createTempDataDir();
+    const store = new HistoryStore({ dataDir });
+
+    const { transport, commands, enqueueSpy } = makeDebloatTransport({
+      oem: "xiaomi",
+      installedLines: [
+        "package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1",
+        "package:/system/app/Bloat2/Bloat2.apk=com.oem.bloat2",
+        "package:/data/app/~~upd==/com.oem.updated.bloat/base.apk=com.oem.updated.bloat",
+        "package:/system/priv-app/Sec/Sec.apk=com.miui.securitycenter",
+        "package:/system/app/Uns/Uns.apk=com.oem.unsafe",
+        "package:/product/app/Adv/Adv.apk=com.oem.advanced",
+      ],
+      systemLines: [
+        "package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1",
+        "package:/system/app/Bloat2/Bloat2.apk=com.oem.bloat2",
+        "package:/data/app/~~upd==/com.oem.updated.bloat/base.apk=com.oem.updated.bloat",
+        "package:/system/priv-app/Sec/Sec.apk=com.miui.securitycenter",
+        "package:/system/app/Uns/Uns.apk=com.oem.unsafe",
+        "package:/product/app/Adv/Adv.apk=com.oem.advanced",
+      ],
+      suspendedPackages: ["com.oem.bloat2"],
+      onInspectPackage: (pkg) => {
+        if (pkg === "com.oem.updated.bloat") {
+          // Verify User 10 suspended=true and Hidden system packages do not cause false positives on User 0
+          return {
+            stdout: [
+              "Packages:",
+              "  Package [com.oem.updated.bloat] (aaa111):",
+              "    User 0: ceDataInode=10 installed=true hidden=false suspended=false stopped=false",
+              "    User 10: ceDataInode=20 installed=true hidden=false suspended=true stopped=true",
+              "Hidden system packages:",
+              "  Package [com.oem.updated.bloat] (bbb222):",
+              "    User 0: ceDataInode=0 installed=false hidden=false suspended=true stopped=true",
+              "",
+            ].join("\n"),
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        const isSuspended = pkg === "com.oem.bloat2";
+        return {
+          stdout: [
+            "Packages:",
+            `  Package [${pkg}] (123456):`,
+            `    User 0: ceDataInode=100 installed=true hidden=false suspended=${String(isSuspended)} stopped=false`,
+            "",
+          ].join("\n"),
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      },
+    });
+
+    // 1. Dry-run: zero mutations, zero history written, skips already-suspended bloat2
+    const dryRes = await runDebloat(transport, SAMPLE_CATALOG, store, {
+      action: "suspend",
+    });
+    expect(dryRes.dryRun).toBe(true);
+    expect(dryRes.action).toBe("suspend");
+    expect(dryRes.historyId).toBeNull();
+    expect(dryRes.applied).toEqual([]);
+    expect(dryRes.planned.map((item) => item.packageName)).toEqual([
+      "com.oem.bloat1",
+      "com.oem.updated.bloat",
+    ]);
+    expect(dryRes.skipped).toContainEqual(
+      expect.objectContaining({
+        packageName: "com.oem.bloat2",
+        reason: "ALREADY_SUSPENDED",
+      }),
+    );
+    expect(dryRes.blocked).toContainEqual(
+      expect.objectContaining({
+        packageName: "com.miui.securitycenter",
+        reason: "OEM_PROTECTED",
+      }),
+    );
+    expect(dryRes.blocked).toContainEqual(
+      expect.objectContaining({
+        packageName: "com.oem.unsafe",
+        reason: "UAD_UNSAFE",
+      }),
+    );
+    expect(commands.some((c) => c.includes("'pm' 'suspend'"))).toBe(false);
+    expect(await store.list()).toEqual([]);
+
+    // 2. Apply: suspends planned packages with incremental pre-mutation history and reverts via unsuspend in LIFO order
+    commands.length = 0;
+    const applyRes = await runDebloat(transport, SAMPLE_CATALOG, store, {
+      dryRun: false,
+      action: "suspend",
+    });
+    expect(enqueueSpy).toHaveBeenCalledTimes(1);
+    expect(applyRes.dryRun).toBe(false);
+    expect(applyRes.action).toBe("suspend");
+    expect(applyRes.historyId).not.toBeNull();
+    expect(applyRes.applied.map((item) => item.packageName)).toEqual([
+      "com.oem.bloat1",
+      "com.oem.updated.bloat",
+    ]);
+    expect(commands).toContain("'pm' 'suspend' '--user' '0' 'com.oem.bloat1'");
+    expect(commands).toContain("'pm' 'suspend' '--user' '0' 'com.oem.updated.bloat'");
+    expect(commands.some((c) => c.includes("com.oem.bloat2") && c.includes("suspend"))).toBe(false);
+
+    const savedRecord = await store.load(applyRes.historyId!);
+    expect(savedRecord.entries).toEqual([
+      { type: "package_suspend", pkg: "com.oem.bloat1", previousState: "unsuspended" },
+      { type: "package_suspend", pkg: "com.oem.updated.bloat", previousState: "unsuspended" },
+    ]);
+
+    commands.length = 0;
+    const undoRes = await undoHistory(transport, store, applyRes.historyId!);
+    expect(undoRes.revertedCount).toBe(2);
+    expect(commands).toEqual([
+      "'pm' 'unsuspend' '--user' '0' 'com.oem.updated.bloat'",
+      "'pm' 'unsuspend' '--user' '0' 'com.oem.bloat1'",
+    ]);
+  });
+
+  it("fails action=suspend when exitCode is 0 but HyperOS/Android prints new suspended state: false (proven no-effect, zero false history)", async () => {
+    // 1. First package prints new suspended state: false -> fails and cleans up history file
+    const dataDir1 = createTempDataDir();
+    const store1 = new HistoryStore({ dataDir: dataDir1 });
+    const { transport: transport1 } = makeDebloatTransport({
+      oem: "xiaomi",
+      installedLines: ["package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1"],
+      onMutate: () => ({
+        stdout: "Package com.oem.bloat1 new suspended state: false\n",
+        stderr: "",
+        exitCode: 0,
+        truncated: false,
+      }),
+    });
+
+    await expect(
+      runDebloat(transport1, SAMPLE_CATALOG, store1, {
+        dryRun: false,
+        action: "suspend",
+      }),
+    ).rejects.toMatchObject({
+      code: "DEBLOAT_STEP_FAILED",
+      retryable: false,
+    });
+    expect(await store1.list()).toEqual([]);
+
+    // 2. Second package prints new suspended state: false after first succeeded -> keeps only first in history
+    const dataDir2 = createTempDataDir();
+    const store2 = new HistoryStore({ dataDir: dataDir2 });
+    const { transport: transport2 } = makeDebloatTransport({
+      oem: "xiaomi",
+      installedLines: [
+        "package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1",
+        "package:/system/app/Bloat2/Bloat2.apk=com.oem.bloat2",
+      ],
+      onMutate: (cmd) => {
+        if (cmd.includes("com.oem.bloat1")) {
+          return {
+            stdout: "Package com.oem.bloat1 new suspended state: true\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        return {
+          stdout: "Package com.oem.bloat2 new suspended state: false\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      },
+    });
+
+    await expect(
+      runDebloat(transport2, SAMPLE_CATALOG, store2, {
+        dryRun: false,
+        action: "suspend",
+      }),
+    ).rejects.toMatchObject({
+      code: "DEBLOAT_STEP_FAILED",
+      retryable: false,
+    });
+
+    const records = await store2.list();
+    expect(records).toHaveLength(1);
+    expect(records[0]?.entries).toEqual([
+      { type: "package_suspend", pkg: "com.oem.bloat1", previousState: "unsuspended" },
+    ]);
+  });
+
+  it("treats contradictory or unconfirmed action=suspend output as uncertain and preserves incremental pre-mutation history for undo", async () => {
+    // 1. Positive stdout confirmation + non-zero exit/stderr -> uncertain, preserved for undo
+    const dataDir1 = createTempDataDir();
+    const store1 = new HistoryStore({ dataDir: dataDir1 });
+    const { transport: transport1, commands: commands1 } = makeDebloatTransport({
+      oem: "xiaomi",
+      installedLines: ["package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1"],
+      onMutate: (cmd) => {
+        if (cmd.includes("'pm' 'suspend'")) {
+          return {
+            stdout: "Package com.oem.bloat1 new suspended state: true\n",
+            stderr: "Warning: transient binder glitch\n",
+            exitCode: 1,
+            truncated: false,
+          };
+        }
+        return {
+          stdout: "Package com.oem.bloat1 new suspended state: false\n",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      },
+    });
+
+    await expect(
+      runDebloat(transport1, SAMPLE_CATALOG, store1, {
+        dryRun: false,
+        action: "suspend",
+      }),
+    ).rejects.toMatchObject({ code: "DEBLOAT_STEP_FAILED", retryable: false });
+
+    const saved1 = await store1.list();
+    expect(saved1).toHaveLength(1);
+    expect(saved1[0]?.entries).toEqual([
+      { type: "package_suspend", pkg: "com.oem.bloat1", previousState: "unsuspended" },
+    ]);
+
+    commands1.length = 0;
+    const undo1 = await undoHistory(transport1, store1, saved1[0]!.id);
+    expect(undo1.revertedCount).toBe(1);
+    expect(commands1).toEqual(["'pm' 'unsuspend' '--user' '0' 'com.oem.bloat1'"]);
+
+    // 2. Empty stdout with exitCode 0 -> unconfirmed (uncertain), preserved for undo
+    const dataDir2 = createTempDataDir();
+    const store2 = new HistoryStore({ dataDir: dataDir2 });
+    const { transport: transport2 } = makeDebloatTransport({
+      oem: "xiaomi",
+      installedLines: ["package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1"],
+      onMutate: () => ({
+        stdout: "",
+        stderr: "",
+        exitCode: 0,
+        truncated: false,
+      }),
+    });
+
+    await expect(
+      runDebloat(transport2, SAMPLE_CATALOG, store2, {
+        dryRun: false,
+        action: "suspend",
+      }),
+    ).rejects.toMatchObject({ code: "DEBLOAT_STEP_FAILED", retryable: false });
+
+    const saved2 = await store2.list();
+    expect(saved2).toHaveLength(1);
+    expect(saved2[0]?.entries).toEqual([
+      { type: "package_suspend", pkg: "com.oem.bloat1", previousState: "unsuspended" },
+    ]);
+
+    // 3. Incremental pre-mutation persistence before each suspend step
+    const dataDir3 = createTempDataDir();
+    const store3 = new HistoryStore({ dataDir: dataDir3 });
+    const diskEntriesByStep: string[][] = [];
+    const { transport: transport3 } = makeDebloatTransport({
+      oem: "xiaomi",
+      installedLines: [
+        "package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1",
+        "package:/system/app/Bloat2/Bloat2.apk=com.oem.bloat2",
+      ],
+      onMutate: async (cmd) => {
+        const records = await store3.list();
+        expect(records).toHaveLength(1);
+        diskEntriesByStep.push(records[0]!.entries.map((e) => e.pkg));
+        const pkg = cmd.includes("com.oem.bloat1") ? "com.oem.bloat1" : "com.oem.bloat2";
+        return {
+          stdout: `Package ${pkg} new suspended state: true\n`,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      },
+    });
+
+    const okRes = await runDebloat(transport3, SAMPLE_CATALOG, store3, {
+      dryRun: false,
+      action: "suspend",
+    });
+    expect(okRes.applied).toHaveLength(2);
+    expect(diskEntriesByStep).toEqual([
+      ["com.oem.bloat1"],
+      ["com.oem.bloat1", "com.oem.bloat2"],
+    ]);
+  });
+
+  it("fails closed when dumpsys package omits the target package header or explicit User 0 suspended boolean", async () => {
+    const ambiguousDumps: readonly string[] = [
+      "Packages:\n  Package [com.oem.bloat1] (1):\n    User 0: installed=true hidden=false stopped=false\n",
+      "    User 0: installed=true hidden=false suspended=false stopped=false\n",
+      "Packages:\n  Package [com.other.pkg] (1):\n    User 0: installed=true suspended=false\n",
+      "",
+    ];
+
+    for (const stdout of ambiguousDumps) {
+      const dataDir = createTempDataDir();
+      const store = new HistoryStore({ dataDir });
+      const { transport, commands } = makeDebloatTransport({
+        oem: "xiaomi",
+        installedLines: ["package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1"],
+        onInspectPackage: () => ({
+          stdout,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        }),
+      });
+
+      await expect(
+        runDebloat(transport, SAMPLE_CATALOG, store, {
+          dryRun: false,
+          action: "suspend",
+        }),
+      ).rejects.toMatchObject({
+        code: "ADB_COMMAND_FAILED",
+        retryable: false,
+      });
+      expect(commands.some((c) => c.includes("'pm' 'suspend'"))).toBe(false);
+      expect(await store.list()).toEqual([]);
+    }
+  });
+
+  it("preserves uncertain suspend history on signal-kill (exit 137/Killed), truncated output, exitCode=null unconfirmed, inconclusive non-zero, and simultaneous true/false lines in both orders", async () => {
+    const uncertainResponses: readonly ShellExecResult[] = [
+      { stdout: "Killed\n", stderr: "", exitCode: 137, truncated: false },
+      {
+        stdout: "Package com.oem.bloat1 new suspended state: false\n",
+        stderr: "",
+        exitCode: 137,
+        truncated: false,
+      },
+      {
+        stdout: "Package com.oem.bloat1 new suspended state: false\n",
+        stderr: "Killed\n",
+        exitCode: 1,
+        truncated: false,
+      },
+      { stdout: "Error: timeout\n", stderr: "", exitCode: 1, truncated: false },
+      { stdout: "", stderr: "", exitCode: 1, truncated: false },
+      { stdout: "", stderr: "", exitCode: null, truncated: false },
+      {
+        stdout: "Package com.oem.bloat1 new suspended state: false\n",
+        stderr: "",
+        exitCode: 0,
+        truncated: true,
+      },
+      {
+        stdout:
+          "Package com.oem.bloat1 new suspended state: true\nPackage com.oem.bloat1 new suspended state: false\n",
+        stderr: "",
+        exitCode: 0,
+        truncated: false,
+      },
+      {
+        stdout:
+          "Package com.oem.bloat1 new suspended state: false\nPackage com.oem.bloat1 new suspended state: true\n",
+        stderr: "",
+        exitCode: 0,
+        truncated: false,
+      },
+    ];
+
+    for (const response of uncertainResponses) {
+      const dataDir = createTempDataDir();
+      const store = new HistoryStore({ dataDir });
+      const { transport } = makeDebloatTransport({
+        oem: "xiaomi",
+        installedLines: ["package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1"],
+        onMutate: () => response,
+      });
+
+      await expect(
+        runDebloat(transport, SAMPLE_CATALOG, store, {
+          dryRun: false,
+          action: "suspend",
+        }),
+      ).rejects.toMatchObject({
+        code: "DEBLOAT_STEP_FAILED",
+        retryable: false,
+      });
+
+      const saved = await store.list();
+      expect(saved).toHaveLength(1);
+      expect(saved[0]?.entries).toEqual([
+        { type: "package_suspend", pkg: "com.oem.bloat1", previousState: "unsuspended" },
+      ]);
+    }
+
+    // Legacy shell transport with exitCode=null still succeeds when stdout positively confirms true
+    const dataDirOk = createTempDataDir();
+    const storeOk = new HistoryStore({ dataDir: dataDirOk });
+    const { transport: transportOk } = makeDebloatTransport({
+      oem: "xiaomi",
+      installedLines: ["package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1"],
+      onMutate: () => ({
+        stdout: "Package com.oem.bloat1 new suspended state: true\n",
+        stderr: "",
+        exitCode: null,
+        truncated: false,
+      }),
+    });
+
+    const okNullRes = await runDebloat(transportOk, SAMPLE_CATALOG, storeOk, {
+      dryRun: false,
+      action: "suspend",
+    });
+    expect(okNullRes.applied).toHaveLength(1);
+    expect(okNullRes.historyId).not.toBeNull();
   });
 });

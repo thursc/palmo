@@ -336,7 +336,7 @@ export function formatHelpText(version = getCliVersion()): string {
     "  --dry-run                Preview planned changes without modifying the device (default)",
     "  --apply                  Execute safe debloat changes and save a history record for undo",
     "  --include-advanced       Include UAD-ng Advanced tier in addition to Recommended",
-    "  --action <mode>          Action: disable (default) or uninstall (system APKs only)",
+    "  --action <mode>          Action: disable (default), suspend, or uninstall (system APKs only)",
     "  --pkg <pkg>              Limit debloat evaluation to specific package(s) (repeatable)",
     "",
     "Global Options:",
@@ -349,12 +349,12 @@ export function formatHelpText(version = getCliVersion()): string {
 }
 
 function parseDebloatAction(raw: string): DebloatAction {
-  if (raw === "disable" || raw === "uninstall") {
+  if (raw === "disable" || raw === "suspend" || raw === "uninstall") {
     return raw;
   }
   throw new PalmoError({
     code: "INVALID_ARGUMENTS",
-    message: `Invalid value "${raw}" for "--action". Expected "disable" or "uninstall".`,
+    message: `Invalid value "${raw}" for "--action". Expected "disable", "suspend", or "uninstall".`,
     retryable: false,
   });
 }
@@ -611,7 +611,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       if (next === undefined || next.startsWith("-")) {
         throw new PalmoError({
           code: "INVALID_ARGUMENTS",
-          message: 'Option "--action" requires a value ("disable" or "uninstall").',
+          message: 'Option "--action" requires a value ("disable", "suspend", or "uninstall").',
           retryable: false,
         });
       }

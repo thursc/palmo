@@ -29,7 +29,7 @@ import {
   type UadCatalog,
 } from "./uad.js";
 
-export const DEBLOAT_ACTIONS = ["disable", "uninstall"] as const;
+export const DEBLOAT_ACTIONS = ["disable", "suspend", "uninstall"] as const;
 export type DebloatAction = (typeof DEBLOAT_ACTIONS)[number];
 
 export type DebloatBlockReason =
@@ -43,6 +43,7 @@ export type DebloatBlockReason =
 export type DebloatSkipReason =
   | "TIER_EXCLUDED"
   | "ALREADY_DISABLED"
+  | "ALREADY_SUSPENDED"
   | "NOT_INSTALLED";
 
 export interface DebloatCandidate {
@@ -105,8 +106,13 @@ const OEM_PROP_KEYS = [
 
 const VALID_ACTIONS: ReadonlySet<string> = new Set<DebloatAction>(DEBLOAT_ACTIONS);
 
+const SIGNAL_OR_CRASH_LINE_RE = /^(?:Killed|Aborted|Segmentation fault|Terminated)\b/im;
+const ANDROID_PROVEN_REJECTION_LINE_RE =
+  /^(?:Failure\s*\[|SecurityException\b|Permission Denial\b|Permission denied\b|Operation not permitted\b|Unknown package:|Can't find service:|Usage:)/im;
+const ANDROID_PROVEN_REJECTION_TOKEN_RE =
+  /\b(?:NameNotFoundException|SecurityException|IllegalArgumentException|Permission Denial|Permission denied|Operation not permitted|inaccessible or not found|No such file or directory|not installed for user)\b/i;
 const ANDROID_FAILURE_LINE_RE =
-  /^(?:Error:|Failure\b|Exception\b|SecurityException\b|Permission Denial|Permission denied|Operation not permitted|Unknown package:|Can't find service:|Usage:|Killed|Aborted|Segmentation fault|sh:)/im;
+  /^(?:Error:|Failure\b|Exception\b|SecurityException\b|Permission Denial|Permission denied|Operation not permitted|Unknown package:|Can't find service:|Usage:|Killed|Aborted|Segmentation fault|Terminated|sh:)/im;
 const ANDROID_EXCEPTION_TOKEN_RE =
   /\b(?:NameNotFoundException|SecurityException|IllegalArgumentException|IllegalStateException|RemoteException|Permission Denial|Permission denied|Operation not permitted|inaccessible or not found|No such file or directory|not installed for user)\b/i;
 
@@ -131,6 +137,133 @@ function isValidPackageNameSafe(pkg: string): boolean {
   } catch {
     return false;
   }
+}
+
+function parsePackageSuspendedState(stdout: string, pkg: string): boolean | null {
+  const normalized = stdout.replaceAll("\r\n", "\n");
+  let currentSection: string | null = null;
+  let currentPackage: string | null = null;
+  let inTargetUser0 = false;
+  let user0Indent = -1;
+
+  for (const rawLine of normalized.split("\n")) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+
+    const indent = rawLine.length - rawLine.trimStart().length;
+    if (indent === 0 && trimmed.endsWith(":")) {
+      currentSection = trimmed;
+      currentPackage = null;
+      inTargetUser0 = false;
+      continue;
+    }
+
+    if (currentSection !== null && currentSection !== "Packages:") {
+      continue;
+    }
+
+    const pkgHeader = /^Package \[([^\]]+)\]/.exec(trimmed);
+    if (pkgHeader !== null) {
+      currentPackage = pkgHeader[1] ?? null;
+      inTargetUser0 = false;
+      continue;
+    }
+
+    if (currentPackage !== pkg) {
+      continue;
+    }
+
+    const userMatch = /^User (\d+):(.*)$/.exec(trimmed);
+    if (userMatch !== null) {
+      if (userMatch[1] === "0") {
+        inTargetUser0 = true;
+        user0Indent = indent;
+        const flagMatch = /\bsuspended=(true|false)\b/i.exec(userMatch[2] ?? "");
+        if (flagMatch !== null) {
+          return flagMatch[1]?.toLowerCase() === "true";
+        }
+      } else {
+        inTargetUser0 = false;
+      }
+      continue;
+    }
+
+    if (inTargetUser0) {
+      if (indent <= user0Indent) {
+        inTargetUser0 = false;
+        continue;
+      }
+      const flagMatch = /\bsuspended=(true|false)\b/i.exec(trimmed);
+      if (flagMatch !== null) {
+        return flagMatch[1]?.toLowerCase() === "true";
+      }
+    }
+  }
+
+  return null;
+}
+
+async function isPackageSuspendedForUser0(
+  transport: AdbTransport,
+  serial: string,
+  pkg: string,
+  timeoutMs: number | undefined,
+): Promise<boolean> {
+  const cmd = buildShellCommand(["dumpsys", "package", pkg]);
+  const res = await transport.shell(serial, cmd, buildShellOptions(timeoutMs));
+
+  if (res.truncated) {
+    throw new PalmoError({
+      code: "ADB_COMMAND_FAILED",
+      message: `Inspecting suspended state for "${pkg}" failed: command output exceeded the safe buffer limit.`,
+      retryable: false,
+    });
+  }
+
+  if (res.exitCode !== null && res.exitCode !== 0) {
+    const detail = firstLine(res.stderr) || firstLine(res.stdout) || `exit code ${res.exitCode}`;
+    throw new PalmoError({
+      code: "ADB_COMMAND_FAILED",
+      message: `Inspecting suspended state for "${pkg}" failed: ${detail}`,
+      retryable: false,
+    });
+  }
+
+  const trimmedStderr = res.stderr.trim();
+  if (trimmedStderr.length > 0) {
+    throw new PalmoError({
+      code: "ADB_COMMAND_FAILED",
+      message: `Inspecting suspended state for "${pkg}" failed: ${firstLine(trimmedStderr)}`,
+      retryable: false,
+    });
+  }
+
+  const trimmedStdout = res.stdout.trim();
+  if (
+    trimmedStdout.length > 0 &&
+    (ANDROID_FAILURE_LINE_RE.test(trimmedStdout) ||
+      ANDROID_EXCEPTION_TOKEN_RE.test(trimmedStdout) ||
+      /\bUnable to find package:/i.test(trimmedStdout))
+  ) {
+    throw new PalmoError({
+      code: "ADB_COMMAND_FAILED",
+      message: `Inspecting suspended state for "${pkg}" failed: ${firstLine(trimmedStdout)}`,
+      retryable: false,
+    });
+  }
+
+  const suspended = parsePackageSuspendedState(res.stdout, pkg);
+  if (suspended === null) {
+    throw new PalmoError({
+      code: "ADB_COMMAND_FAILED",
+      message: `Inspecting suspended state for "${pkg}" failed: dumpsys package did not report explicit User 0 suspended state for this package.`,
+      retryable: false,
+    });
+  }
+
+  return suspended;
 }
 
 interface DebloatPlan {
@@ -300,6 +433,19 @@ async function inspectAndPlanDebloat(
       continue;
     }
 
+    if (
+      opts.action === "suspend" &&
+      (await isPackageSuspendedForUser0(transport, serial, pkg, opts.timeoutMs))
+    ) {
+      skipped.push({
+        packageName: pkg,
+        tier,
+        reason: "ALREADY_SUSPENDED",
+        message: `Package "${pkg}" is already suspended.`,
+      });
+      continue;
+    }
+
     planned.push({
       packageName: pkg,
       tier,
@@ -326,6 +472,13 @@ function hasPositiveMutationSignal(
   const normalizedStdout = stdout.replaceAll("\r\n", "\n");
   if (action === "uninstall") {
     return /^\s*Success(?:\s|$)/im.test(normalizedStdout);
+  }
+  if (action === "suspend") {
+    const confirmedSuspended = new RegExp(
+      `^\\s*(?:Package\\s+${escapeRegExp(pkg)}\\s+)?new suspended state:\\s*true\\b`,
+      "im",
+    );
+    return confirmedSuspended.test(normalizedStdout);
   }
   const confirmedDisabled = new RegExp(
     `^\\s*(?:Package\\s+${escapeRegExp(pkg)}\\s+)?new state:\\s*disabled(?:-user)?\\b`,
@@ -370,6 +523,30 @@ function getMutationFailureDetail(
     return null;
   }
 
+  if (action === "suspend") {
+    const explicitlyNotSuspended = new RegExp(
+      `^\\s*(?:Package\\s+${escapeRegExp(pkg)}\\s+)?new suspended state:\\s*false\\b`,
+      "im",
+    );
+    if (explicitlyNotSuspended.test(trimmedStdout)) {
+      return (
+        firstLine(res.stdout) ||
+        `pm suspend reported suspended state false for "${pkg}".`
+      );
+    }
+    const expectedSuspended = new RegExp(
+      `^Package ${escapeRegExp(pkg)} new suspended state:\\s*true[ \\t]*$`,
+      "im",
+    );
+    if (!expectedSuspended.test(trimmedStdout)) {
+      return (
+        firstLine(res.stdout) ||
+        `pm suspend did not confirm suspended state for "${pkg}".`
+      );
+    }
+    return null;
+  }
+
   const expectedDisabled = new RegExp(
     `^Package ${escapeRegExp(pkg)} new state:\\s*disabled(?:-user)?[ \\t]*$`,
     "im",
@@ -401,33 +578,46 @@ function isProvenNoEffectMutationFailure(
   const normalizedStdout = res.stdout.replaceAll("\r\n", "\n").trim();
   const normalizedStderr = res.stderr.replaceAll("\r\n", "\n").trim();
 
-  if (action === "disable") {
-    const confirmedStillEnabled = new RegExp(
-      `^Package ${escapeRegExp(pkg)} new state:\\s*enabled[ \\t]*$`,
-      "im",
-    );
-    if (confirmedStillEnabled.test(normalizedStdout)) {
-      return true;
+  // Interrupted/crashed process (signal exit >= 128 or crash banner) may have died
+  // after PackageManagerService applied the mutation and before confirmation printed.
+  if (
+    (res.exitCode !== null && res.exitCode >= 128) ||
+    SIGNAL_OR_CRASH_LINE_RE.test(normalizedStdout) ||
+    SIGNAL_OR_CRASH_LINE_RE.test(normalizedStderr)
+  ) {
+    return false;
+  }
+
+  if ((res.exitCode === 0 || res.exitCode === null) && normalizedStderr.length === 0) {
+    if (action === "disable") {
+      const confirmedStillEnabled = new RegExp(
+        `^Package ${escapeRegExp(pkg)} new state:\\s*enabled[ \\t]*$`,
+        "im",
+      );
+      if (confirmedStillEnabled.test(normalizedStdout)) {
+        return true;
+      }
+    }
+
+    if (action === "suspend") {
+      const confirmedNotSuspended = new RegExp(
+        `^Package ${escapeRegExp(pkg)} new suspended state:\\s*false[ \\t]*$`,
+        "im",
+      );
+      if (confirmedNotSuspended.test(normalizedStdout)) {
+        return true;
+      }
     }
   }
 
   if (
-    normalizedStdout.length > 0 &&
-    (ANDROID_FAILURE_LINE_RE.test(normalizedStdout) ||
-      ANDROID_EXCEPTION_TOKEN_RE.test(normalizedStdout))
+    (normalizedStdout.length > 0 &&
+      (ANDROID_PROVEN_REJECTION_LINE_RE.test(normalizedStdout) ||
+        ANDROID_PROVEN_REJECTION_TOKEN_RE.test(normalizedStdout))) ||
+    (normalizedStderr.length > 0 &&
+      (ANDROID_PROVEN_REJECTION_LINE_RE.test(normalizedStderr) ||
+        ANDROID_PROVEN_REJECTION_TOKEN_RE.test(normalizedStderr)))
   ) {
-    return true;
-  }
-
-  if (res.exitCode !== null && res.exitCode !== 0) {
-    // Signal-killed exit (>= 128) with empty output cannot prove absence of effect.
-    if (
-      normalizedStdout.length === 0 &&
-      normalizedStderr.length === 0 &&
-      res.exitCode >= 128
-    ) {
-      return false;
-    }
     return true;
   }
 
@@ -447,7 +637,7 @@ export async function runDebloat(
   if (!VALID_ACTIONS.has(action)) {
     throw new PalmoError({
       code: "INVALID_ARGUMENTS",
-      message: `Invalid debloat action "${String(action)}". Expected "disable" or "uninstall".`,
+      message: `Invalid debloat action "${String(action)}". Expected "disable", "suspend", or "uninstall".`,
       retryable: false,
     });
   }
@@ -539,6 +729,22 @@ export async function runDebloat(
             type: "package_uninstall_system",
             pkg: candidate.packageName,
             systemCodePath: candidate.codePath,
+          },
+        });
+      } else if (candidate.action === "suspend") {
+        plannedSteps.push({
+          candidate,
+          command: buildShellCommand([
+            "pm",
+            "suspend",
+            "--user",
+            "0",
+            candidate.packageName,
+          ]),
+          historyEntry: {
+            type: "package_suspend",
+            pkg: candidate.packageName,
+            previousState: "unsuspended",
           },
         });
       } else {

@@ -51,6 +51,12 @@ export interface PackageDisableHistoryEntry {
   readonly previousState: "enabled" | "disabled";
 }
 
+export interface PackageSuspendHistoryEntry {
+  readonly type: "package_suspend";
+  readonly pkg: string;
+  readonly previousState: "unsuspended" | "suspended";
+}
+
 export interface PackageUninstallSystemHistoryEntry {
   readonly type: "package_uninstall_system";
   readonly pkg: string;
@@ -102,6 +108,7 @@ export interface StorageMoveHistoryEntry {
 
 export type HistoryEntry =
   | PackageDisableHistoryEntry
+  | PackageSuspendHistoryEntry
   | PackageUninstallSystemHistoryEntry
   | SettingPutHistoryEntry
   | AppopSetHistoryEntry
@@ -174,6 +181,14 @@ const PackageDisableEntrySchema = z
     type: z.literal("package_disable"),
     pkg: PackageNameSchema,
     previousState: z.enum(["enabled", "disabled"]),
+  })
+  .strict();
+
+const PackageSuspendEntrySchema = z
+  .object({
+    type: z.literal("package_suspend"),
+    pkg: PackageNameSchema,
+    previousState: z.enum(["unsuspended", "suspended"]),
   })
   .strict();
 
@@ -308,6 +323,7 @@ const StorageMoveEntrySchema = z
 
 export const HistoryEntrySchema = z.discriminatedUnion("type", [
   PackageDisableEntrySchema,
+  PackageSuspendEntrySchema,
   PackageUninstallSystemEntrySchema,
   SettingPutEntrySchema,
   AppopSetEntrySchema,
@@ -778,6 +794,18 @@ function buildPlannedUndoStep(
             : buildShellCommand(["pm", "enable", "--user", "0", pkg]),
       };
     }
+    case "package_suspend": {
+      const pkg = validatePackageName(entry.pkg);
+      return {
+        kind: "shell",
+        index,
+        entry,
+        command:
+          entry.previousState === "suspended"
+            ? null
+            : buildShellCommand(["pm", "unsuspend", "--user", "0", pkg]),
+      };
+    }
     case "package_uninstall_system": {
       const pkg = validatePackageName(entry.pkg);
       return {
@@ -961,11 +989,34 @@ function getAndroidCommandFailureDetail(
     return trimmedStderr.split(/\r?\n/, 1)[0]?.trim() ?? trimmedStderr;
   }
 
-  const trimmedStdout = stdout.trim();
+  const normalizedStdout = stdout.replaceAll("\r\n", "\n");
+  const trimmedStdout = normalizedStdout.trim();
   if (trimmedStdout.length > 0) {
     if (ANDROID_FAILURE_LINE_RE.test(trimmedStdout) || ANDROID_EXCEPTION_TOKEN_RE.test(trimmedStdout)) {
       return trimmedStdout.split(/\r?\n/, 1)[0]?.trim() ?? trimmedStdout;
     }
+  }
+
+  // pm unsuspend can exit 0 while still reporting `new suspended state: true`;
+  // always require explicit positive confirmation regardless of exitCode.
+  if (entry.type === "package_suspend") {
+    const stillSuspended = new RegExp(
+      `^\\s*(?:Package\\s+${escapeRegExp(entry.pkg)}\\s+)?new suspended state:\\s*true\\b`,
+      "im",
+    );
+    if (stillSuspended.test(trimmedStdout)) {
+      return trimmedStdout.split("\n", 1)[0]?.trim() ?? trimmedStdout;
+    }
+    const expectedUnsuspended = new RegExp(
+      `^Package ${escapeRegExp(entry.pkg)} new suspended state:\\s*false[ \\t]*$`,
+      "im",
+    );
+    if (!expectedUnsuspended.test(trimmedStdout)) {
+      return trimmedStdout.length > 0
+        ? trimmedStdout.split("\n", 1)[0]?.trim() ?? trimmedStdout
+        : `pm unsuspend did not confirm unsuspended state for "${entry.pkg}".`;
+    }
+    return null;
   }
 
   if (exitCode === null) {

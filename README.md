@@ -130,7 +130,7 @@ palmo debloat --apply               # Apply safe disables and print a reversible
 palmo undo <historyId>              # Revert recorded changes in exact reverse order
 ```
 
-Optional flags for `debloat`: `--include-advanced`, `--action disable|uninstall` (`uninstall` requires confirmed system-partition APKs), and repeatable `--pkg <package>`.
+Optional flags for `debloat`: `--include-advanced`, `--action disable|suspend|uninstall` (`suspend` is a safe, reversible alternative on modern OEMs such as HyperOS / Android 16–17 where `disable-user` is blocked; `uninstall` requires confirmed system-partition APKs), and repeatable `--pkg <package>`.
 
 ### Declarative YAML Profiles
 Ready-to-use examples live in [`profiles/examples/`](./profiles/examples/) (`personal-safe.yaml`, `kiosk-display.yaml`, `automation-device.yaml`). Put personal profiles in `profiles/local/` (gitignored).
@@ -144,7 +144,7 @@ palmo undo <historyId>                                       # Revert packages, 
 
 > **Note:** Applying a profile mutates only device state (`packages`, `settings`, `appops`, `standbyBuckets`). Profile fields `guardMode` and `lockUiByDefault` are declarative metadata and are **not** persisted for subsequent commands — pass `--mode` (`guardMode`) and `--lock-ui` (`lockUiByDefault`) explicitly per CLI or MCP UI call.
 >
-> **Reboot persistence tip:** After disabling or uninstalling packages with `palmo apply` or `palmo debloat --apply`, wait ~15 seconds before running `adb reboot` (or reboot from the device's power menu) so Android's `PackageManagerService` flushes `package-restrictions.xml` to disk.
+> **Reboot persistence tip:** After disabling, suspending, or uninstalling packages with `palmo apply` or `palmo debloat --apply`, wait ~15 seconds before running `adb reboot` (or reboot from the device's power menu) so Android's `PackageManagerService` flushes `package-restrictions.xml` to disk.
 
 ### Safe Storage Analysis & Reversible Quarantine (`/sdcard` Sandbox)
 Inspect shared user storage metadata (never reading file contents) and organize or quarantine files reversibly with zero `rm -rf`:

@@ -108,6 +108,7 @@ interface MockDeviceState {
   sensitiveScreen: boolean;
   uiXml: string;
   disabledPackages: Set<string>;
+  suspendedPackages: Set<string>;
   settingsGlobal: Map<string, string>;
   storageNodes: Map<string, "dir" | "file">;
   shellCommands: string[];
@@ -126,6 +127,7 @@ function createMockTransport(options?: {
     sensitiveScreen: false,
     uiXml: SAMPLE_UI_XML,
     disabledPackages: new Set<string>(),
+    suspendedPackages: new Set<string>(),
     settingsGlobal: new Map<string, string>([["window_animation_scale", "1"]]),
     storageNodes: new Map<string, "dir" | "file">([
       ["/sdcard", "dir"],
@@ -349,6 +351,40 @@ function createMockTransport(options?: {
         state.disabledPackages.delete(pkg);
         return {
           stdout: `Package ${pkg} new state: enabled\n`,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("dumpsys package ")) {
+        const pkg = cmd.replace("dumpsys package ", "").trim();
+        return {
+          stdout: [
+            "Packages:",
+            `  Package [${pkg}] (abc123):`,
+            `    User 0: installed=true hidden=false suspended=${String(state.suspendedPackages.has(pkg))} stopped=false`,
+            "",
+          ].join("\n"),
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("pm suspend --user 0 ")) {
+        const pkg = cmd.replace("pm suspend --user 0 ", "").replaceAll("'", "");
+        state.suspendedPackages.add(pkg);
+        return {
+          stdout: `Package ${pkg} new suspended state: true\n`,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.startsWith("pm unsuspend --user 0 ")) {
+        const pkg = cmd.replace("pm unsuspend --user 0 ", "").replaceAll("'", "");
+        state.suspendedPackages.delete(pkg);
+        return {
+          stdout: `Package ${pkg} new suspended state: false\n`,
           stderr: "",
           exitCode: 0,
           truncated: false,
@@ -853,6 +889,50 @@ describe("Palmo MCP server (stdio tools contract)", () => {
         revertedCount: 1,
       });
       expect(state.disabledPackages.has("com.example.bloat.safe")).toBe(false);
+
+      // 5. suspend mode: dry-run -> apply -> undo via pm unsuspend
+      const suspendDryRes = await client.callTool({
+        name: "debloat",
+        arguments: { action: "dry-run", mode: "suspend" },
+      });
+      expect(suspendDryRes.isError).not.toBe(true);
+      expect(getSingleTextJson(suspendDryRes)).toMatchObject({
+        dryRun: true,
+        action: "suspend",
+        historyId: null,
+        planned: [expect.objectContaining({ packageName: "com.example.bloat.safe", action: "suspend" })],
+      });
+      expect(state.suspendedPackages.size).toBe(0);
+
+      const suspendApplyRes = await client.callTool({
+        name: "debloat",
+        arguments: { action: "apply", mode: "suspend" },
+      });
+      expect(suspendApplyRes.isError).not.toBe(true);
+      const suspendApplyPayload = getSingleTextJson(suspendApplyRes) as {
+        dryRun: boolean;
+        action: string;
+        historyId: string | null;
+        applied: Array<{ packageName: string }>;
+      };
+      expect(suspendApplyPayload.dryRun).toBe(false);
+      expect(suspendApplyPayload.action).toBe("suspend");
+      expect(suspendApplyPayload.historyId).toBeTruthy();
+      expect(suspendApplyPayload.applied.map((item) => item.packageName)).toEqual([
+        "com.example.bloat.safe",
+      ]);
+      expect(state.suspendedPackages.has("com.example.bloat.safe")).toBe(true);
+
+      const undoSuspendRes = await client.callTool({
+        name: "undo",
+        arguments: { historyId: suspendApplyPayload.historyId as string },
+      });
+      expect(undoSuspendRes.isError).not.toBe(true);
+      expect(getSingleTextJson(undoSuspendRes)).toMatchObject({
+        id: suspendApplyPayload.historyId,
+        revertedCount: 1,
+      });
+      expect(state.suspendedPackages.has("com.example.bloat.safe")).toBe(false);
     } finally {
       await close();
     }

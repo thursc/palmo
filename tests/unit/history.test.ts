@@ -1065,4 +1065,80 @@ describe("undoHistory", () => {
     ).rejects.toMatchObject({ code: "UNDO_STEP_FAILED" });
     expect((await store.load(dirRaceRecord.id)).undoneAt).toBeUndefined();
   });
+
+  it("reverts package_suspend entries in reverse order via pm unsuspend requiring positive confirmation and fails when state stays true", async () => {
+    const store = new HistoryStore({ dataDir: createTempDataDir() });
+    const record: HistoryRecord = {
+      id: "undo_package_suspend",
+      createdAt: "2026-12-21T12:00:00.000Z",
+      serial: "DEV-1",
+      source: "debloat",
+      entries: [
+        {
+          type: "package_suspend",
+          pkg: "com.example.first",
+          previousState: "unsuspended",
+        },
+        {
+          type: "package_suspend",
+          pkg: "com.example.already_suspended",
+          previousState: "suspended",
+        },
+        {
+          type: "package_suspend",
+          pkg: "com.example.second",
+          previousState: "unsuspended",
+        },
+      ],
+    };
+
+    await store.save(record);
+
+    // 1. Fails closed when exitCode=0 but stdout prints new suspended state: true (or lacks confirmation)
+    for (const badStdout of [
+      "Package com.example.second new suspended state: true\n",
+      "Package com.example.other new suspended state: false\n",
+      "Package com.example.second new suspended state: false\nPackage com.example.second new suspended state: true\n",
+      "",
+    ]) {
+      const badTransport = makeMockTransport({
+        onShell: () => ({
+          stdout: badStdout,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        }),
+      });
+      await expect(
+        undoHistory(badTransport.transport, store, record.id),
+      ).rejects.toMatchObject({
+        code: "UNDO_STEP_FAILED",
+        retryable: false,
+      });
+      expect((await store.load(record.id)).undoneAt).toBeUndefined();
+    }
+
+    // 2. Succeeds in exact LIFO order when pm unsuspend confirms new suspended state: false
+    const okTransport = makeMockTransport({
+      onShell: (_serial, cmd) => {
+        const pkgMatch = /'([^']+)'$/.exec(cmd);
+        const pkg = pkgMatch?.[1] ?? "unknown";
+        return {
+          stdout: `Package ${pkg} new suspended state: false\n`,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      },
+    });
+
+    const result = await undoHistory(okTransport.transport, store, record.id);
+    expect(result.revertedCount).toBe(2);
+    expect(result.skippedCount).toBe(1);
+    expect(okTransport.commands).toEqual([
+      "'pm' 'unsuspend' '--user' '0' 'com.example.second'",
+      "'pm' 'unsuspend' '--user' '0' 'com.example.first'",
+    ]);
+    expect((await store.load(record.id)).undoneAt).toBe(result.undoneAt);
+  });
 });
