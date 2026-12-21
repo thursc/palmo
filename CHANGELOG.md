@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-21
+
 ### Added
 - Automated npm Trusted Publishing (OIDC) release workflow (`.github/workflows/publish.yml`) with provenance attestation, release-tag verification, and prerelease dist-tag support (`next`).
 - Community documentation and templates (`CHANGELOG.md`, `CONTRIBUTING.md`, GitHub issue forms, and pull request template).
@@ -30,5 +32,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Android 16/17 compatibility for activity/window focus metadata parsing, Toybox `du` per-directory sizing, OEM `settings list` keys, `appops` `Default` mode, and benign `am start` warnings.
 - Automatic fallback to standard ADB when `scrcpy` startup fails under `--driver auto`.
 
-[Unreleased]: https://github.com/thursc/palmo/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/thursc/palmo/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/thursc/palmo/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/thursc/palmo/releases/tag/v0.1.0
