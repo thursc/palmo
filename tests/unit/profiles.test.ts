@@ -504,6 +504,23 @@ describe("Profile schema and loader validation", () => {
     expect(parsed.packages.disable).toEqual(["com.example.one"]);
     expect(parsed.appops).toHaveLength(1);
     expect(parsed.standbyBuckets).toHaveLength(1);
+
+    // RUN_ANY_IN_BACKGROUND aliases are accepted, canonicalized, and deduplicated by canonical op
+    const parsedAliases = parseProfile({
+      name: "run-any-aliases",
+      appops: [
+        { packageName: "com.example.a", op: "run_any_in_background", mode: "ignore" },
+        { packageName: "com.example.a", op: "OP_RUN_ANY_IN_BACKGROUND", mode: "ignore" },
+        { packageName: "com.example.a", op: "op_run_any_in_background", mode: "ignore" },
+        { packageName: "com.example.a", op: "android:run_any_in_background", mode: "ignore" },
+        { packageName: "com.example.b", op: "OP_RUN_ANY_IN_BACKGROUND", mode: "default" },
+        { packageName: "com.example.b", op: "RUN_ANY_IN_BACKGROUND", mode: "allow" },
+      ],
+    });
+    expect(parsedAliases.appops).toEqual([
+      { packageName: "com.example.a", op: "RUN_ANY_IN_BACKGROUND", mode: "ignore" },
+      { packageName: "com.example.b", op: "RUN_ANY_IN_BACKGROUND", mode: "default" },
+    ]);
   });
 
   it("throws PROFILE_NOT_FOUND for missing files and INVALID_PROFILE for malformed, invalid, or conflicting YAML", async () => {
@@ -535,6 +552,16 @@ describe("Profile schema and loader validation", () => {
         "name: bad\npackages:\n  uninstallSystem:\n    - com.example.rm\nstandbyBuckets:\n  - packageName: com.example.rm\n    bucket: restricted\n",
       "appop-conflict.yaml":
         "name: bad\nappops:\n  - packageName: com.example.a\n    op: WAKE_LOCK\n    mode: allow\n  - packageName: com.example.a\n    op: WAKE_LOCK\n    mode: ignore\n",
+      "run-any-alias-conflict.yaml":
+        "name: bad\nappops:\n  - packageName: com.example.a\n    op: OP_RUN_ANY_IN_BACKGROUND\n    mode: allow\n  - packageName: com.example.a\n    op: RUN_ANY_IN_BACKGROUND\n    mode: ignore\n",
+      "run-any-android-alias-conflict.yaml":
+        "name: bad\nappops:\n  - packageName: com.example.a\n    op: android:run_any_in_background\n    mode: default\n  - packageName: com.example.a\n    op: run_any_in_background\n    mode: ignore\n",
+      "run-any-whitespace-alias.yaml":
+        "name: bad\nappops:\n  - packageName: com.example.a\n    op: ' run_any_in_background '\n    mode: ignore\n",
+      "run-any-double-prefix-alias.yaml":
+        "name: bad\nappops:\n  - packageName: com.example.a\n    op: android:op_run_any_in_background\n    mode: ignore\n",
+      "run-any-unicode-dotless-i-alias.yaml":
+        "name: bad\nappops:\n  - packageName: com.example.a\n    op: run_any_\u0131n_background\n    mode: ignore\n",
       "bucket-conflict.yaml":
         "name: bad\nstandbyBuckets:\n  - packageName: com.example.a\n    bucket: active\n  - packageName: com.example.a\n    bucket: rare\n",
       "duplicate-yaml-key.yaml":
@@ -783,6 +810,132 @@ describe("Live output parsers (settings, appops, standby-bucket)", () => {
       parseAppopModeOutput("No UID for com.missing.app in user 0\n", "WAKE_LOCK", "com.missing.app"),
     ).toThrowError(PalmoError);
     expect(() => parseAppopModeOutput("", "WAKE_LOCK", "com.a.b")).toThrowError(PalmoError);
+  });
+
+  it("handles RUN_ANY_IN_BACKGROUND AOSP MODE_DEFAULT semantics in parseAppopStateOutput", () => {
+    // Absent entry uses AOSP MODE_ALLOWED (allow) on both Android 9-16 and Android 17
+    expect(
+      parseAppopStateOutput("No operations.\n", "RUN_ANY_IN_BACKGROUND", "com.a.b"),
+    ).toEqual({
+      effectiveMode: "allow",
+      packageMode: "default",
+    });
+    expect(
+      parseAppopStateOutput(
+        "No operations.\nDefault mode: allow\n",
+        "RUN_ANY_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toEqual({
+      effectiveMode: "allow",
+      packageMode: "default",
+    });
+    expect(
+      parseAppopStateOutput(
+        "No operations.\nDefault mode: ignore\n",
+        "RUN_ANY_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toEqual({
+      effectiveMode: "ignore",
+      packageMode: "default",
+    });
+
+    // Persisted MODE_DEFAULT (3) != MODE_ALLOWED (0) is treated as restricted by AppStateTrackerImpl
+    expect(
+      parseAppopStateOutput(
+        "RUN_ANY_IN_BACKGROUND: default; time=+1m ago\nDefault mode: allow\n",
+        "RUN_ANY_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toEqual({
+      effectiveMode: "default",
+      packageMode: "default",
+    });
+    expect(
+      parseAppopStateOutput(
+        "Uid mode: default\nDefault mode: allow\n",
+        "RUN_ANY_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toEqual({
+      effectiveMode: "default",
+      packageMode: "default",
+    });
+    expect(
+      parseAppopStateOutput(
+        "Uid mode: RUN_ANY_IN_BACKGROUND: default\nDefault mode: allow\n",
+        "RUN_ANY_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toEqual({
+      effectiveMode: "default",
+      packageMode: "default",
+    });
+    expect(
+      parseAppopStateOutput(
+        "Uid mode: allow\nRUN_ANY_IN_BACKGROUND: default; time=+2m ago\n",
+        "RUN_ANY_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toEqual({
+      effectiveMode: "default",
+      packageMode: "default",
+    });
+    expect(
+      parseAppopStateOutput(
+        "Uid mode: ignore\nRUN_ANY_IN_BACKGROUND: default; time=+2m ago\n",
+        "RUN_ANY_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toEqual({
+      effectiveMode: "ignore",
+      packageMode: "default",
+    });
+
+    // AOSP UID mode takes precedence over package mode for RUN_ANY_IN_BACKGROUND
+    expect(
+      parseAppopStateOutput(
+        "Uid mode: ignore\nRUN_ANY_IN_BACKGROUND: allow; time=+2m ago\n",
+        "RUN_ANY_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toEqual({
+      effectiveMode: "ignore",
+      packageMode: "allow",
+    });
+    expect(
+      parseAppopStateOutput(
+        "Uid mode: default\nRUN_ANY_IN_BACKGROUND: allow; time=+2m ago\n",
+        "RUN_ANY_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toEqual({
+      effectiveMode: "default",
+      packageMode: "allow",
+    });
+    expect(
+      parseAppopStateOutput(
+        "Uid mode: default\nRUN_ANY_IN_BACKGROUND: ignore; time=+2m ago\n",
+        "RUN_ANY_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toEqual({
+      effectiveMode: "ignore",
+      packageMode: "ignore",
+    });
+
+    // OP_ prefix variant matches unprefixed cmd appops get output
+    expect(
+      parseAppopStateOutput(
+        "RUN_ANY_IN_BACKGROUND: ignore; time=+1m ago\n",
+        "OP_RUN_ANY_IN_BACKGROUND",
+        "com.a.b",
+      ),
+    ).toEqual({
+      effectiveMode: "ignore",
+      packageMode: "ignore",
+    });
   });
 
   it("normalizes am get-standby-bucket numeric codes and names", () => {
@@ -1666,5 +1819,279 @@ describe("Security invariants, UAD Unsafe, pre-write history, & partial failure"
       applyProfile(corruptedTransport, profileB, store4, { dryRun: false }),
     ).rejects.toMatchObject({ code: "ADB_COMMAND_FAILED", retryable: false });
     expect(writeCommands4).toEqual([]);
+  });
+
+  it("applies, verifies, and safely reverts RUN_ANY_IN_BACKGROUND without ever writing MODE_DEFAULT", async () => {
+    // 1. Applying ignore on fresh Android 17 output ("No operations.\nDefault mode: allow")
+    //    records previousMode "allow", stays idempotent, and undo emits "allow" (never "default").
+    const store1 = new HistoryStore({ dataDir: createTempDir() });
+    let currentOutput = "No operations.\nDefault mode: allow\n";
+    const commands1: string[] = [];
+    const transport1: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "A17-1", state: "device" as const }]),
+      getDeviceProps: vi.fn(async () => ({})),
+      enqueue: vi.fn(async (_s, task) => task()),
+      shell: vi.fn(async (_s, command) => {
+        const cmd = Array.isArray(command) ? command.join(" ") : command;
+        commands1.push(cmd);
+        if (cmd === "'cmd' 'appops' 'get' 'com.example.app' 'RUN_ANY_IN_BACKGROUND'") {
+          return { stdout: currentOutput, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd === "'cmd' 'appops' 'set' 'com.example.app' 'RUN_ANY_IN_BACKGROUND' 'ignore'") {
+          currentOutput = "RUN_ANY_IN_BACKGROUND: ignore; time=+1s ago\nDefault mode: allow\n";
+          return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd === "'cmd' 'appops' 'set' 'com.example.app' 'RUN_ANY_IN_BACKGROUND' 'allow'") {
+          currentOutput = "RUN_ANY_IN_BACKGROUND: allow; time=+1s ago\nDefault mode: allow\n";
+          return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }),
+    };
+
+    const restrictProfile: DeviceProfileInput = {
+      name: "restrict-run-any",
+      appops: [{ packageName: "com.example.app", op: "RUN_ANY_IN_BACKGROUND", mode: "ignore" }],
+    };
+
+    const applyRes = await applyProfile(transport1, restrictProfile, store1, { dryRun: false });
+    expect(applyRes.applied).toHaveLength(1);
+    expect(applyRes.historyId).not.toBeNull();
+    const saved = await store1.load(applyRes.historyId!);
+    expect(saved.entries).toEqual([
+      {
+        type: "appop_set",
+        pkg: "com.example.app",
+        op: "RUN_ANY_IN_BACKGROUND",
+        previousMode: "allow",
+      },
+    ]);
+
+    expect((await verifyProfile(transport1, restrictProfile)).compliant).toBe(true);
+    const secondApply = await applyProfile(transport1, restrictProfile, store1, { dryRun: false });
+    expect(secondApply.applied).toEqual([]);
+    expect(secondApply.historyId).toBeNull();
+
+    commands1.length = 0;
+    const undoRes = await undoHistory(transport1, store1, applyRes.historyId!);
+    expect(undoRes.revertedCount).toBe(1);
+    expect(commands1).toEqual([
+      "'cmd' 'appops' 'set' 'com.example.app' 'RUN_ANY_IN_BACKGROUND' 'allow'",
+    ]);
+
+    // 2. Profile declaring mode: "default" for RUN_ANY_IN_BACKGROUND emits "allow",
+    //    stays compliant & idempotent afterwards, and undo restores prior "ignore".
+    const store2 = new HistoryStore({ dataDir: createTempDir() });
+    const { state: state2, transport: transport2, writeCommands: writes2 } = makeStatefulMockDevice({
+      appops: {
+        "com.example.bgapp:RUN_ANY_IN_BACKGROUND": { packageMode: "ignore" },
+        "com.example.bgapp:WAKE_LOCK": { packageMode: "ignore" },
+      },
+    });
+    const resetDefaultProfile: DeviceProfileInput = {
+      name: "reset-defaults",
+      appops: [
+        { packageName: "com.example.bgapp", op: "RUN_ANY_IN_BACKGROUND", mode: "default" },
+        { packageName: "com.example.bgapp", op: "WAKE_LOCK", mode: "default" },
+      ],
+    };
+
+    const applyDefaultRes = await applyProfile(transport2, resetDefaultProfile, store2, {
+      dryRun: false,
+    });
+    expect(applyDefaultRes.applied).toHaveLength(2);
+    expect(writes2).toEqual([
+      "'cmd' 'appops' 'set' 'com.example.bgapp' 'RUN_ANY_IN_BACKGROUND' 'allow'",
+      "'cmd' 'appops' 'set' 'com.example.bgapp' 'WAKE_LOCK' 'default'",
+    ]);
+    expect(state2.appops.get("com.example.bgapp:RUN_ANY_IN_BACKGROUND")).toEqual({
+      packageMode: "allow",
+    });
+    expect(state2.appops.has("com.example.bgapp:WAKE_LOCK")).toBe(false);
+
+    // Compliant & idempotent on re-verify / re-apply
+    expect((await verifyProfile(transport2, resetDefaultProfile)).compliant).toBe(true);
+    writes2.length = 0;
+    const reapplyDefaultRes = await applyProfile(transport2, resetDefaultProfile, store2, {
+      dryRun: false,
+    });
+    expect(reapplyDefaultRes.applied).toEqual([]);
+    expect(reapplyDefaultRes.historyId).toBeNull();
+    expect(writes2).toEqual([]);
+
+    // Undo restores both back to "ignore"
+    await undoHistory(transport2, store2, applyDefaultRes.historyId!);
+    expect(state2.appops.get("com.example.bgapp:RUN_ANY_IN_BACKGROUND")).toEqual({
+      packageMode: "ignore",
+    });
+    expect(state2.appops.get("com.example.bgapp:WAKE_LOCK")).toEqual({
+      packageMode: "ignore",
+    });
+
+    // 3. Broken persisted MODE_DEFAULT state on device is detected as drift and healed to "allow"
+    const store3 = new HistoryStore({ dataDir: createTempDir() });
+    let brokenOutput = "RUN_ANY_IN_BACKGROUND: default; time=+5m ago\nDefault mode: allow\n";
+    const writes3: string[] = [];
+    const expectedGet3 = "'cmd' 'appops' 'get' 'com.example.broken' 'RUN_ANY_IN_BACKGROUND'";
+    const expectedSet3 = "'cmd' 'appops' 'set' 'com.example.broken' 'RUN_ANY_IN_BACKGROUND' 'allow'";
+    const transport3: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "A17-3", state: "device" as const }]),
+      getDeviceProps: vi.fn(async () => ({})),
+      enqueue: vi.fn(async (_s, task) => task()),
+      shell: vi.fn(async (_s, command) => {
+        const cmd = Array.isArray(command) ? command.join(" ") : command;
+        if (cmd === expectedGet3) {
+          return { stdout: brokenOutput, stderr: "", exitCode: 0, truncated: false };
+        }
+        writes3.push(cmd);
+        if (cmd === expectedSet3) {
+          brokenOutput = "No operations.\nDefault mode: allow\n";
+          return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+        }
+        throw new Error(`Unexpected command in heal test: ${cmd}`);
+      }),
+    };
+
+    const healProfile: DeviceProfileInput = {
+      name: "heal-mode-default",
+      appops: [
+        { packageName: "com.example.broken", op: "OP_RUN_ANY_IN_BACKGROUND", mode: "default" },
+      ],
+    };
+    const healAllowProfile: DeviceProfileInput = {
+      name: "heal-mode-allow",
+      appops: [{ packageName: "com.example.broken", op: "RUN_ANY_IN_BACKGROUND", mode: "allow" }],
+    };
+
+    const driftBefore = await verifyProfile(transport3, healProfile);
+    expect(driftBefore.compliant).toBe(false);
+    expect(driftBefore.drifts).toMatchObject([
+      {
+        kind: "appop_set",
+        target: "com.example.broken:RUN_ANY_IN_BACKGROUND",
+        actual: "default",
+        expected: "allow",
+      },
+    ]);
+    expect((await verifyProfile(transport3, healAllowProfile)).compliant).toBe(false);
+
+    const healRes = await applyProfile(transport3, healProfile, store3, { dryRun: false });
+    expect(writes3).toEqual([expectedSet3]);
+    expect((await store3.load(healRes.historyId!)).entries).toEqual([
+      {
+        type: "appop_set",
+        pkg: "com.example.broken",
+        op: "RUN_ANY_IN_BACKGROUND",
+        previousMode: "allow",
+      },
+    ]);
+    expect((await verifyProfile(transport3, healProfile)).compliant).toBe(true);
+    expect((await verifyProfile(transport3, healAllowProfile)).compliant).toBe(true);
+
+    // 4. UID-level restriction takes precedence over package mode in AOSP:
+    //    - verifyProfile flags drift even when packageMode is "allow"
+    //    - applyProfile fails closed with PROFILE_STEP_FAILED (0 writes) instead of uselessly re-applying
+    //    - with Uid mode: default and no package override, applying "ignore" records previousMode "allow"
+    //      (derived from packageMode, never copying uidMode into package history)
+    const store4 = new HistoryStore({ dataDir: createTempDir() });
+    const writes4: string[] = [];
+    const uidRestrictedTransport: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "A17-4", state: "device" as const }]),
+      getDeviceProps: vi.fn(async () => ({})),
+      enqueue: vi.fn(async (_s, task) => task()),
+      shell: vi.fn(async (_s, command) => {
+        const cmd = Array.isArray(command) ? command.join(" ") : command;
+        if (cmd === "'cmd' 'appops' 'get' 'com.example.uidblocked' 'RUN_ANY_IN_BACKGROUND'") {
+          return {
+            stdout: "Uid mode: ignore\nRUN_ANY_IN_BACKGROUND: allow; time=+1m ago\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd === "'cmd' 'appops' 'get' 'com.example.uidonly' 'RUN_ANY_IN_BACKGROUND'") {
+          return {
+            stdout: "Uid mode: ignore\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        writes4.push(cmd);
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }),
+    };
+
+    const allowUidBlockedProfile: DeviceProfileInput = {
+      name: "allow-uid-blocked",
+      appops: [
+        { packageName: "com.example.uidblocked", op: "RUN_ANY_IN_BACKGROUND", mode: "allow" },
+      ],
+    };
+    const verifyUidBlocked = await verifyProfile(uidRestrictedTransport, allowUidBlockedProfile);
+    expect(verifyUidBlocked.compliant).toBe(false);
+    expect(verifyUidBlocked.drifts).toMatchObject([
+      {
+        kind: "appop_set",
+        target: "com.example.uidblocked:RUN_ANY_IN_BACKGROUND",
+        actual: "ignore",
+        expected: "allow",
+      },
+    ]);
+    expect(verifyUidBlocked.drifts[0]?.message).toContain("UID-level");
+
+    await expect(
+      applyProfile(uidRestrictedTransport, allowUidBlockedProfile, store4, { dryRun: true }),
+    ).rejects.toMatchObject({ code: "PROFILE_STEP_FAILED", retryable: false });
+    await expect(
+      applyProfile(uidRestrictedTransport, allowUidBlockedProfile, store4, { dryRun: false }),
+    ).rejects.toMatchObject({ code: "PROFILE_STEP_FAILED", retryable: false });
+    expect(writes4).toEqual([]);
+    expect(await store4.list()).toEqual([]);
+
+    // Same for UID-only "ignore" when profile requests "deny": cannot override UID mode via package set
+    const denyUidOnlyProfile: DeviceProfileInput = {
+      name: "deny-uid-only",
+      appops: [{ packageName: "com.example.uidonly", op: "RUN_ANY_IN_BACKGROUND", mode: "deny" }],
+    };
+    await expect(
+      applyProfile(uidRestrictedTransport, denyUidOnlyProfile, store4, { dryRun: false }),
+    ).rejects.toMatchObject({ code: "PROFILE_STEP_FAILED", retryable: false });
+    expect(writes4).toEqual([]);
+
+    // When Uid mode is "default" (falls through to package mode) and package has no override,
+    // applying "ignore" succeeds and records previousMode from packageMode ("allow"), never "default" or uidMode.
+    const store5 = new HistoryStore({ dataDir: createTempDir() });
+    const { state: state5, transport: transport5, writeCommands: writes5 } = makeStatefulMockDevice(
+      {
+        appops: {
+          "com.example.uiddef:RUN_ANY_IN_BACKGROUND": { uidMode: "default" },
+        },
+      },
+    );
+    const uidDefProfile: DeviceProfileInput = {
+      name: "uid-default-restrict",
+      appops: [
+        { packageName: "com.example.uiddef", op: "RUN_ANY_IN_BACKGROUND", mode: "ignore" },
+      ],
+    };
+    const uidDefApply = await applyProfile(transport5, uidDefProfile, store5, { dryRun: false });
+    expect(writes5).toEqual([
+      "'cmd' 'appops' 'set' 'com.example.uiddef' 'RUN_ANY_IN_BACKGROUND' 'ignore'",
+    ]);
+    expect((await store5.load(uidDefApply.historyId!)).entries).toEqual([
+      {
+        type: "appop_set",
+        pkg: "com.example.uiddef",
+        op: "RUN_ANY_IN_BACKGROUND",
+        previousMode: "allow",
+      },
+    ]);
+    expect((await verifyProfile(transport5, uidDefProfile)).compliant).toBe(true);
+    await undoHistory(transport5, store5, uidDefApply.historyId!);
+    expect(state5.appops.get("com.example.uiddef:RUN_ANY_IN_BACKGROUND")).toEqual({
+      uidMode: "default",
+      packageMode: "allow",
+    });
   });
 });

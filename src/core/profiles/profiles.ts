@@ -26,6 +26,9 @@ import {
 } from "../guard/guard.js";
 import {
   generateHistoryId,
+  isRunAnyInBackgroundOp,
+  normalizeAppopCommandName,
+  resolveSafeAppopSetMode,
   type AppopMode,
   type HistoryEntry,
   type HistoryStore,
@@ -256,8 +259,8 @@ const ProfileAppopRuleSchema = z
     packageName: PackageNameSchema,
     op: z
       .string()
-      .regex(
-        PROFILE_APPOP_OP_RE,
+      .refine(
+        (value) => PROFILE_APPOP_OP_RE.test(value) || isRunAnyInBackgroundOp(value),
         "Invalid Android appop name (expected ^[A-Z][A-Z0-9_]*$ up to 128 chars).",
       ),
     mode: z.enum(PROFILE_APPOP_MODES),
@@ -327,16 +330,18 @@ export const ProfileSchema = z
           message: `Package "${rule.packageName}" cannot appear in both packages.uninstallSystem and appops.`,
         });
       }
-      const key = `${rule.packageName}:${rule.op}`;
+      const canonicalOp = normalizeAppopCommandName(rule.op);
+      const effectiveMode = resolveSafeAppopSetMode(canonicalOp, rule.mode);
+      const key = `${rule.packageName}:${canonicalOp}`;
       const existing = seenAppops.get(key);
-      if (existing !== undefined && existing !== rule.mode) {
+      if (existing !== undefined && existing !== effectiveMode) {
         ctx.addIssue({
           code: "custom",
           path: ["appops", i],
-          message: `Conflicting appops rules for "${rule.packageName}" "${rule.op}" ("${existing}" vs "${rule.mode}").`,
+          message: `Conflicting appops rules for "${rule.packageName}" "${canonicalOp}" ("${existing}" vs "${effectiveMode}").`,
         });
       } else {
-        seenAppops.set(key, rule.mode);
+        seenAppops.set(key, effectiveMode);
       }
     }
 
@@ -434,12 +439,13 @@ function dedupeAppops(
   const seen = new Set<string>();
   const result: ProfileAppopRule[] = [];
   for (const rule of rules) {
-    const key = `${rule.packageName}:${rule.op}`;
+    const canonicalOp = normalizeAppopCommandName(rule.op);
+    const key = `${rule.packageName}:${canonicalOp}`;
     if (seen.has(key)) {
       continue;
     }
     seen.add(key);
-    result.push({ packageName: rule.packageName, op: rule.op, mode: rule.mode });
+    result.push({ packageName: rule.packageName, op: canonicalOp, mode: rule.mode });
   }
   return result;
 }
@@ -646,11 +652,15 @@ function normalizeAppopModeToken(raw: string): AppopMode | null {
   return VALID_APPOP_MODE_SET.has(lower) ? (lower as AppopMode) : null;
 }
 
-export function parseAppopStateOutput(
+interface DetailedAppopState extends ParsedAppopState {
+  readonly uidMode: AppopMode | null;
+}
+
+function parseDetailedAppopStateOutput(
   stdout: string,
   op: string,
   packageName: string,
-): ParsedAppopState {
+): DetailedAppopState {
   const normalized = stdout.replaceAll("\r\n", "\n").trim();
   if (normalized.length === 0) {
     throw new PalmoError({
@@ -668,7 +678,8 @@ export function parseAppopStateOutput(
     });
   }
 
-  const escapedOp = escapeRegExp(op);
+  const canonicalOp = /^OP_.+/i.test(op) ? op.slice(3) : op;
+  const escapedOp = escapeRegExp(canonicalOp);
   const noOperationsRe = /^No operations\.?$/i;
   const packageOpRe = new RegExp(
     `^\\s*(?:OP_)?${escapedOp}\\s*:\\s*([A-Za-z]+)(?:\\s*[;,(]|\\s*$)`,
@@ -761,27 +772,58 @@ export function parseAppopStateOutput(
     });
   }
 
-  if (packageMode !== null) {
-    if (packageMode === "default") {
-      const effective =
-        uidMode !== null && uidMode !== "default" ? uidMode : (defaultMode ?? "default");
-      return { effectiveMode: effective, packageMode: "default" };
+  const isRunAnyBg = isRunAnyInBackgroundOp(op);
+
+  if (isRunAnyBg) {
+    if (uidMode !== null && uidMode !== "allow" && uidMode !== "default") {
+      // In AOSP AppOpsService, an explicit non-default UID mode takes precedence over package mode.
+      return {
+        effectiveMode: uidMode,
+        packageMode: packageMode ?? "default",
+        uidMode,
+      };
     }
-    return { effectiveMode: packageMode, packageMode };
-  }
-  if (uidMode !== null) {
-    // Only Uid mode is set; no package-level override exists ("default").
-    const effective = uidMode === "default" ? (defaultMode ?? "default") : uidMode;
-    return { effectiveMode: effective, packageMode: "default" };
-  }
-  if (hasNoOperations) {
-    return { effectiveMode: defaultMode ?? "default", packageMode: "default" };
+    if (packageMode !== null) {
+      if (packageMode === "default") {
+        // AOSP AppStateTrackerImpl treats persisted MODE_DEFAULT (3) != MODE_ALLOWED (0)
+        // as background-restricted, so an explicit "default" entry is NOT effectively "allow".
+        return { effectiveMode: "default", packageMode: "default", uidMode };
+      }
+      if (packageMode === "allow" && uidMode === "default") {
+        // Persisted UID MODE_DEFAULT (3) != MODE_ALLOWED (0) keeps the UID restricted even if package is allow.
+        return { effectiveMode: "default", packageMode: "allow", uidMode };
+      }
+      return { effectiveMode: packageMode, packageMode, uidMode };
+    }
+    if (uidMode !== null) {
+      return { effectiveMode: uidMode, packageMode: "default", uidMode };
+    }
+    if (hasNoOperations) {
+      return { effectiveMode: defaultMode ?? "allow", packageMode: "default", uidMode: null };
+    }
+  } else {
+    if (packageMode !== null) {
+      if (packageMode === "default") {
+        const effective =
+          uidMode !== null && uidMode !== "default" ? uidMode : (defaultMode ?? "default");
+        return { effectiveMode: effective, packageMode: "default", uidMode };
+      }
+      return { effectiveMode: packageMode, packageMode, uidMode };
+    }
+    if (uidMode !== null) {
+      // Only Uid mode is set; no package-level override exists ("default").
+      const effective = uidMode === "default" ? (defaultMode ?? "default") : uidMode;
+      return { effectiveMode: effective, packageMode: "default", uidMode };
+    }
+    if (hasNoOperations) {
+      return { effectiveMode: defaultMode ?? "default", packageMode: "default", uidMode: null };
+    }
   }
 
   if (lines.length === 1) {
     const bare = normalizeAppopModeToken(normalized);
     if (bare !== null) {
-      return { effectiveMode: bare, packageMode: bare };
+      return { effectiveMode: bare, packageMode: bare, uidMode: null };
     }
   }
 
@@ -790,6 +832,15 @@ export function parseAppopStateOutput(
     message: `Unable to parse appop mode for "${packageName}" "${op}": ${firstLine(normalized)}`,
     retryable: false,
   });
+}
+
+export function parseAppopStateOutput(
+  stdout: string,
+  op: string,
+  packageName: string,
+): ParsedAppopState {
+  const { effectiveMode, packageMode } = parseDetailedAppopStateOutput(stdout, op, packageName);
+  return { effectiveMode, packageMode };
 }
 
 export function parseAppopModeOutput(
@@ -1405,19 +1456,25 @@ async function inspectProfileAgainstDevice(
   }
 
   for (const rule of profile.appops) {
-    const getCmd = buildShellCommand(["cmd", "appops", "get", rule.packageName, rule.op]);
+    const commandOp = normalizeAppopCommandName(rule.op);
+    const getCmd = buildShellCommand(["cmd", "appops", "get", rule.packageName, commandOp]);
     const getRes = await transport.shell(serial, getCmd, shellOpts);
-    assertReadShellOk(getRes, `Reading appop "${rule.op}" for "${rule.packageName}"`);
-    const appopState = parseAppopStateOutput(getRes.stdout, rule.op, rule.packageName);
+    assertReadShellOk(getRes, `Reading appop "${commandOp}" for "${rule.packageName}"`);
+    const appopState = parseDetailedAppopStateOutput(getRes.stdout, commandOp, rule.packageName);
     const target = `${rule.packageName}:${rule.op}`;
 
-    // Setting mode "default" clears the package-level override; if already default, it is a no-op.
+    const isRunAnyBg = isRunAnyInBackgroundOp(rule.op);
+    const desiredMode = resolveSafeAppopSetMode(rule.op, rule.mode);
+
+    // Setting mode "default" clears the package-level override for normal appops;
+    // for RUN_ANY_IN_BACKGROUND, "default" maps to "allow" (MODE_ALLOWED) because
+    // AOSP AppStateTrackerImpl treats MODE_DEFAULT (3) != MODE_ALLOWED (0) as restricted.
     const alreadyCompliant =
-      rule.mode === "default"
+      desiredMode === "default"
         ? appopState.packageMode === "default"
-        : appopState.effectiveMode === rule.mode;
+        : appopState.effectiveMode === desiredMode;
     const reportedCurrent =
-      rule.mode === "default" ? appopState.packageMode : appopState.effectiveMode;
+      desiredMode === "default" ? appopState.packageMode : appopState.effectiveMode;
 
     if (alreadyCompliant) {
       skippedNoop.push({
@@ -1425,7 +1482,7 @@ async function inspectProfileAgainstDevice(
         target,
         reason: "already_set",
         current: reportedCurrent,
-        desired: rule.mode,
+        desired: desiredMode,
       });
       continue;
     }
@@ -1435,24 +1492,56 @@ async function inspectProfileAgainstDevice(
       "appops",
       "set",
       rule.packageName,
-      rule.op,
-      rule.mode,
+      commandOp,
+      desiredMode,
     ]);
+
+    const uidBlocksPackageSet =
+      isRunAnyBg &&
+      appopState.uidMode !== null &&
+      appopState.uidMode !== "allow" &&
+      !(appopState.uidMode === "default" && desiredMode !== "allow") &&
+      appopState.uidMode !== desiredMode;
+
+    if (uidBlocksPackageSet) {
+      const uidBlockedMessage = `AppOp ${target} has UID-level mode "${appopState.uidMode}" (expected "${desiredMode}"); package-level "cmd appops set" cannot override a UID-level ${commandOp} restriction.`;
+      if (options.enforcePolicy) {
+        throw new PalmoError({
+          code: "PROFILE_STEP_FAILED",
+          message: uidBlockedMessage,
+          retryable: false,
+        });
+      }
+      steps.push({
+        change: {
+          kind: "appop_set",
+          target,
+          current: reportedCurrent,
+          desired: desiredMode,
+          command,
+        },
+        historyEntry: null,
+        driftMessage: uidBlockedMessage,
+      });
+      continue;
+    }
+
+    const previousMode = resolveSafeAppopSetMode(rule.op, appopState.packageMode);
     steps.push({
       change: {
         kind: "appop_set",
         target,
         current: reportedCurrent,
-        desired: rule.mode,
+        desired: desiredMode,
         command,
       },
       historyEntry: {
         type: "appop_set",
         pkg: rule.packageName,
-        op: rule.op,
-        previousMode: appopState.packageMode,
+        op: commandOp,
+        previousMode,
       },
-      driftMessage: `AppOp ${target} is "${reportedCurrent}" (expected "${rule.mode}").`,
+      driftMessage: `AppOp ${target} is "${reportedCurrent}" (expected "${desiredMode}").`,
     });
   }
 

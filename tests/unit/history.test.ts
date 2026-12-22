@@ -1141,4 +1141,104 @@ describe("undoHistory", () => {
     ]);
     expect((await store.load(record.id)).undoneAt).toBe(result.undoneAt);
   });
+
+  it("reverts RUN_ANY_IN_BACKGROUND with previousMode 'default' using 'allow' (including case/prefix variants) while preserving other appops and non-default modes", async () => {
+    const store = new HistoryStore({ dataDir: createTempDataDir() });
+    const record: HistoryRecord = {
+      id: "undo_run_any_bg_default",
+      createdAt: "2026-12-22T14:00:00.000Z",
+      serial: "DEV-1",
+      source: "profile:legacy-history",
+      entries: [
+        {
+          type: "appop_set",
+          pkg: "com.example.app1",
+          op: "RUN_ANY_IN_BACKGROUND",
+          previousMode: "default",
+        },
+        {
+          type: "appop_set",
+          pkg: "com.example.app2",
+          op: "run_any_in_background",
+          previousMode: "default",
+        },
+        {
+          type: "appop_set",
+          pkg: "com.example.app3",
+          op: "OP_RUN_ANY_IN_BACKGROUND",
+          previousMode: "default",
+        },
+        {
+          type: "appop_set",
+          pkg: "com.example.app4",
+          op: "op_run_any_in_background",
+          previousMode: "default",
+        },
+        {
+          type: "appop_set",
+          pkg: "com.example.app5",
+          op: "android:run_any_in_background",
+          previousMode: "default",
+        },
+        {
+          type: "appop_set",
+          pkg: "com.example.app6",
+          op: "RUN_ANY_IN_BACKGROUND",
+          previousMode: "ignore",
+        },
+        {
+          type: "appop_set",
+          pkg: "com.example.app7",
+          op: "RUN_ANY_IN_BACKGROUND",
+          previousMode: "deny",
+        },
+        {
+          type: "appop_set",
+          pkg: "com.example.app8",
+          op: "RUN_ANY_IN_BACKGROUND",
+          previousMode: "foreground",
+        },
+        {
+          type: "appop_set",
+          pkg: "com.example.app9",
+          op: "WAKE_LOCK",
+          previousMode: "default",
+        },
+        {
+          type: "appop_set",
+          pkg: "com.example.app10",
+          op: "RUN_IN_BACKGROUND",
+          previousMode: "default",
+        },
+        {
+          type: "appop_set",
+          pkg: "com.example.app11",
+          op: "OP_RUN_IN_BACKGROUND",
+          previousMode: "default",
+        },
+      ],
+    };
+
+    await store.save(record);
+    const { transport, commands } = makeMockTransport();
+
+    const result = await undoHistory(transport, store, record.id);
+    expect(result.revertedCount).toBe(11);
+    expect(result.skippedCount).toBe(0);
+
+    // LIFO order; all RUN_ANY_IN_BACKGROUND variants canonicalize to RUN_ANY_IN_BACKGROUND
+    expect(commands).toEqual([
+      "'cmd' 'appops' 'set' 'com.example.app11' 'OP_RUN_IN_BACKGROUND' 'default'",
+      "'cmd' 'appops' 'set' 'com.example.app10' 'RUN_IN_BACKGROUND' 'default'",
+      "'cmd' 'appops' 'set' 'com.example.app9' 'WAKE_LOCK' 'default'",
+      "'cmd' 'appops' 'set' 'com.example.app8' 'RUN_ANY_IN_BACKGROUND' 'foreground'",
+      "'cmd' 'appops' 'set' 'com.example.app7' 'RUN_ANY_IN_BACKGROUND' 'deny'",
+      "'cmd' 'appops' 'set' 'com.example.app6' 'RUN_ANY_IN_BACKGROUND' 'ignore'",
+      "'cmd' 'appops' 'set' 'com.example.app5' 'RUN_ANY_IN_BACKGROUND' 'allow'",
+      "'cmd' 'appops' 'set' 'com.example.app4' 'RUN_ANY_IN_BACKGROUND' 'allow'",
+      "'cmd' 'appops' 'set' 'com.example.app3' 'RUN_ANY_IN_BACKGROUND' 'allow'",
+      "'cmd' 'appops' 'set' 'com.example.app2' 'RUN_ANY_IN_BACKGROUND' 'allow'",
+      "'cmd' 'appops' 'set' 'com.example.app1' 'RUN_ANY_IN_BACKGROUND' 'allow'",
+    ]);
+  });
 });

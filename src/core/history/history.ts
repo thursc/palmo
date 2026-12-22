@@ -432,6 +432,25 @@ export function generateHistoryId(prefix = "op"): string {
   return `${safePrefix}_${stamp}_${suffix}`;
 }
 
+const RUN_ANY_IN_BACKGROUND_ALIAS_RE = /^(?:OP_|ANDROID:)?RUN_ANY_IN_BACKGROUND$/i;
+
+/**
+ * AOSP AppStateTrackerImpl treats any persisted RUN_ANY_IN_BACKGROUND mode != MODE_ALLOWED (0),
+ * including MODE_DEFAULT (3), as background-restricted (blocking startForeground() across reboots).
+ * Setting "allow" (MODE_ALLOWED) safely restores unrestricted behavior instead of writing MODE_DEFAULT.
+ */
+export function isRunAnyInBackgroundOp(op: string): boolean {
+  return RUN_ANY_IN_BACKGROUND_ALIAS_RE.test(op);
+}
+
+export function normalizeAppopCommandName(op: string): string {
+  return isRunAnyInBackgroundOp(op) ? "RUN_ANY_IN_BACKGROUND" : op;
+}
+
+export function resolveSafeAppopSetMode(op: string, mode: AppopMode): AppopMode {
+  return mode === "default" && isRunAnyInBackgroundOp(op) ? "allow" : mode;
+}
+
 function toTypedEntry(parsed: z.infer<typeof HistoryEntrySchema>): HistoryEntry {
   if (parsed.type === "setting_put") {
     if (parsed.existed) {
@@ -836,11 +855,13 @@ function buildPlannedUndoStep(
           retryable: false,
         });
       }
+      const commandOp = normalizeAppopCommandName(entry.op);
+      const restoreMode = resolveSafeAppopSetMode(entry.op, entry.previousMode);
       return {
         kind: "shell",
         index,
         entry,
-        command: buildShellCommand(["cmd", "appops", "set", pkg, entry.op, entry.previousMode]),
+        command: buildShellCommand(["cmd", "appops", "set", pkg, commandOp, restoreMode]),
       };
     }
     case "standby_bucket": {
