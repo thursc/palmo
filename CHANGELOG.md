@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-22
+
+### Fixed
+- `palmo undo` and declarative profiles (`palmo apply` / `palmo verify`) now write `allow` (`MODE_ALLOWED`) instead of `default` (`MODE_DEFAULT`) when restoring or clearing `RUN_ANY_IN_BACKGROUND` (including legacy history records and `OP_`/`android:` aliases), preventing AOSP `AppStateTrackerImpl` from keeping packages permanently background-restricted across reboots (`Service.startForeground() not allowed due to bg restriction`).
+- Improved `RUN_ANY_IN_BACKGROUND` compliance checks in `profiles` to detect and heal persisted `MODE_DEFAULT` entries, deduplicate canonical op aliases, and fail closed when a UID-level restriction blocks package-level writes.
+
 ## [0.1.1] - 2026-12-21
 
 ### Added
@@ -32,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Android 16/17 compatibility for activity/window focus metadata parsing, Toybox `du` per-directory sizing, OEM `settings list` keys, `appops` `Default` mode, and benign `am start` warnings.
 - Automatic fallback to standard ADB when `scrcpy` startup fails under `--driver auto`.
 
-[Unreleased]: https://github.com/thursc/palmo/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/thursc/palmo/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/thursc/palmo/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/thursc/palmo/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/thursc/palmo/releases/tag/v0.1.0
