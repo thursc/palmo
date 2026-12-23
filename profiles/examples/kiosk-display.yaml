@@ -15,3 +15,5 @@ settings:
     screen_off_timeout: "1800000"
 appops: []
 standbyBuckets: []
+# To exempt the kiosk app from Doze, use batteryWhitelist: [com.example.kiosk]
+batteryWhitelist: []

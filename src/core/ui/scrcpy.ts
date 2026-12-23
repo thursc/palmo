@@ -336,6 +336,7 @@ export interface TangoScrcpySessionInit {
   readonly disconnected?: Promise<void>;
   readonly videoStream?: ScrcpyVideoStreamLike;
   readonly screenSize: ScrcpyScreenSize;
+  readonly transport?: AdbTransport;
   readonly closeClient: () => Promise<void>;
   readonly closeAdb?: () => Promise<void>;
   readonly ffmpegPath?: string;
@@ -1757,6 +1758,8 @@ export class TangoScrcpySession implements FastUiSession {
   readonly #retainIdleFrames: boolean;
 
   #open = true;
+  readonly #controlTransport?: AdbTransport;
+  readonly #naturalSize: ScrcpyScreenSize;
   #screenWidth: number;
   #screenHeight: number;
   #closePromise: Promise<void> | undefined;
@@ -1898,6 +1901,7 @@ export class TangoScrcpySession implements FastUiSession {
         disconnected: Promise<void>;
         videoStream?: ScrcpyVideoStreamLike;
         screenSize: ScrcpyScreenSize;
+        transport: AdbTransport;
         closeClient: () => Promise<void>;
         closeAdb: () => Promise<void>;
         ffmpegPath?: string;
@@ -1911,6 +1915,7 @@ export class TangoScrcpySession implements FastUiSession {
         output: activeClient.output as unknown as ScrcpyReadableLike<string>,
         exited: activeClient.exited,
         disconnected: activeAdb.disconnected,
+        transport: options.transport,
         screenSize,
         closeClient: () => activeClient.close(),
         closeAdb: () => activeAdb.close(),
@@ -1958,6 +1963,8 @@ export class TangoScrcpySession implements FastUiSession {
   private constructor(init: TangoScrcpySessionInit) {
     this.serial = init.serial;
     this.#controller = init.controller;
+    this.#naturalSize = init.screenSize;
+    if (!init.videoStream && init.transport) this.#controlTransport = init.transport;
     this.#closeClient = init.closeClient;
     if (init.closeAdb !== undefined) {
       this.#closeAdb = init.closeAdb;
@@ -2009,6 +2016,7 @@ export class TangoScrcpySession implements FastUiSession {
 
   async tap(x: number, y: number): Promise<void> {
     this.#assertOpen();
+    if (this.#controlTransport) await this.#refreshControlDisplay(this.#controlTransport);
     const { px, py, width, height } = this.#clampPoint(x, y);
 
     await this.#runControlOperation("tap", async () => {
@@ -2045,6 +2053,7 @@ export class TangoScrcpySession implements FastUiSession {
     durationMs = DEFAULT_SWIPE_DURATION_MS,
   ): Promise<void> {
     this.#assertOpen();
+    if (this.#controlTransport) await this.#refreshControlDisplay(this.#controlTransport);
     const effectiveDuration = Math.max(1, Math.round(durationMs));
     const steps = Math.max(
       MIN_SWIPE_STEPS,
@@ -2200,6 +2209,40 @@ export class TangoScrcpySession implements FastUiSession {
         retryable: true,
       });
     }
+  }
+
+  async #refreshControlDisplay(transport: AdbTransport): Promise<void> {
+    const res = await transport.shell(this.serial, ["dumpsys", "window", "displays"], {
+      timeoutMs: this.#defaultControlTimeoutMs,
+    });
+    this.#assertOpen();
+    if (res.truncated || (res.exitCode !== null && res.exitCode !== 0)) {
+      throw new PalmoError({
+        code: "SCRCPY_SESSION_ERROR",
+        message: "Failed to read current display dimensions via dumpsys window displays.",
+        retryable: true,
+      });
+    }
+    const sections = res.stdout.split(/^[ \t]*Display:/m);
+    const primary = sections.length === 1 ? res.stdout :
+      sections.slice(1).find(section => /^\s*mDisplayId=0\b/.test(section)) ?? "";
+    const current = /\bcur=(\d+)x(\d+)\b/.exec(primary);
+    if (current && Number(current[1]) > 0 && Number(current[2]) > 0) {
+      this.#updateScreenSize(Number(current[1]), Number(current[2]));
+      return;
+    }
+    const rotation = /\b(?:mCurrentRotation|curRotation|displayRotation|mRotation)\s*=\s*(?:ROTATION_)?(0|1|2|3|90|180|270)\b/.exec(primary);
+    if (!rotation) {
+      throw new PalmoError({
+        code: "SCRCPY_SESSION_ERROR",
+        message: "Unable to determine size or rotation of display 0.",
+        retryable: true,
+      });
+    }
+    // Always rotate the original wm size, never the previous gesture's dimensions.
+    const swap = [1, 3, 90, 270].includes(Number(rotation[1]));
+    const { width, height } = this.#naturalSize;
+    this.#updateScreenSize(swap ? height : width, swap ? width : height);
   }
 
   #updateScreenSize(width: number, height: number): void {

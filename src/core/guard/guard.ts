@@ -1347,12 +1347,8 @@ function isAllowedLowIndentMattrsContinuation(
     return false;
   }
 
-  const trimmed = line.trim();
-  if (trimmed.length === 0 || !/\}{1,2}$/.test(trimmed)) {
-    return false;
-  }
-
-  const body = trimmed.replace(/\}{1,2}$/, "").trim();
+  // One UI 9 can put the closing brace on a later line after more flags.
+  const body = line.trim().replace(/\}{1,2}$/, "").trim();
   if (body.length === 0) {
     return false;
   }

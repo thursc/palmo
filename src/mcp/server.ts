@@ -1059,7 +1059,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   registerPalmoTool({
     name: "profile_apply",
     description:
-      'Preview ("dry-run", default), apply idempotently with undo history ("apply"), or check compliance ("verify") for a declarative YAML device profile.',
+      'Preview ("dry-run", default), apply idempotently with undo history ("apply"), or check compliance ("verify") for a declarative YAML device profile. Configure guardMode in YAML only, never as a profile_apply argument. YAML supports appops, standbyBuckets and batteryWhitelist (Doze exemptions).',
     schema: ProfileApplyInputSchema,
     annotations: {
       readOnlyHint: false,

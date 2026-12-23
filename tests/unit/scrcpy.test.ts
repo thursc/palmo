@@ -1093,6 +1093,44 @@ describe("ScrcpySessionManager lifecycle (reuse, reconnect, video upgrade, close
     });
   });
 
+  it("refreshes control-only touch dimensions across warm rotations on display 0", async () => {
+    const injectTouch = vi.fn(async () => undefined);
+    const { transport } = makeMockTransport();
+    let display = "";
+    vi.mocked(transport.shell).mockImplementation(async () => ({
+      stdout: "Display: mDisplayId=1 cur=800x600\nDisplay: mDisplayId=0\n  " + display,
+      stderr: display.includes("cur=1920x1200") ? "Warning: optional diagnostics unavailable" : "",
+      exitCode: 0, truncated: false,
+    }));
+    const session = TangoScrcpySession.fromClient({
+      serial: "FAST-001", transport, screenSize: { width: 1200, height: 1920 },
+      controller: { injectTouch } as unknown as ScrcpyControlMessageWriter,
+      exited: new Promise<void>(() => {}), closeClient: async () => undefined,
+      sleep: async () => undefined,
+    });
+    for (const rotation of [1, 2, 3, 0]) {
+      display = `mCurrentRotation=ROTATION_${rotation * 90}`;
+      const landscape = rotation % 2 === 1;
+      const x = landscape ? 1600 : 900;
+      await session.tap(x, 900);
+      expect(injectTouch).toHaveBeenLastCalledWith(expect.objectContaining({
+        pointerX: x, pointerY: 900, videoWidth: landscape ? 1920 : 1200,
+        videoHeight: landscape ? 1200 : 1920,
+      }));
+    }
+    display = "init=1920x1200 cur=1920x1200 mCurrentRotation=ROTATION_0";
+    await session.swipe(200, 100, 1600, 900, 10);
+    expect(injectTouch).toHaveBeenLastCalledWith(expect.objectContaining({
+      pointerX: 1600, pointerY: 900, videoWidth: 1920, videoHeight: 1200,
+    }));
+    expect(transport.shell).toHaveBeenCalledTimes(5);
+    display = "init=1200x1920";
+    injectTouch.mockClear();
+    await expect(session.tap(100, 200)).rejects.toMatchObject({ code: "SCRCPY_SESSION_ERROR" });
+    expect(injectTouch).not.toHaveBeenCalled();
+    await session.close();
+  });
+
   it("opens dedicated ADB sessions via TangoAdbTransport.openAdbSession without touching shell cache", async () => {
     const closeSessionSpy = vi.fn(async () => undefined);
     const fakeSession: AdbSessionLike = {

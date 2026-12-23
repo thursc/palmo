@@ -86,6 +86,7 @@ export interface DeviceProfile {
   readonly settings: ProfileSettings;
   readonly appops: readonly ProfileAppopRule[];
   readonly standbyBuckets: readonly ProfileStandbyBucketRule[];
+  readonly batteryWhitelist: readonly string[];
 }
 
 export interface DeviceProfileInput {
@@ -104,6 +105,7 @@ export interface DeviceProfileInput {
   };
   readonly appops?: readonly ProfileAppopRule[];
   readonly standbyBuckets?: readonly ProfileStandbyBucketRule[];
+  readonly batteryWhitelist?: readonly string[];
 }
 
 export type ProfileChangeKind =
@@ -111,7 +113,8 @@ export type ProfileChangeKind =
   | "package_uninstall_system"
   | "setting_put"
   | "appop_set"
-  | "standby_bucket";
+  | "standby_bucket"
+  | "battery_whitelist";
 
 export interface ProfilePlannedChange {
   readonly kind: ProfileChangeKind;
@@ -296,6 +299,7 @@ export const ProfileSchema = z
     settings: ProfileSettingsSchema.optional(),
     appops: z.array(ProfileAppopRuleSchema).optional(),
     standbyBuckets: z.array(ProfileStandbyBucketRuleSchema).optional(),
+    batteryWhitelist: z.array(PackageNameSchema).optional(),
   })
   .strict()
   .superRefine((data, ctx) => {
@@ -315,6 +319,16 @@ export const ProfileSchema = z
         }
       }
     }
+
+    data.batteryWhitelist?.forEach((pkg, i) => {
+      if (uninstallSet.has(pkg)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["batteryWhitelist", i],
+          message: `Package "${pkg}" cannot appear in both packages.uninstallSystem and batteryWhitelist.`,
+        });
+      }
+    });
 
     const seenAppops = new Map<string, ProfileAppopMode>();
     const appops = data.appops ?? [];
@@ -524,6 +538,7 @@ export function parseProfile(raw: unknown, sourceLabel = "profile"): DeviceProfi
     settings: ProfileSettings;
     appops: readonly ProfileAppopRule[];
     standbyBuckets: readonly ProfileStandbyBucketRule[];
+    batteryWhitelist: readonly string[];
   } = {
     name: parsed.data.name,
     guardMode: parsed.data.guardMode,
@@ -538,6 +553,7 @@ export function parseProfile(raw: unknown, sourceLabel = "profile"): DeviceProfi
     },
     appops: dedupeAppops(parsed.data.appops),
     standbyBuckets: dedupeStandbyBuckets(parsed.data.standbyBuckets),
+    batteryWhitelist: dedupeStrings(parsed.data.batteryWhitelist),
   };
 
   if (parsed.data.description !== undefined) {
@@ -1585,6 +1601,40 @@ async function inspectProfileAgainstDevice(
     });
   }
 
+  if (profile.batteryWhitelist.length > 0) {
+    const args = ["dumpsys", "deviceidle", "whitelist"];
+    const res = await transport.shell(serial, buildShellCommand(args), shellOpts);
+    assertReadShellOk(res, "Reading Doze whitelist");
+    const whitelisted = new Set<string>();
+    for (const line of res.stdout.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const pkg = /^(?:system-excidle|system|user),([^,\s]+),\d+$/.exec(line.trim())?.[1];
+      if (!pkg) {
+        throw new PalmoError({
+          code: "ADB_COMMAND_FAILED",
+          message: "Unexpected output from dumpsys deviceidle whitelist.",
+          retryable: false,
+        });
+      }
+      whitelisted.add(pkg);
+    }
+    for (const pkg of profile.batteryWhitelist) {
+      const kind = "battery_whitelist";
+      if (whitelisted.has(pkg)) {
+        skippedNoop.push({ kind, target: pkg, reason: "already_set", current: "true", desired: "true" });
+        continue;
+      }
+      steps.push({
+        change: {
+          kind, target: pkg, current: "false", desired: "true",
+          command: buildShellCommand([...args, `+${pkg}`]),
+        },
+        historyEntry: { type: kind, pkg, previousWhitelisted: false },
+        driftMessage: `Package "${pkg}" is missing from the Doze whitelist.`,
+      });
+    }
+  }
+
   return { oem, uadCatalog, steps, skippedNoop };
 }
 
@@ -1635,6 +1685,10 @@ function getMutationFailureDetail(
       }
       return null;
     }
+    case "battery_whitelist":
+      if (trimmedStdout === `Added: ${step.change.target}`) return null;
+      return firstLine(trimmedStdout) ||
+        `deviceidle did not confirm adding "${step.change.target}" to the whitelist.`;
     case "setting_put":
     case "appop_set":
     case "standby_bucket": {

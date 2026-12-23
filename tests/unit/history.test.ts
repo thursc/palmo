@@ -336,6 +336,28 @@ describe("undoHistory", () => {
     });
   });
 
+  it.each([true, false])("handles empty Doze undo output with previousWhitelisted=%s", async (previousWhitelisted) => {
+    const store = new HistoryStore({ dataDir: createTempDataDir() });
+    const { transport, commands } = makeMockTransport();
+    await store.save({
+      id: "doze", serial: "DEV-1", source: "profile",
+      createdAt: "2026-12-18T11:00:00.000Z",
+      entries: [{ type: "battery_whitelist", pkg: "com.example.app", previousWhitelisted }],
+    });
+    const undo = undoHistory(transport, store, "doze");
+    if (previousWhitelisted) {
+      await expect(undo).rejects.toMatchObject({
+        code: "UNDO_STEP_FAILED",
+        message: expect.stringContaining("did not confirm adding"),
+      });
+    } else {
+      await expect(undo).resolves.toMatchObject({ revertedCount: 1 });
+    }
+    expect(commands).toEqual([
+      `'dumpsys' 'deviceidle' 'whitelist' '${previousWhitelisted ? "+" : "-"}com.example.app'`,
+    ]);
+  });
+
   it("rejects DEVICE_MISMATCH when explicit or connected serial diverges from record.serial", async () => {
     const store = new HistoryStore({ dataDir: createTempDataDir() });
     await store.save({

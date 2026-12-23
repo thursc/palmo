@@ -39,6 +39,7 @@ common:
 
 oems:
   samsung:
+    - com.samsung.android.fmm
     - com.samsung.android.lool
     - com.samsung.android.honeyboard
     - com.sec.android.app.launcher

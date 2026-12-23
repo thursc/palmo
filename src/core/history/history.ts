@@ -86,6 +86,12 @@ export interface AppopSetHistoryEntry {
   readonly previousMode: AppopMode;
 }
 
+export interface BatteryWhitelistHistoryEntry {
+  readonly type: "battery_whitelist";
+  readonly pkg: string;
+  readonly previousWhitelisted: boolean;
+}
+
 export interface StandbyBucketHistoryEntry {
   readonly type: "standby_bucket";
   readonly pkg: string;
@@ -113,6 +119,7 @@ export type HistoryEntry =
   | SettingPutHistoryEntry
   | AppopSetHistoryEntry
   | StandbyBucketHistoryEntry
+  | BatteryWhitelistHistoryEntry
   | StorageTrashHistoryEntry
   | StorageMoveHistoryEntry;
 
@@ -328,6 +335,11 @@ export const HistoryEntrySchema = z.discriminatedUnion("type", [
   SettingPutEntrySchema,
   AppopSetEntrySchema,
   StandbyBucketEntrySchema,
+  z.object({
+    type: z.literal("battery_whitelist"),
+    pkg: PackageNameSchema,
+    previousWhitelisted: z.boolean(),
+  }).strict(),
   StorageTrashEntrySchema,
   StorageMoveEntrySchema,
 ]);
@@ -864,6 +876,16 @@ function buildPlannedUndoStep(
         command: buildShellCommand(["cmd", "appops", "set", pkg, commandOp, restoreMode]),
       };
     }
+    case "battery_whitelist": {
+      const pkg = validatePackageName(entry.pkg);
+      const arg = entry.previousWhitelisted ? `+${pkg}` : `-${pkg}`;
+      return {
+        kind: "shell",
+        index,
+        entry,
+        command: buildShellCommand(["dumpsys", "deviceidle", "whitelist", arg]),
+      };
+    }
     case "standby_bucket": {
       const pkg = validatePackageName(entry.pkg);
       return {
@@ -1016,6 +1038,14 @@ function getAndroidCommandFailureDetail(
     if (ANDROID_FAILURE_LINE_RE.test(trimmedStdout) || ANDROID_EXCEPTION_TOKEN_RE.test(trimmedStdout)) {
       return trimmedStdout.split(/\r?\n/, 1)[0]?.trim() ?? trimmedStdout;
     }
+  }
+
+  if (entry.type === "battery_whitelist") {
+    if (entry.previousWhitelisted) {
+      if (trimmedStdout === `Added: ${entry.pkg}`) return null;
+      return trimmedStdout || `deviceidle did not confirm adding "${entry.pkg}" to the whitelist.`;
+    }
+    return !trimmedStdout || trimmedStdout === `Removed: ${entry.pkg}` ? null : trimmedStdout;
   }
 
   // pm unsuspend can exit 0 while still reporting `new suspended state: true`;

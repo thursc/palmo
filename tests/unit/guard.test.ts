@@ -286,6 +286,8 @@ describe("policy loading and anti-bootloop protection", () => {
       PalmoError,
     );
 
+    expect(isProtectedPackage("com.samsung.android.fmm", "samsung")).toBe(true);
+
     // Xiaomi critical packages
     for (const pkg of [
       "com.miui.securitycenter",
@@ -304,6 +306,64 @@ describe("policy loading and anti-bootloop protection", () => {
     expect(isProtectedPackage("com.miui.securitycenter", "samsung")).toBe(false);
     expect(isProtectedPackage("com.example.bloatware", "samsung")).toBe(false);
   });
+
+  it.each([
+    ["  Window #4 Window{def u0 com.example.notes/.MainActivity}:\n    mAttrs={fl=0x1}\n    isVisible=true", "DUMP_PARSE_FAILED"],
+    ["  mCurrentFocus=Window{def u0 com.example.notes/.MainActivity}", "DUMP_PARSE_FAILED"],
+    ["  Display: mDisplayId=0", "DUMP_PARSE_FAILED"],
+    ["  Window #4 Window{def u0 com.example.notes/.Secret}:\n    mAttrs={fl=0x2000}\n    isVisible=true", "FLAG_SECURE_ACTIVE"],
+  ])("blocks unclosed One UI 9 attributes before %s", async (boundary, reason) => {
+    const dump = `WINDOW MANAGER WINDOWS
+  Window #3 Window{abc u0 com.example.notes/.CocktailBarService}:
+    mAttrs={(0,317)(0x0) ty=2226
+      fl=81840108
+ dimAmount=0.0 dimDuration=0 naviIconColor=0
+    isVisible=false
+${boundary}`;
+    const { transport } = makeMockTransport((cmd) => ({
+      stdout: cmd.includes("activities") ? SAFE_ACTIVITIES_DUMP : dump,
+      stderr: "", exitCode: 0, truncated: false,
+    }));
+    await expect(checkUiAccess(transport, "DEV-1", { mode: "strict" }))
+      .resolves.toMatchObject({ allowed: false, reason });
+  });
+
+  it.each([[false, false], [true, false], [true, true]] as const)(
+    "reads One UI 9 LayoutParams across dimAmount (visible=%s, secure=%s)",
+    async (visible, secure) => {
+      const dump = `WINDOW MANAGER WINDOWS
+  Window #3 Window{abc u0 com.example.notes/.CocktailBarService}:
+    mDisplayId=0
+    mAttrs={(0,317)(0x0) gr=TOP RIGHT CENTER sim={adjust=nothing forwardNavigation} ty=2226 fmt=TRANSPARENT
+      ${secure ? "" : "fl=81840108"}
+      pfl=10000070
+      apr=10
+      bhv=1
+      frameRateBoostOnTouch=true
+      dvrrWindowFrameRateHint=true
+ dimAmount=0.0 dimDuration=0 naviIconColor=0
+      ${secure ? "fl=FLAG_SECURE" : ""}
+      sfl=20000}
+    mViewVisibility=${visible ? "0x0" : "0x8"} mHaveFrame=true
+    mHasSurface=${visible}
+    isOnScreen=${visible}
+    isVisible=${visible}
+  Window #4 Window{def u0 com.example.notes/.MainActivity}:
+    mAttrs={(0,0)(fillxfill) fl=81810100}
+    mViewVisibility=0x0 isOnScreen=true isVisible=true
+  mCurrentFocus=Window{def u0 com.example.notes/.MainActivity}`;
+      expect(parseWindowsDump(dump).windows[0]).toMatchObject({
+        visible, hasVisibilityAttrs: true, hasInspectableAttrs: true, hasFlagSecure: secure,
+      });
+      const { transport } = makeMockTransport((cmd) => ({
+        stdout: cmd.includes("activities") ? SAFE_ACTIVITIES_DUMP : dump,
+        stderr: "", exitCode: 0, truncated: false,
+      }));
+      const result = await checkUiAccess(transport, "DEV-1", { mode: "strict" });
+      expect(result.allowed).toBe(!secure);
+      if (secure) expect(result.reason).toBe("FLAG_SECURE_ACTIVE");
+    },
+  );
 
   it("throws POLICY_BLOCKED in assertMutablePackage for protected packages and INVALID_PACKAGE_NAME for malformed names", () => {
     expect(() => assertMutablePackage("android")).toThrowError(PalmoError);

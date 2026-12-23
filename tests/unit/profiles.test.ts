@@ -420,6 +420,83 @@ function makeStatefulMockDevice(options: {
   return { state, transport, commands, writeCommands, enqueueSpy };
 }
 
+describe("Doze batteryWhitelist", () => {
+  it("requires confirmation for a Doze grant even on exit 0", async () => {
+    const store = new HistoryStore({ dataDir: createTempDir() });
+    const { transport, commands } = makeStatefulMockDevice({});
+    await expect(applyProfile(transport, {
+      name: "doze", batteryWhitelist: ["com.example.app"],
+    }, store, { dryRun: false })).rejects.toMatchObject({
+      code: "PROFILE_STEP_FAILED",
+      message: expect.stringContaining("did not confirm adding"),
+    });
+    expect(commands.at(-1)).toContain("'+com.example.app'");
+  });
+
+  it("validates package names and uninstall conflicts", () => {
+    expect(() => parseProfile({ name: "bad", batteryWhitelist: ["bad;cmd"] })).toThrow();
+    expect(() => parseProfile({ name: "bad", batteryWhitelist: ["com.example.a"],
+      packages: { uninstallSystem: ["com.example.a"] } })).toThrow(/uninstallSystem/);
+  });
+
+  it("reads once, skips all existing scopes and undoes only new grants", async () => {
+    const store = new HistoryStore({ dataDir: createTempDir() });
+    const { transport } = makeStatefulMockDevice({});
+    const rows = ["system-excidle,com.example.a,1", "system,com.example.b,2", "user,com.example.c,3"];
+    const calls: string[][] = [];
+    vi.mocked(transport.shell).mockImplementation(async (_, command) => {
+      const args = typeof command === "string" ? parsePosixArgv(command) : [...command];
+      calls.push(args);
+      let stdout = rows.join("\n");
+      if (args[3] === "+com.example.d") {
+        rows.push("user,com.example.d,4");
+        stdout = "Added: com.example.d";
+      } else if (args[3] === "-com.example.d") {
+        rows.pop();
+        stdout = "Removed: com.example.d";
+      }
+      return { stdout, stderr: "", exitCode: 0, truncated: false };
+    });
+    const profile = parseProfile({ name: "doze", batteryWhitelist:
+      ["com.example.a", "com.example.b", "com.example.c", "com.example.d", "com.example.d"] });
+    expect(profile.batteryWhitelist).toHaveLength(4);
+    const cmd = ["dumpsys", "deviceidle", "whitelist"];
+    const preview = await applyProfile(transport, profile, store, { dryRun: true });
+    expect(calls).toEqual([cmd]);
+    expect(preview.skippedNoop.map(s => s.reason)).toEqual(Array(3).fill("already_set"));
+    expect(preview.planned).toMatchObject([{ kind: "battery_whitelist", target: "com.example.d" }]);
+    const applied = await applyProfile(transport, profile, store, { dryRun: false });
+    expect(calls.at(-1)).toEqual([...cmd, "+com.example.d"]);
+    expect((await verifyProfile(transport, profile)).compliant).toBe(true);
+    const record = await store.load(applied.historyId!);
+    expect(record.entries).toEqual([
+      { type: "battery_whitelist", pkg: "com.example.d", previousWhitelisted: false },
+    ]);
+    expect((await undoHistory(transport, store, applied.historyId!)).revertedCount).toBe(1);
+    expect(calls.at(-1)).toEqual([...cmd, "-com.example.d"]);
+    expect((await verifyProfile(transport, profile)).driftCount).toBe(1);
+
+    await store.save({
+      ...record, id: "restore_doze",
+      entries: [{ type: "battery_whitelist", pkg: "com.example.d", previousWhitelisted: true }],
+    });
+    await undoHistory(transport, store, "restore_doze");
+    expect(calls.at(-1)).toEqual([...cmd, "+com.example.d"]);
+  });
+
+  it("rejects unreadable Doze state before attempting a grant", async () => {
+    const store = new HistoryStore({ dataDir: createTempDir() });
+    const { transport } = makeStatefulMockDevice({});
+    vi.mocked(transport.shell).mockResolvedValue({
+      stdout: "Permission denied", stderr: "", exitCode: 0, truncated: false,
+    });
+    await expect(applyProfile(transport, {
+      name: "doze", batteryWhitelist: ["com.example.d"],
+    }, store, { dryRun: false })).rejects.toMatchObject({ code: "ADB_COMMAND_FAILED" });
+    expect(transport.shell).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("Example profiles in profiles/examples/", () => {
   it("loads and validates all 3 generic example YAML profiles", async () => {
     const kiosk = await loadProfile(path.join(EXAMPLES_DIR, "kiosk-display.yaml"));
