@@ -1,6 +1,6 @@
 {
   "name": "@thursc/palmo",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Local, free, model- and harness-agnostic Android control, diagnostics, and optimization CLI & MCP server.",
   "license": "MIT",
   "author": "thursc",

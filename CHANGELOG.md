@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-22
+
+### Added
+- Declarative, reversible `batteryWhitelist` (Android Doze exemption) in YAML device profiles (`palmo apply`, `palmo verify`, and `palmo undo`), verifying `dumpsys deviceidle whitelist` entries, requiring explicit `Added: <pkg>` confirmation on grant, and reverting cleanly via `-<pkg>`.
+- Added `com.samsung.android.fmm` (Samsung Find My Mobile) to `policies/oem-protected.yaml` under `oems.samsung`.
+
+### Fixed
+- Strict UI guard (`src/core/guard/guard.ts`) now handles Samsung One UI 9.0 / Android 17 `dumpsys window windows` continuation lines with 1-space indentation inside `mAttrs={...}` (e.g., `dimAmount=0.0 ...`) without prematurely truncating window blocks, eliminating `DUMP_PARSE_FAILED` false positives while preserving fail-closed `FLAG_SECURE` enforcement.
+- Control-only `scrcpy` sessions (`src/core/ui/scrcpy.ts`) now refresh rotated display dimensions (`cur=WxH` from `dumpsys window displays`, falling back to `wm size` + display rotation `1`/`3`, ignoring benign `stderr`) before `tap`/`swipe`, fixing landscape coordinate clamping on rotated tablets and phones.
+
+### Changed
+- Clarified in the `profile_apply` MCP tool description, `skills/palmo/SKILL.md`, `docs/architecture.md`, and READMEs that `guardMode` is configured inside the YAML profile (not as an MCP argument) and documented `batteryWhitelist`.
+
 ## [0.1.2] - 2026-12-22
 
 ### Fixed
@@ -38,7 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Android 16/17 compatibility for activity/window focus metadata parsing, Toybox `du` per-directory sizing, OEM `settings list` keys, `appops` `Default` mode, and benign `am start` warnings.
 - Automatic fallback to standard ADB when `scrcpy` startup fails under `--driver auto`.
 
-[Unreleased]: https://github.com/thursc/palmo/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/thursc/palmo/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/thursc/palmo/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/thursc/palmo/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/thursc/palmo/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/thursc/palmo/releases/tag/v0.1.0
