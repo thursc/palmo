@@ -1,3 +1,4 @@
+import { withGuardDumps } from "../helpers/guard-mock.js";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -5,7 +6,7 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { TangoAdbTransport, type AdbSessionLike, type AdbTransport, type ShellExecResult } from "../../src/core/adb/transport.js";
+import { TangoAdbTransport, type AdbSessionLike, type AdbTransport } from "../../src/core/adb/transport.js";
 import { resolveUiDaemonCachePath } from "../../src/core/paths.js";
 import { PalmoError } from "../../src/core/types.js";
 import {
@@ -171,8 +172,7 @@ function makeMockTransport(options: {
   readonly transport: AdbTransport;
   readonly shellSpy: ReturnType<typeof vi.fn>;
 } {
-  const shellSpy = vi.fn(async (_serial: string, cmd: string | readonly string[]): Promise<ShellExecResult> => {
-    const command = Array.isArray(cmd) ? cmd.join(" ") : cmd;
+  const shellSpy = vi.fn(withGuardDumps(async (command) => {
     if (command.includes("dumpsys") && command.includes("activity")) {
       const out =
         typeof options.activities === "function"
@@ -197,7 +197,7 @@ function makeMockTransport(options: {
       return { stdout: "", stderr: "", exitCode: 0, truncated: false };
     }
     return { stdout: "", stderr: "", exitCode: 0, truncated: false };
-  });
+  }));
 
   const transport: AdbTransport = {
     listDevices: vi.fn(async () => [{ serial: "MOCK-001", state: "device" as const }]),
@@ -926,8 +926,7 @@ describe("UiDaemon wait_settle & captureSettledUiSnapshot (Phase 3)", () => {
     const { dexPath } = createMockDexFile(dir);
     const transport: AdbTransport = {
       listDevices: vi.fn(async () => [{ serial: "MOCK-001", state: "device" }]),
-      shell: vi.fn(async (_serial, cmd) => {
-        const text = Array.isArray(cmd) ? cmd.join(" ") : cmd;
+      shell: vi.fn(withGuardDumps(async (text) => {
         if (text.includes("dumpsys activity activities")) {
           return { stdout: SAFE_ACTIVITIES, stderr: "", exitCode: 0, truncated: false };
         }
@@ -935,7 +934,7 @@ describe("UiDaemon wait_settle & captureSettledUiSnapshot (Phase 3)", () => {
           return { stdout: SAFE_WINDOWS, stderr: "", exitCode: 0, truncated: false };
         }
         return { stdout: "", stderr: "", exitCode: 0, truncated: false };
-      }),
+      })),
       getDeviceProps: vi.fn(async () => ({})),
       enqueue: vi.fn(async (_serial, task) => task()),
     };
@@ -1102,8 +1101,7 @@ describe("UiDaemon wait_settle & captureSettledUiSnapshot (Phase 3)", () => {
     let activityChecks = 0;
     const transport: AdbTransport = {
       listDevices: vi.fn(async () => [{ serial: "MOCK-001", state: "device" }]),
-      shell: vi.fn(async (_serial, cmd) => {
-        const text = Array.isArray(cmd) ? cmd.join(" ") : cmd;
+      shell: vi.fn(withGuardDumps(async (text) => {
         if (text.includes("dumpsys activity activities")) {
           activityChecks += 1;
           // 1st call (pre-flight) safe, 2nd call (post-flight) sensitive app opened!
@@ -1118,7 +1116,7 @@ describe("UiDaemon wait_settle & captureSettledUiSnapshot (Phase 3)", () => {
           return { stdout: SAFE_WINDOWS, stderr: "", exitCode: 0, truncated: false };
         }
         return { stdout: "", stderr: "", exitCode: 0, truncated: false };
-      }),
+      })),
       getDeviceProps: vi.fn(async () => ({})),
       enqueue: vi.fn(async (_serial, task) => task()),
     };

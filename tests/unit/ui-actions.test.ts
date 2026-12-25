@@ -1,3 +1,4 @@
+import { mockGuardShell } from "../helpers/guard-mock.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -212,7 +213,7 @@ function makeNonReentrantTransport(
 } {
   const shellSpy = vi.fn(async (_serial: string, command: string | readonly string[]) => {
     const cmd = Array.isArray(command) ? command.join(" ") : command;
-    return await handler(cmd);
+    return mockGuardShell(cmd, handler);
   });
 
   // Deliberately non-reentrant lock: throws immediately if code nests transport.enqueue().

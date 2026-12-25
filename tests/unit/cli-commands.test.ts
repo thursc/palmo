@@ -1,3 +1,4 @@
+import { withGuardDumps } from "../helpers/guard-mock.js";
 import { createHash } from "node:crypto";
 import {
   constants as fsConstants,
@@ -1154,8 +1155,7 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
     const transport: AdbTransport = {
       listDevices: vi.fn(async () => [{ serial: "UI-001", state: "device" as const }]),
       getDeviceProps: vi.fn(async () => ({})),
-      shell: vi.fn(async (_serial, command) => {
-        const cmd = Array.isArray(command) ? command.join(" ") : command;
+      shell: vi.fn(withGuardDumps(async (cmd) => {
         if (cmd.includes("dumpsys activity activities")) {
           return { stdout: SAFE_ACTIVITIES, stderr: "", exitCode: 0, truncated: false };
         }
@@ -1169,7 +1169,7 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
           inputCmds.push(cmd);
         }
         return { stdout: "", stderr: "", exitCode: 0, truncated: false };
-      }),
+      })),
       shellBinary: vi.fn(async () => ({
         stdout: pngBytes,
         stderr: "",
@@ -1443,8 +1443,7 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
     const transport: AdbTransport = {
       listDevices: vi.fn(async () => [{ serial: "UI-001", state: "device" as const }]),
       getDeviceProps: vi.fn(async () => ({})),
-      shell: vi.fn(async (_serial, command) => {
-        const cmd = Array.isArray(command) ? command.join(" ") : command;
+      shell: vi.fn(withGuardDumps(async (cmd) => {
         if (cmd.includes("dumpsys activity activities")) {
           return { stdout: SAFE_ACTIVITIES, stderr: "", exitCode: 0, truncated: false };
         }
@@ -1458,7 +1457,7 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
           inputCmds.push(cmd);
         }
         return { stdout: "", stderr: "", exitCode: 0, truncated: false };
-      }),
+      })),
       enqueue: vi.fn(async (_serial, task) => task()),
       close: vi.fn(async () => undefined),
     };
@@ -2025,8 +2024,7 @@ describe("CLI --driver flag for act and screenshot (scrcpy fast-path & cleanup)"
     const transport: AdbTransport = {
       listDevices: vi.fn(async () => [{ serial: "FAST-CLI", state: "device" as const }]),
       getDeviceProps: vi.fn(async () => ({})),
-      shell: vi.fn(async (_serial, command) => {
-        const cmd = Array.isArray(command) ? command.join(" ") : command;
+      shell: vi.fn(withGuardDumps(async (cmd) => {
         if (cmd.includes("dumpsys activity activities")) {
           return {
             stdout:
@@ -2046,7 +2044,7 @@ describe("CLI --driver flag for act and screenshot (scrcpy fast-path & cleanup)"
           };
         }
         return { stdout: "", stderr: "", exitCode: 0, truncated: false };
-      }),
+      })),
       enqueue: vi.fn(async (_serial, task) => task()),
       close: transportCloseSpy,
     };

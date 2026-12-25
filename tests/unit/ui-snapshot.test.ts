@@ -1,3 +1,4 @@
+import { mockGuardShell } from "../helpers/guard-mock.js";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -26,6 +27,7 @@ import {
 import {
   UiSnapshotCache,
   captureUiSnapshot,
+  captureSettledUiSnapshotInQueue,
   computeUiStateHash,
   decodeXmlEntities,
   formatCompactUiSnapshot,
@@ -170,7 +172,7 @@ function makeUiMockTransport(options: {
 } {
   const shellSpy = vi.fn(async (_serial: string, command: string | readonly string[]) => {
     const cmd = Array.isArray(command) ? command.join(" ") : command;
-    return await options.shellHandler(cmd);
+    return mockGuardShell(cmd, options.shellHandler);
   });
 
   const shellBinarySpy = vi.fn(async (_serial: string, command: string | readonly string[]) => {
@@ -336,10 +338,8 @@ describe("XML parsing, pruning, entities, bounds, and stateHash", () => {
 
 describe("captureUiSnapshot (strict/open, lockUiByDefault, cleanup, TOCTOU)", () => {
   it("runs pre-flight guard -> uiautomator dump -> cat -> post-flight guard and always cleans up temp XML", async () => {
-    const commands: string[] = [];
-    const { transport, enqueueSpy } = makeUiMockTransport({
+    const { transport, enqueueSpy, shellSpy } = makeUiMockTransport({
       shellHandler: (cmd) => {
-        commands.push(cmd);
         if (cmd.includes("dumpsys activity activities")) {
           return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
         }
@@ -370,15 +370,15 @@ describe("captureUiSnapshot (strict/open, lockUiByDefault, cleanup, TOCTOU)", ()
     expect(snap.elementCount).toBe(4);
     expect(snap.stateHash).toMatch(/^[0-9a-f]{16}$/);
 
-    // Order: pre-flight (2 dumpsys) -> uiautomator dump -> cat -> post-flight (2 dumpsys) -> rm -f
-    expect(commands).toHaveLength(7);
-    expect(commands[0]).toContain("dumpsys activity activities");
-    expect(commands[1]).toContain("dumpsys window windows");
-    expect(commands[2]).toContain("'uiautomator' 'dump'");
-    expect(commands[3]).toContain("'cat'");
-    expect(commands[4]).toContain("dumpsys activity activities");
-    expect(commands[5]).toContain("dumpsys window windows");
-    expect(commands[6]).toContain("'rm' '-f'");
+    const commands = shellSpy.mock.calls.map(([, command]) => String(command));
+    expect(commands).toHaveLength(5);
+    for (const index of [0, 3]) {
+      expect(commands[index]).toContain("dumpsys activity activities");
+      expect(commands[index]).toContain("dumpsys window windows");
+    }
+    expect(commands[1]).toContain("'uiautomator' 'dump'");
+    expect(commands[2]).toContain("'cat'");
+    expect(commands[4]).toContain("'rm' '-f'");
   });
 
   it("blocks on post-flight TOCTOU when a sensitive app opens mid-dump, discards XML, and cleans up remote file", async () => {
@@ -1072,7 +1072,7 @@ describe("formatCompactUiSnapshot, concurrent cleanup, and UiSnapshotCache", () 
     expect(rmCalls).toBe(1);
   });
 
-  it("achieves real concurrent dumpsys (peak=2) and post-flight dumpsys+rm (peak=3) through real TangoAdbTransport + SerialQueue", async () => {
+  it("achieves coalesced post-flight dumpsys+rm (peak=2) through real TangoAdbTransport + SerialQueue", async () => {
     let activeSpawns = 0;
     let peakPostFlightSpawns = 0;
     let postFlightEntered = 0;
@@ -1106,16 +1106,17 @@ describe("formatCompactUiSnapshot, concurrent cleanup, and UiSnapshotCache", () 
             if (isPostFlightParallel) {
               peakPostFlightSpawns = Math.max(peakPostFlightSpawns, activeSpawns);
               postFlightEntered += 1;
-              if (postFlightEntered === 3) {
+              if (postFlightEntered === 2) {
                 releasePostFlight();
               }
             }
 
             let stdout = "";
             if (cmd.includes("activities")) {
-              stdout = SAFE_ACTIVITIES_DUMP;
-            } else if (cmd.includes("windows")) {
-              stdout = SAFE_WINDOWS_DUMP;
+              stdout = (await mockGuardShell(cmd, part => ({
+                stdout: part.includes("activities") ? SAFE_ACTIVITIES_DUMP : SAFE_WINDOWS_DUMP,
+                stderr: "", exitCode: 0, truncated: false,
+              }))).stdout;
             } else if (cmd.includes("uiautomator")) {
               stdout = "UI hierchary dumped\n";
             } else if (cmd.includes("'cat'")) {
@@ -1155,7 +1156,7 @@ describe("formatCompactUiSnapshot, concurrent cleanup, and UiSnapshotCache", () 
 
     const snap = await captureUiSnapshot(transport, "REAL-Q-1");
     expect(snap.elementCount).toBe(4);
-    expect(peakPostFlightSpawns).toBe(3);
+    expect(peakPostFlightSpawns).toBe(2);
 
     await transport.close();
   });
@@ -1611,5 +1612,35 @@ describe("UiSnapshotCache history and formatUiSnapshotWithDelta", () => {
     );
     cache.set("OTHER", { ...entry, snapshot: makeSnapshot([row(0)], { serial: "OTHER" }) });
     expect(cache.getHistory("PIX-001", 200, "strict")).toEqual([]);
+  });
+});
+
+describe("daemon wait_settle confirmation", () => {
+  it.each(["stable", "cross", "blocked", "drift"])("handles %s after Activity change", async (scenario) => {
+    let read = 0;
+    const { transport } = makeUiMockTransport({
+      shellHandler(cmd) {
+        const activity = cmd.includes("activities");
+        if (activity) read++;
+        let stdout = activity ? SAFE_ACTIVITIES_DUMP : SAFE_WINDOWS_DUMP;
+        if (read > 1) stdout = stdout.replaceAll("MainActivity", "SearchActivity");
+        if (scenario === "cross" && read > 1) stdout = stdout.replaceAll("com.example.notes", "com.other.app");
+        if (scenario === "blocked" && read === 4 && activity) stdout = SENSITIVE_ACTIVITIES_DUMP;
+        if (scenario === "drift" && read === 4) stdout = stdout.replaceAll("SearchActivity", "ThirdActivity");
+        return { stdout, stderr: "", exitCode: 0, truncated: false };
+      },
+    });
+    const tree = { ok: true, package: "com.example.notes", rotation: 0, nodes: [], totalNodes: 0 };
+    const captureTree = vi.fn(async () => ({ ...tree, op: "tree" }));
+    const manager = { captureTree, waitSettle: async () => ({ ...tree, op: "wait_settle" }) };
+    const result = captureSettledUiSnapshotInQueue(transport, "PIX-001", {
+      settleTimeoutMs: 1000, guardOptions: { mode: "strict" },
+      uiDaemonManager: manager as unknown as import("../../src/core/ui/ui-daemon.js").UiDaemonManager,
+    });
+    if (scenario === "blocked") await expect(result).rejects.toMatchObject({ code: "POLICY_BLOCKED" });
+    else await expect(result).resolves.toMatchObject({
+      usedDaemonWaitSettle: true, contextChangedDuringCapture: scenario !== "stable",
+    });
+    expect(captureTree).toHaveBeenCalledTimes(scenario === "cross" ? 0 : 1);
   });
 });

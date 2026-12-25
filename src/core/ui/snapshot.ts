@@ -10,6 +10,7 @@ import {
   areUiWindowContextsEquivalent,
   assertUiAllowed,
   isForceStrictEnforced,
+  isSamePackageUiTransitionAllowed,
   type GuardMode,
   type SensitiveAppsPolicy,
   type UiAccessOptions,
@@ -1523,6 +1524,7 @@ export async function captureSettledUiSnapshotInQueue(
         ? await options.uiDaemonManager.isAvailable(effectiveEnv)
         : true);
     if (daemonAvailable) {
+      const deadline = Date.now() + Math.min(settleTimeoutMs, options.timeoutMs ?? Infinity);
       const preFlight = await assertUiAllowed(transport, serial, accessOptions);
 
       let daemonSettle: Awaited<ReturnType<UiDaemonManager["waitSettle"]>> | undefined;
@@ -1589,6 +1591,37 @@ export async function captureSettledUiSnapshotInQueue(
         };
         if (windowContext !== undefined) {
           result.windowContext = windowContext;
+        }
+        // Confirm only an allowed transition. Never reuse the tree captured across it.
+        if (
+          contextChangedDuringCapture && preFlight.windowContext && daemonPostFlightContext &&
+          isSamePackageUiTransitionAllowed(preFlight.windowContext, daemonPostFlightContext)
+        ) {
+          const remaining = () => deadline - Date.now();
+          const confirmGuard = () => assertUiAllowed(transport, serial, {
+            ...accessOptions,
+            timeoutMs: Math.min(accessOptions.timeoutMs ?? Infinity, Math.max(1, remaining())),
+          });
+          if (remaining() <= 0) return result;
+          const before = (await confirmGuard()).windowContext;
+          const timeoutMs = remaining();
+          if (!before || !areUiWindowContextsEquivalent(daemonPostFlightContext, before) || timeoutMs <= 0) {
+            return result;
+          }
+          const tree = await options.uiDaemonManager.captureTree(transport, serial, {
+            timeoutMs, includeInvisible: false,
+            ...(effectiveEnv !== undefined ? { env: effectiveEnv } : {}),
+          });
+          if (remaining() <= 0) return result;
+          const after = (await confirmGuard()).windowContext;
+          if (after && areUiWindowContextsEquivalent(before, after) && remaining() > 0) {
+            return {
+              ...result,
+              snapshot: convertDaemonTreeToUiSnapshot(serial, tree, { maxNodes }),
+              windowContext: after,
+              contextChangedDuringCapture: false,
+            };
+          }
         }
         return result;
       }

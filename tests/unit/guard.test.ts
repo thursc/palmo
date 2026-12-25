@@ -1,3 +1,4 @@
+import { mockGuardShell, withGuardDumps } from "../helpers/guard-mock.js";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -91,7 +92,7 @@ function makeMockTransport(
 ): { readonly transport: AdbTransport; readonly shellSpy: ReturnType<typeof vi.fn> } {
   const shellSpy = vi.fn(async (_serial: string, command: string | readonly string[]) => {
     const cmd = Array.isArray(command) ? command.join(" ") : command;
-    return handler(cmd);
+    return mockGuardShell(cmd, handler);
   });
 
   const transport: AdbTransport = {
@@ -443,7 +444,7 @@ describe("checkUiAccess and assertUiAllowed (strict vs open, fail-closed)", () =
       allowUi: true,
     });
     expect(allowed.allowed).toBe(true);
-    expect(shellSpy).toHaveBeenCalledTimes(2);
+    expect(shellSpy).toHaveBeenCalledTimes(1);
   });
 
   it("allows clean non-sensitive foreground screen even with hidden background sensitive app and privateFlags", async () => {
@@ -1668,8 +1669,7 @@ describe("UiWindowContext and IME detection", () => {
       listDevices: vi.fn(async () => [{ serial: "S1", state: "device" as const }]),
       getDeviceProps: vi.fn(async () => ({})),
       enqueue: vi.fn(async (_serial, task) => task()),
-      shell: vi.fn(async (_serial, cmd) => {
-        const joined = Array.isArray(cmd) ? cmd.join(" ") : cmd;
+      shell: vi.fn(withGuardDumps(async (joined) => {
         if (joined.includes("activities")) {
           return {
             stdout: [
@@ -1703,7 +1703,7 @@ describe("UiWindowContext and IME detection", () => {
           exitCode: 0,
           truncated: false,
         };
-      }),
+      })),
     };
 
     const access = await checkUiAccess(secureImeTransport, "S1", { mode: "strict" });
@@ -1791,7 +1791,7 @@ describe("UiWindowContext and IME detection", () => {
     });
     expect(strictRes.allowed).toBe(true);
     expect(strictRes.mode).toBe("strict");
-    expect(shellSpy).toHaveBeenCalledTimes(2);
+    expect(shellSpy).toHaveBeenCalledTimes(1);
 
     // Host process.env.PALMO_FORCE_STRICT=1 MUST NOT be bypassed by passing env: {}
     const prevForceStrict = process.env.PALMO_FORCE_STRICT;
@@ -2040,67 +2040,42 @@ describe("UiWindowContext and IME detection", () => {
     expect(keyguardRes.reason).toBe("KEYGUARD_ACTIVE");
   });
 
-  it("runs dumpsys activity and window concurrently in checkUiAccess with deterministic error priority", async () => {
-    let inFlight = 0;
-    let peakConcurrency = 0;
-    let releaseActivities: (() => void) | undefined;
-    let releaseWindows: (() => void) | undefined;
+  it("uses one bounded shell per check with fresh nonces and immediate status capture", async () => {
+    const { transport, shellSpy } = makeMockTransport(cmd => ({
+      stdout: cmd.includes("activities") ? SAFE_ACTIVITIES_DUMP : SAFE_WINDOWS_DUMP,
+      stderr: "", exitCode: 0, truncated: false,
+    }));
+    for (let i = 0; i < 2; i++) {
+      expect((await checkUiAccess(transport, "DEV-1", { mode: "strict", timeoutMs: 777 })).allowed).toBe(true);
+    }
+    expect(shellSpy).toHaveBeenCalledTimes(2);
+    for (const [, cmd, opts] of shellSpy.mock.calls) {
+      expect(opts).toEqual({ timeoutMs: 777, maxOutputBytes: 4194304, allowConcurrent: true });
+      expect(cmd).toMatch(/^dumpsys activity activities; printf '\\n__PALMO_ACT_RC_([a-f0-9]{16})=%d__\\n' "\$\?"; dumpsys window windows; printf '\\n__PALMO_WIN_RC_\1=%d__\\n' "\$\?"$/);
+    }
+    expect(shellSpy.mock.calls[0]?.[1]).not.toEqual(shellSpy.mock.calls[1]?.[1]);
+  });
 
-    const activitiesStarted = new Promise<void>((resolve) => {
-      releaseActivities = resolve;
-    });
-    const windowsStarted = new Promise<void>((resolve) => {
-      releaseWindows = resolve;
-    });
-
-    const concurrentTransport: AdbTransport = {
-      listDevices: vi.fn(async () => [{ serial: "DEV-1", state: "device" as const }]),
-      getDeviceProps: vi.fn(async () => ({})),
-      enqueue: vi.fn(async (_serial, task) => task()),
-      shell: vi.fn(async (_serial, command) => {
-        const cmd = Array.isArray(command) ? command.join(" ") : command;
-        inFlight += 1;
-        peakConcurrency = Math.max(peakConcurrency, inFlight);
-        try {
-          if (cmd.includes("activities")) {
-            releaseActivities?.();
-            await windowsStarted;
-            return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
-          }
-          releaseWindows?.();
-          await activitiesStarted;
-          return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
-        } finally {
-          inFlight -= 1;
-        }
-      }),
+  it.each(["missingAct", "missingWin", "duplicateAct", "duplicateWin", "reversed", "junk",
+    "actRc", "winRc", "truncated", "exit", "nullExit"])("fails closed on %s", async fault => {
+    const { transport } = makeMockTransport(() => { throw new Error("unexpected"); });
+    const shell: AdbTransport["shell"] = async (_, cmd) => {
+      const nonce = /ACT_RC_([a-f0-9]+)/.exec(String(cmd))?.[1];
+      const act = "\n__PALMO_ACT_RC_" + nonce + (fault === "actRc" ? "=1__\n" : "=0__\n");
+      const win = "\n__PALMO_WIN_RC_" + nonce + (fault === "winRc" ? "=2__\n" : "=0__\n");
+      const stdout = SAFE_ACTIVITIES_DUMP +
+        (fault === "missingAct" ? "" : fault === "reversed" ? win : act) + SAFE_WINDOWS_DUMP +
+        (fault === "duplicateAct" ? act : fault === "duplicateWin" ? win : "") +
+        (fault === "missingWin" ? "" : fault === "reversed" ? act : win) +
+        (fault === "junk" ? "bad" : "");
+      return { stdout, stderr: "", truncated: fault === "truncated",
+        exitCode: fault === "exit" ? 1 : fault === "nullExit" ? null : 0 };
     };
+    await expect(checkUiAccess({ ...transport, shell }, "DEV-1", { mode: "strict" }))
+      .resolves.toMatchObject({ allowed: false, reason: "DUMP_PARSE_FAILED" });
+  });
 
-    const okRes = await checkUiAccess(concurrentTransport, "DEV-1", { mode: "strict" });
-    expect(okRes.allowed).toBe(true);
-    expect(peakConcurrency).toBe(2);
-
-    // Deterministic error priority: even if windows rejects first, activities error is reported first.
-    const dualRejectTransport: AdbTransport = {
-      listDevices: vi.fn(async () => [{ serial: "DEV-1", state: "device" as const }]),
-      getDeviceProps: vi.fn(async () => ({})),
-      enqueue: vi.fn(async (_serial, task) => task()),
-      shell: vi.fn(async (_serial, command) => {
-        const cmd = Array.isArray(command) ? command.join(" ") : command;
-        if (cmd.includes("activities")) {
-          await new Promise((resolve) => setTimeout(resolve, 15));
-          throw new Error("activities-failed-second");
-        }
-        throw new Error("windows-failed-first");
-      }),
-    };
-
-    const priorityRes = await checkUiAccess(dualRejectTransport, "DEV-1", { mode: "strict" });
-    expect(priorityRes.allowed).toBe(false);
-    expect(priorityRes.reason).toBe("DUMP_PARSE_FAILED");
-    expect(priorityRes.message).toContain("activities-failed-second");
-
-    // Windows-only failure still fails closed cleanly.
+  it("fails closed on shell rejection", async () => {
     const windowsFailTransport = makeMockTransport((cmd) => {
       if (cmd.includes("windows")) {
         throw new Error("windows-socket-reset");
@@ -2113,22 +2088,6 @@ describe("UiWindowContext and IME detection", () => {
     expect(winFailRes.allowed).toBe(false);
     expect(winFailRes.reason).toBe("DUMP_PARSE_FAILED");
     expect(winFailRes.message).toContain("windows-socket-reset");
-
-    // If activities returns truncated output while windows rejects, activities validation error takes priority.
-    const activitiesTruncatedWindowsReject = makeMockTransport((cmd) => {
-      if (cmd.includes("activities")) {
-        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: true };
-      }
-      throw new Error("windows-rejected-concurrently");
-    });
-    const truncPriorityRes = await checkUiAccess(
-      activitiesTruncatedWindowsReject.transport,
-      "DEV-1",
-      { mode: "strict" },
-    );
-    expect(truncPriorityRes.allowed).toBe(false);
-    expect(truncPriorityRes.reason).toBe("DUMP_PARSE_FAILED");
-    expect(truncPriorityRes.message).toContain("dumpsys activity activities");
   });
 
   it("validates isSamePackageUiTransitionAllowed for same-package popups/activities/IME vs cross-package hijacks and rotation", () => {

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 import { parse as parseYaml } from "yaml";
@@ -6,7 +7,6 @@ import { z } from "zod";
 import { validatePackageName } from "../adb/escape.js";
 import type {
   AdbTransport,
-  ShellExecOptions,
   ShellExecResult,
 } from "../adb/transport.js";
 import type { NormalizedOem } from "../diag/diagnostics.js";
@@ -1964,25 +1964,6 @@ export function isSamePackageUiTransitionAllowed(
   return true;
 }
 
-function buildShellExecOptions(timeoutMs: number | undefined): ShellExecOptions {
-  return timeoutMs !== undefined
-    ? { timeoutMs, allowConcurrent: true }
-    : { allowConcurrent: true };
-}
-
-function callShellSafely(
-  transport: AdbTransport,
-  serial: string,
-  command: string | readonly string[],
-  options?: ShellExecOptions,
-): Promise<ShellExecResult> {
-  try {
-    return Promise.resolve(transport.shell(serial, command, options));
-  } catch (error) {
-    return Promise.reject(error);
-  }
-}
-
 export async function checkUiAccess(
   transport: AdbTransport,
   serial: string,
@@ -2047,81 +2028,52 @@ export async function checkUiAccess(
   }
 
   const sensitivePatterns = resolveSensitivePatterns(sensitivePolicyOptions);
-  const shellOpts = buildShellExecOptions(options.timeoutMs);
-
-  const [activitiesSettled, windowsSettled] = await Promise.allSettled([
-    callShellSafely(transport, serial, ["dumpsys", "activity", "activities"], shellOpts),
-    callShellSafely(transport, serial, ["dumpsys", "window", "windows"], shellOpts),
-  ]);
-
-  if (activitiesSettled.status === "rejected") {
-    const detail =
-      activitiesSettled.reason instanceof Error
-        ? activitiesSettled.reason.message
-        : String(activitiesSettled.reason);
-    return {
-      allowed: false,
-      mode: "strict",
-      reason: "DUMP_PARSE_FAILED",
-      message: `Failed to inspect active UI state (fail-closed): ${detail}`,
-      matchedPackages: [],
-      visiblePackages: [],
-    };
+  const nonce = randomBytes(8).toString("hex");
+  const act = "__PALMO_ACT_RC_" + nonce;
+  const win = "__PALMO_WIN_RC_" + nonce;
+  const command = [
+    "dumpsys activity activities",
+    "printf '\\n" + act + "=%d__\\n' \"$?\"",
+    "dumpsys window windows",
+    "printf '\\n" + win + "=%d__\\n' \"$?\"",
+  ].join("; ");
+  const failed = (message: string): UiAccessResult => ({
+    allowed: false,
+    mode: "strict",
+    reason: "DUMP_PARSE_FAILED",
+    message,
+    matchedPackages: [],
+    visiblePackages: [],
+  });
+  let result: ShellExecResult;
+  try {
+    result = await transport.shell(serial, command, {
+      allowConcurrent: true,
+      maxOutputBytes: 4 * 1024 * 1024,
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return failed("Failed to inspect active UI state (fail-closed): " + detail);
   }
 
-  const activitiesRes = activitiesSettled.value;
-
+  // Require unique marker prefixes even inside window titles, and only accept exact zero statuses.
+  const { stdout } = result;
+  const actEnd = "\n" + act + "=0__\n";
+  const winEnd = "\n" + win + "=0__\n";
+  const a = stdout.indexOf(actEnd);
+  const w = stdout.indexOf(winEnd);
   if (
-    (activitiesRes.exitCode !== null && activitiesRes.exitCode !== 0) ||
-    activitiesRes.truncated ||
-    activitiesRes.stdout.trim().length === 0
+    result.truncated || result.exitCode !== 0 || a < 0 || w < a + actEnd.length ||
+    stdout.indexOf(act) !== stdout.lastIndexOf(act) ||
+    stdout.indexOf(win) !== stdout.lastIndexOf(win) ||
+    stdout.slice(w + winEnd.length).trim() !== ""
   ) {
-    return {
-      allowed: false,
-      mode: "strict",
-      reason: "DUMP_PARSE_FAILED",
-      message:
-        "Failed to read complete activity state from dumpsys activity activities (fail-closed).",
-      matchedPackages: [],
-      visiblePackages: [],
-    };
+    return failed("Incomplete or invalid dumpsys activity/window response (fail-closed).");
   }
+  const parsedActivities = parseActivitiesDump(stdout.slice(0, a));
+  const parsedWindows = parseWindowsDump(stdout.slice(a + actEnd.length, w));
 
-  if (windowsSettled.status === "rejected") {
-    const detail =
-      windowsSettled.reason instanceof Error
-        ? windowsSettled.reason.message
-        : String(windowsSettled.reason);
-    return {
-      allowed: false,
-      mode: "strict",
-      reason: "DUMP_PARSE_FAILED",
-      message: `Failed to inspect active UI state (fail-closed): ${detail}`,
-      matchedPackages: [],
-      visiblePackages: [],
-    };
-  }
-
-  const windowsRes = windowsSettled.value;
-
-  if (
-    (windowsRes.exitCode !== null && windowsRes.exitCode !== 0) ||
-    windowsRes.truncated ||
-    windowsRes.stdout.trim().length === 0
-  ) {
-    return {
-      allowed: false,
-      mode: "strict",
-      reason: "DUMP_PARSE_FAILED",
-      message:
-        "Failed to read complete window state from dumpsys window windows (fail-closed).",
-      matchedPackages: [],
-      visiblePackages: [],
-    };
-  }
-
-  const parsedActivities = parseActivitiesDump(activitiesRes.stdout);
-  const parsedWindows = parseWindowsDump(windowsRes.stdout);
 
   if (!parsedActivities.recognized || !parsedWindows.recognized) {
     return {

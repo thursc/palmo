@@ -1,3 +1,4 @@
+import { withGuardDumps } from "../helpers/guard-mock.js";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -172,8 +173,7 @@ function createMockTransport(options?: {
         "ro.miui.ui.version.name": "",
       };
     }),
-    shell: vi.fn(async (_serial, command) => {
-      const rawCmd = Array.isArray(command) ? command.join(" ") : command;
+    shell: vi.fn(withGuardDumps(async (rawCmd) => {
       const cmd = rawCmd.replaceAll("'", "");
       state.shellCommands.push(cmd);
 
@@ -531,7 +531,7 @@ function createMockTransport(options?: {
         };
       }
       return { stdout: "", stderr: "", exitCode: 0, truncated: false };
-    }),
+    })),
     shellBinary: vi.fn(async () => ({
       stdout: makeSamplePng(32, 16),
       stderr: "",
@@ -2367,8 +2367,7 @@ describe("MCP Phase 3 turbo launch & semantic actions", () => {
     const shellCmds: string[] = [];
     const transport: AdbTransport = {
       listDevices: vi.fn(async () => [{ serial: "EMU-P3", state: "device" }]),
-      shell: vi.fn(async (_serial, cmd) => {
-        const text = Array.isArray(cmd) ? cmd.join(" ") : cmd;
+      shell: vi.fn(withGuardDumps(async (text) => {
         shellCmds.push(text);
         if (text.includes("pm") && text.includes("list") && text.includes("packages")) {
           return { stdout: pmOutput, stderr: "", exitCode: 0, truncated: false };
@@ -2425,7 +2424,7 @@ describe("MCP Phase 3 turbo launch & semantic actions", () => {
           return { stdout: SAMPLE_UI_XML, stderr: "", exitCode: 0, truncated: false };
         }
         return { stdout: "", stderr: "", exitCode: 0, truncated: false };
-      }),
+      })),
       getDeviceProps: vi.fn(async () => ({})),
       enqueue: vi.fn(async (_serial, task) => task()),
     };

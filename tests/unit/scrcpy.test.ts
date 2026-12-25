@@ -1,3 +1,4 @@
+import { withGuardDumps } from "../helpers/guard-mock.js";
 import { type ChildProcess, type ExecFileException } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -226,8 +227,7 @@ function makeMockTransport(options?: {
   const transport: AdbTransport = {
     listDevices: vi.fn(async () => [{ serial: "FAST-001", state: "device" as const }]),
     getDeviceProps: vi.fn(async () => ({})),
-    shell: vi.fn(async (_serial, command) => {
-      const cmd = Array.isArray(command) ? command.join(" ") : command;
+    shell: vi.fn(withGuardDumps(async (cmd) => {
       if (cmd.includes("dumpsys activity activities")) {
         return {
           stdout: options?.activities ? options.activities() : SAFE_ACTIVITIES,
@@ -245,7 +245,7 @@ function makeMockTransport(options?: {
         };
       }
       return { stdout: "", stderr: "", exitCode: 0, truncated: false };
-    }),
+    })),
     shellBinary: shellBinarySpy,
     enqueue: vi.fn(async (_serial, task) => task()),
   };
