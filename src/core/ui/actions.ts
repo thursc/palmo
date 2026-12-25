@@ -48,7 +48,7 @@ const MIN_WAIT_FOR_TEXT_MS = 200;
 const DEFAULT_WAIT_FOR_TEXT_MS = 3_000;
 const MAX_TEXT_MATCH_LENGTH = 200;
 const MAX_TEXT_MATCH_INDEX = 100;
-const TYPE_INTO_EDITABLE_FOCUS_TIMEOUT_MS = 200;
+const TYPE_INTO_EDITABLE_FOCUS_TIMEOUT_MS = 600;
 const TYPE_INTO_TRANSITION_FOCUS_TIMEOUT_MS = 1_200;
 const MAX_FALLBACK_CLEAR_KEYS = 64;
 const DEFAULT_FALLBACK_CLEAR_KEYS = 32;
@@ -534,7 +534,26 @@ export function findUiTextMatches(
   return result;
 }
 
-function areEditableElementsSame(a: UiElement, b: UiElement): boolean {
+function hasUniqueClassAndResourceId(
+  elements: readonly UiElement[],
+  target: UiElement,
+): boolean {
+  if (target.resourceId.length === 0) {
+    return false;
+  }
+  let count = 0;
+  for (const el of elements) {
+    if (el.class === target.class && el.resourceId === target.resourceId) {
+      count += 1;
+      if (count > 1) {
+        return false;
+      }
+    }
+  }
+  return count === 1;
+}
+
+function areEditableElementsWithinGeometry(a: UiElement, b: UiElement): boolean {
   if (a.class !== b.class || a.resourceId !== b.resourceId) {
     return false;
   }
@@ -557,23 +576,82 @@ function areEditableElementsSame(a: UiElement, b: UiElement): boolean {
   return true;
 }
 
+function isSamePreFocusedEditable(
+  prev: UiElement,
+  candidate: UiElement,
+  preTapElements: readonly UiElement[],
+  postTapElements: readonly UiElement[],
+): boolean {
+  if (prev.class !== candidate.class) {
+    return false;
+  }
+  // R2-2(a): Same class + non-empty resourceId matches the pre-focused field at any position
+  // (keyboard open/close shifts y under adjustResize).
+  if (prev.resourceId.length > 0 && candidate.resourceId === prev.resourceId) {
+    return true;
+  }
+  if (areEditableElementsWithinGeometry(prev, candidate)) {
+    return true;
+  }
+  // R2-2(a): Without a resourceId, a field that shifted when the keyboard closed cannot be
+  // distinguished solely by geometry; fail closed if it matches text/contentDesc (including
+  // empty strings) or is the sole editable of that class without resourceId.
+  if (prev.resourceId.length === 0 && candidate.resourceId.length === 0) {
+    if (prev.text === candidate.text && prev.contentDesc === candidate.contentDesc) {
+      return true;
+    }
+    const preNoIdCount = preTapElements.filter(
+      (el) => el.editable && el.class === prev.class && el.resourceId.length === 0,
+    ).length;
+    const postNoIdCount = postTapElements.filter(
+      (el) => el.editable && el.class === candidate.class && el.resourceId.length === 0,
+    ).length;
+    if (preNoIdCount === 1 && postNoIdCount === 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function findValidFocusedEditable(
-  elements: readonly UiElement[],
+  postTapElements: readonly UiElement[],
   tappedTarget: UiElement,
+  preTapElements: readonly UiElement[],
   preTapFocusedEditables: readonly UiElement[],
 ): UiElement | null {
-  const focusedEditables = elements.filter((el) => el.editable && el.focused);
+  const focusedEditables = postTapElements.filter((el) => el.editable && el.focused);
   if (focusedEditables.length === 0) {
     return null;
   }
   if (tappedTarget.editable) {
-    return focusedEditables.find((el) => areEditableElementsSame(tappedTarget, el)) ?? null;
+    // R2-1: Accept a unique class+resourceId editable field at any position so keyboard
+    // adjustResize (e.g. y=2250 -> y=1400) does not trigger false focus failures.
+    if (hasUniqueClassAndResourceId(preTapElements, tappedTarget)) {
+      const byId = focusedEditables.filter(
+        (el) =>
+          el.class === tappedTarget.class &&
+          el.resourceId === tappedTarget.resourceId &&
+          hasUniqueClassAndResourceId(postTapElements, el),
+      );
+      if (byId.length === 1) {
+        return byId[0]!;
+      }
+      if (byId.length > 1) {
+        return null;
+      }
+    }
+    return (
+      focusedEditables.find((el) => areEditableElementsWithinGeometry(tappedTarget, el)) ?? null
+    );
   }
   // When tapping a non-editable trigger (e.g. fake search bar or field label),
   // require a genuinely new focused editable field rather than an already-focused sibling.
   return (
     focusedEditables.find(
-      (el) => !preTapFocusedEditables.some((prev) => areEditableElementsSame(prev, el)),
+      (el) =>
+        !preTapFocusedEditables.some((prev) =>
+          isSamePreFocusedEditable(prev, el, preTapElements, postTapElements),
+        ),
     ) ?? null
   );
 }
@@ -1215,7 +1293,9 @@ export async function runUiActions(
       if (currentContext === undefined) {
         return;
       }
-      if (accessOptions.mode === "strict" && preTapContext !== null) {
+      // Always block unexpected package/window drift during typeInto focus wait whenever
+      // windowContext is available (regardless of guard mode).
+      if (preTapContext !== null) {
         if (
           !areUiWindowContextsEquivalent(preTapContext, currentContext) &&
           !isSamePackageUiTransitionAllowed(preTapContext, currentContext)
@@ -1233,13 +1313,13 @@ export async function runUiActions(
 
     const waitForEditableFocus = async (
       tappedTarget: UiElement,
+      preTapElements: readonly UiElement[],
       preTapFocusedEditables: readonly UiElement[],
       preTapWindowContext: UiWindowContext | null,
       stepIndex: number,
     ): Promise<UiElement | null> => {
-      if (tappedTarget.editable && tappedTarget.focused) {
-        return tappedTarget;
-      }
+      // R2-2(b): Always verify focus on the post-tap screen before clearing/typing/submitting,
+      // even when the tapped target was already focused prior to the tap.
       const budgetMs = tappedTarget.editable
         ? TYPE_INTO_EDITABLE_FOCUS_TIMEOUT_MS
         : TYPE_INTO_TRANSITION_FOCUS_TIMEOUT_MS;
@@ -1283,6 +1363,7 @@ export async function runUiActions(
             const focusedEditable = findValidFocusedEditable(
               settled.snapshot.elements,
               tappedTarget,
+              preTapElements,
               preTapFocusedEditables,
             );
             if (focusedEditable !== null) {
@@ -1345,6 +1426,7 @@ export async function runUiActions(
         const focusedEditable = findValidFocusedEditable(
           polled.snapshot.elements,
           tappedTarget,
+          preTapElements,
           preTapFocusedEditables,
         );
         if (focusedEditable !== null) {
@@ -1611,24 +1693,24 @@ export async function runUiActions(
 
       if (action.type === "typeInto") {
         let target: UiElement;
+        let preTapElements: readonly UiElement[] = [];
         let preTapFocusedEditables: readonly UiElement[] = [];
         let preTapWindowContext: UiWindowContext | null = baseWindowContext;
 
         if (action.ref !== undefined) {
           target = await resolveRefElement(action.ref, i, "typeInto");
           await ensureGuardFresh(i, "typeInto", action.ref);
-          const refSnapshotElements =
+          preTapElements =
             lastKnownElements.length > 0 ? lastKnownElements : initialSnapshot?.elements ?? [];
-          preTapFocusedEditables = refSnapshotElements.filter((el) => el.editable && el.focused);
+          preTapFocusedEditables = preTapElements.filter((el) => el.editable && el.focused);
           preTapWindowContext = lastKnownWindowContext ?? baseWindowContext;
         } else {
           await ensurePreMutationHashUnchanged(i, "typeInto");
           const liveCapture = await captureLiveSemanticSnapshot(i, "typeInto");
-          preTapFocusedEditables = liveCapture.snapshot.elements.filter(
-            (el) => el.editable && el.focused,
-          );
+          preTapElements = liveCapture.snapshot.elements;
+          preTapFocusedEditables = preTapElements.filter((el) => el.editable && el.focused);
           preTapWindowContext = liveCapture.windowContext ?? baseWindowContext;
-          const matches = findUiTextMatches(liveCapture.snapshot.elements, action.textMatch!, {
+          const matches = findUiTextMatches(preTapElements, action.textMatch!, {
             exact: action.exact === true,
             preferEditable: true,
           });
@@ -1653,18 +1735,17 @@ export async function runUiActions(
         if (focusSessionResult.reconnected) {
           if (action.ref !== undefined) {
             target = await resolveRefElement(action.ref, i, "typeInto");
-            const refSnapshotElements =
+            preTapElements =
               lastKnownElements.length > 0 ? lastKnownElements : initialSnapshot?.elements ?? [];
-            preTapFocusedEditables = refSnapshotElements.filter((el) => el.editable && el.focused);
+            preTapFocusedEditables = preTapElements.filter((el) => el.editable && el.focused);
             preTapWindowContext = lastKnownWindowContext ?? baseWindowContext;
           } else {
             stateDirty = true;
             const liveCapture = await captureLiveSemanticSnapshot(i, "typeInto");
-            preTapFocusedEditables = liveCapture.snapshot.elements.filter(
-              (el) => el.editable && el.focused,
-            );
+            preTapElements = liveCapture.snapshot.elements;
+            preTapFocusedEditables = preTapElements.filter((el) => el.editable && el.focused);
             preTapWindowContext = liveCapture.windowContext ?? baseWindowContext;
-            const matches = findUiTextMatches(liveCapture.snapshot.elements, action.textMatch!, {
+            const matches = findUiTextMatches(preTapElements, action.textMatch!, {
               exact: action.exact === true,
               preferEditable: true,
             });
@@ -1702,6 +1783,7 @@ export async function runUiActions(
 
         const focusedEditable = await waitForEditableFocus(
           target,
+          preTapElements,
           preTapFocusedEditables,
           preTapWindowContext,
           i,

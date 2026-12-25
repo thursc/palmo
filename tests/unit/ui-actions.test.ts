@@ -3641,6 +3641,181 @@ describe("semantic UI actions: tapText, typeInto, waitForText & daemon wait_sett
     expect(driftCmds.some((c) => c.includes("keycombination") || c.includes("'input' 'text'"))).toBe(false);
   });
 
+  it("R2-1 & R2-2 regressions: keyboard resize, shifted pre-focused fields (with/without resourceId), and re-checked pre-focused target", async () => {
+    // R2-1: unique resourceId editable rises from y=2250 to y=1400 when keyboard opens -> succeeds!
+    const chatBeforeXml = `<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="android.widget.EditText" resource-id="com.example.chat:id/entry" text="" content-desc="Mensagem" bounds="[40,2200][900,2300]" clickable="true" editable="true" focused="false" enabled="true" />
+</hierarchy>`;
+    const chatAfterXml = `<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="android.widget.EditText" resource-id="com.example.chat:id/entry" text="" content-desc="Mensagem" bounds="[40,1350][900,1450]" clickable="true" editable="true" focused="true" enabled="true" />
+</hierarchy>`;
+    let chatTapped = false;
+    const { transport: chatTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input' 'tap'")) {
+        chatTapped = true;
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: chatTapped ? chatAfterXml : chatBeforeXml, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const chatRes = await runUiActions(chatTransport, "PIX-001", {
+      actions: [{ type: "typeInto", textMatch: "Mensagem", text: "Oi", submit: true }],
+      sleep: async () => undefined,
+    });
+    expect(chatRes.executedCount).toBe(1);
+    expect(chatRes.steps[0]?.command).toBe("'input' 'text' <redacted>+'input' 'keyevent' 'ENTER'");
+
+    // NOTE 1: editable focus wait budget tolerates >200ms (up to 600ms) before giving up.
+    let slowFocusPolls = 0;
+    const slowSleeps: number[] = [];
+    const { transport: slowTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        slowFocusPolls += 1;
+        // 1=pre-tap, 2 (80ms)=unfocused, 3 (200ms)=unfocused, 4 (360ms)=focused!
+        return { stdout: slowFocusPolls >= 4 ? chatAfterXml : chatBeforeXml, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+    const slowRes = await runUiActions(slowTransport, "PIX-001", {
+      actions: [{ type: "typeInto", textMatch: "Mensagem", text: "Oi" }],
+      sleep: async (ms) => {
+        slowSleeps.push(ms);
+      },
+    });
+    expect(slowRes.executedCount).toBe(1);
+    expect(slowSleeps.reduce((sum, ms) => sum + ms, 0)).toBeGreaterThan(200);
+
+    // R2-2(a) with resourceId: "Nome" focused at y=1400 shifts down to y=2250 when tapping label "Endereço".
+    const nomeWithIdBefore = `<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="android.widget.EditText" resource-id="com.example.notes:id/nome" text="Maria" bounds="[40,1350][900,1450]" clickable="true" editable="true" focused="true" enabled="true" />
+  <node class="android.widget.TextView" text="Endereço" bounds="[40,300][400,360]" clickable="false" enabled="true" />
+</hierarchy>`;
+    const nomeWithIdAfter = `<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="android.widget.EditText" resource-id="com.example.notes:id/nome" text="Maria" bounds="[40,2200][900,2300]" clickable="true" editable="true" focused="true" enabled="true" />
+  <node class="android.widget.TextView" text="Endereço" bounds="[40,300][400,360]" clickable="false" enabled="true" />
+</hierarchy>`;
+    let tappedIdLabel = false;
+    const idCmds: string[] = [];
+    const { transport: idShiftTransport } = makeNonReentrantTransport((cmd) => {
+      idCmds.push(cmd);
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input' 'tap'")) {
+        tappedIdLabel = true;
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: tappedIdLabel ? nomeWithIdAfter : nomeWithIdBefore, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(idShiftTransport, "PIX-001", {
+        actions: [{ type: "typeInto", textMatch: "Endereço", text: "Rua X", clearFirst: true, submit: true }],
+        sleep: async () => undefined,
+      }),
+    ).rejects.toMatchObject({ code: "UI_ACTION_FAILED", retryable: true });
+    expect(idCmds.some((c) => c.includes("keycombination") || c.includes("'input' 'text'"))).toBe(false);
+
+    // R2-2(a) without resourceId: sole EditText without resourceId shifts down y=1400 -> y=2250.
+    const nomeNoIdBefore = `<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="android.widget.EditText" resource-id="" text="Maria" bounds="[40,1350][900,1450]" clickable="true" editable="true" focused="true" enabled="true" />
+  <node class="android.widget.TextView" text="Endereço" bounds="[40,300][400,360]" clickable="false" enabled="true" />
+</hierarchy>`;
+    const nomeNoIdAfter = `<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="android.widget.EditText" resource-id="" text="Maria" bounds="[40,2200][900,2300]" clickable="true" editable="true" focused="true" enabled="true" />
+  <node class="android.widget.TextView" text="Endereço" bounds="[40,300][400,360]" clickable="false" enabled="true" />
+</hierarchy>`;
+    let tappedNoIdLabel = false;
+    const noIdCmds: string[] = [];
+    const { transport: noIdShiftTransport } = makeNonReentrantTransport((cmd) => {
+      noIdCmds.push(cmd);
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input' 'tap'")) {
+        tappedNoIdLabel = true;
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: tappedNoIdLabel ? nomeNoIdAfter : nomeNoIdBefore, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(noIdShiftTransport, "PIX-001", {
+        actions: [{ type: "typeInto", textMatch: "Endereço", text: "Rua X", clearFirst: true, submit: true }],
+        sleep: async () => undefined,
+      }),
+    ).rejects.toMatchObject({ code: "UI_ACTION_FAILED", retryable: true });
+    expect(noIdCmds.some((c) => c.includes("keycombination") || c.includes("'input' 'text'"))).toBe(false);
+
+    // R2-2(b): target editable was already focused pre-tap, but tap shifts focus to another field -> fails before clearing/typing!
+    const preFocusedBefore = `<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="android.widget.EditText" resource-id="com.example.notes:id/campo_a" text="Alpha" content-desc="Campo A" bounds="[40,200][900,300]" clickable="true" editable="true" focused="true" enabled="true" />
+  <node class="android.widget.EditText" resource-id="com.example.notes:id/campo_b" text="Beta" content-desc="Campo B" bounds="[40,400][900,500]" clickable="true" editable="true" focused="false" enabled="true" />
+</hierarchy>`;
+    const focusMovedToB = `<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="android.widget.EditText" resource-id="com.example.notes:id/campo_a" text="Alpha" content-desc="Campo A" bounds="[40,200][900,300]" clickable="true" editable="true" focused="false" enabled="true" />
+  <node class="android.widget.EditText" resource-id="com.example.notes:id/campo_b" text="Beta" content-desc="Campo B" bounds="[40,400][900,500]" clickable="true" editable="true" focused="true" enabled="true" />
+</hierarchy>`;
+    let tappedA = false;
+    const movedCmds: string[] = [];
+    const { transport: movedTransport } = makeNonReentrantTransport((cmd) => {
+      movedCmds.push(cmd);
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'input' 'tap'")) {
+        tappedA = true;
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: tappedA ? focusMovedToB : preFocusedBefore, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(movedTransport, "PIX-001", {
+        actions: [{ type: "typeInto", ref: "e1", text: "Segredo", clearFirst: true, submit: true }],
+        sleep: async () => undefined,
+      }),
+    ).rejects.toMatchObject({ code: "UI_ACTION_FAILED", retryable: true });
+    expect(movedCmds.some((c) => c.includes("keycombination") || c.includes("'input' 'text'"))).toBe(false);
+  });
+
   it("B-3 regression: retries UiDaemon wait_settle within focus budget (passes on 2nd attempt, fails before typing if focus never appears)", async () => {
     const makeDaemonNodeList = (focused: boolean) => [
       focused
