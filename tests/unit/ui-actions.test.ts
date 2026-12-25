@@ -11,8 +11,10 @@ import {
   UiActionSchema,
   buildInputTextCommand,
   encodeInputText,
+  findUiTextMatches,
   runUiActions,
 } from "../../src/core/ui/actions.js";
+import { UiDaemonManager } from "../../src/core/ui/ui-daemon.js";
 import {
   ScrcpySessionManager,
   type FastUiSession,
@@ -3405,5 +3407,317 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
     // 1x at batch start + 1x after wait = 2 invalidations (no extra invalidation between consecutive taps)
     expect(invalidateDisplayCache).toHaveBeenCalledTimes(2);
     await scrcpyManager.closeAll();
+  });
+});
+
+describe("semantic UI actions: tapText, typeInto, waitForText & daemon wait_settle (Phase 3)", () => {
+  const BANNER_SCREEN_1_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="android.widget.TextView" text="Banner Promo A" bounds="[0,0][1080,200]" clickable="false" enabled="true" />
+  <node class="android.widget.LinearLayout" text="" bounds="[40,300][500,420]" clickable="true" enabled="true">
+    <node class="android.widget.TextView" text="Promoções" bounds="[60,320][260,380]" clickable="false" enabled="true" />
+  </node>
+  <node class="android.widget.Button" text="Buscar restaurantes" content-desc="Abrir busca" bounds="[40,500][1000,620]" clickable="true" enabled="true" />
+  <node class="android.widget.Button" text="Pizza" bounds="[40,700][240,780]" clickable="true" enabled="true" />
+  <node class="android.widget.Button" text="Pizzaria do Bairro" bounds="[260,700][640,780]" clickable="true" enabled="true" />
+</hierarchy>`;
+
+  const SEARCH_FOCUSED_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="android.widget.EditText" text="rascunho" bounds="[40,120][1000,220]" clickable="true" editable="true" focused="true" enabled="true" />
+</hierarchy>`;
+
+  it("validates schemas for tapText, typeInto, and waitForText", () => {
+    expect(UiActionSchema.safeParse({ type: "tapText", text: "Buscar" }).success).toBe(true);
+    expect(UiActionSchema.safeParse({ type: "tapText", text: "   " }).success).toBe(false);
+    expect(UiActionSchema.safeParse({ type: "waitForText", text: "Pronto", timeoutMs: 199 }).success).toBe(false);
+    expect(UiActionSchema.safeParse({ type: "waitForText", text: "Pronto", timeoutMs: 250 }).success).toBe(true);
+    expect(
+      UiActionSchema.safeParse({ type: "typeInto", text: "pizza", textMatch: "Buscar", submit: true }).success,
+    ).toBe(true);
+    expect(
+      UiActionSchema.safeParse({ type: "typeInto", text: "pizza", ref: "e1", textMatch: "Buscar" }).success,
+    ).toBe(false);
+    expect(UiActionSchema.safeParse({ type: "typeInto", text: "pizza" }).success).toBe(false);
+    expect(
+      UiActionSchema.safeParse({ type: "typeInto", text: "pizza", ref: "e1", exact: true }).success,
+    ).toBe(false);
+  });
+
+  it("matches diacritics, ranks exact before substring, and resolves nearest clickable ancestor", () => {
+    const parsed = parseUiHierarchyXml(BANNER_SCREEN_1_XML);
+    const promoMatches = findUiTextMatches(parsed.elements, "promocoes");
+    expect(promoMatches[0]?.class).toBe("LinearLayout");
+    expect(promoMatches[0]?.center).toEqual({ x: 270, y: 360 });
+
+    const pizzaMatches = findUiTextMatches(parsed.elements, "pizza");
+    expect(pizzaMatches.map((el) => el.text)).toEqual(["Pizza", "Pizzaria do Bairro"]);
+
+    expect(findUiTextMatches(parsed.elements, "pizza", { exact: true }).map((el) => el.text)).toEqual([
+      "Pizza",
+    ]);
+  });
+
+  it("executes tapText via scrcpy immune to animated banners and fails with ELEMENT_NOT_FOUND when missing", async () => {
+    const tapSpy = vi.fn(async () => undefined);
+    const scrcpySession: FastUiSession = {
+      serial: "PIX-001",
+      isOpen: true,
+      tap: tapSpy,
+      swipe: vi.fn(async () => undefined),
+      type: vi.fn(async () => undefined),
+      key: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+    };
+    const scrcpyManager = new ScrcpySessionManager({
+      dataDir: createTempDataDir("palmo-ui-taptext-"),
+      env: {},
+      sessionFactory: async () => scrcpySession,
+    });
+    const { transport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: BANNER_SCREEN_1_XML, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const res = await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "tapText", text: "promocoes" }],
+      driver: "scrcpy",
+      scrcpyManager,
+    });
+    expect(res.executedCount).toBe(1);
+    expect(res.steps[0]).toMatchObject({
+      type: "tapText",
+      command: "scrcpy:tap(270,360)",
+    });
+    expect(tapSpy).toHaveBeenCalledWith(270, 360);
+
+    await expect(
+      runUiActions(transport, "PIX-001", {
+        actions: [{ type: "tapText", text: "Inexistente" }],
+        driver: "scrcpy",
+        scrcpyManager,
+      }),
+    ).rejects.toMatchObject({ code: "ELEMENT_NOT_FOUND", retryable: true });
+    await scrcpyManager.closeAll();
+  });
+
+  it("executes typeInto with focus transition, clearFirst (with SDK 30 fallback), Unicode scrcpy typing, submit, and full redaction", async () => {
+    const typedTexts: string[] = [];
+    const pressedKeys: string[] = [];
+    let tapped = false;
+    const tapSpy = vi.fn(async () => {
+      tapped = true;
+    });
+    const scrcpySession: FastUiSession = {
+      serial: "PIX-001",
+      isOpen: true,
+      tap: tapSpy,
+      swipe: vi.fn(async () => undefined),
+      type: vi.fn(async (text) => {
+        typedTexts.push(text);
+      }),
+      key: vi.fn(async (key) => {
+        pressedKeys.push(key);
+      }),
+      close: vi.fn(async () => undefined),
+    };
+    const scrcpyManager = new ScrcpySessionManager({
+      dataDir: createTempDataDir("palmo-ui-typeinto-"),
+      env: {},
+      sessionFactory: async () => scrcpySession,
+    });
+
+    const cmds: string[] = [];
+    const { transport } = makeNonReentrantTransport((cmd) => {
+      cmds.push(cmd);
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        return {
+          stdout: tapped ? SEARCH_FOCUSED_XML : BANNER_SCREEN_1_XML,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("keycombination")) {
+        // Simulate Android 11 returning Unknown command with exit 0!
+        return { stdout: "Unknown command: keycombination\n", stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const secretQuery = "Açaí com granola SEGREDO_123";
+    const res = await runUiActions(transport, "PIX-001", {
+      actions: [
+        {
+          type: "typeInto",
+          textMatch: "Buscar restaurantes",
+          text: secretQuery,
+          clearFirst: true,
+          submit: true,
+        },
+      ],
+      driver: "scrcpy",
+      scrcpyManager,
+      sleep: async () => undefined,
+    });
+
+    expect(tapSpy).toHaveBeenCalledWith(520, 560);
+    expect(typedTexts).toEqual([secretQuery]);
+    expect(pressedKeys).toEqual(["ENTER"]);
+    expect(cmds.some((c) => c.includes("KEYCODE_MOVE_END"))).toBe(true);
+    expect(cmds.some((c) => c.includes("KEYCODE_DEL"))).toBe(true);
+    expect(res.steps[0]).toMatchObject({
+      type: "typeInto",
+      command: "scrcpy:type(<redacted>)+scrcpy:key(ENTER)",
+    });
+    expect(JSON.stringify(res)).not.toContain("SEGREDO_123");
+    await scrcpyManager.closeAll();
+  });
+
+  it("executes waitForText adaptively, times out cleanly, and aborts immediately on POLICY_BLOCKED", async () => {
+    const sleeps: number[] = [];
+    let reads = 0;
+    const { transport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        reads += 1;
+        return {
+          stdout: reads >= 3 ? SCREEN_B_XML : SCREEN_A_XML,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const targetLabel = parseUiHierarchyXml(SCREEN_B_XML).elements[0]?.text ?? "";
+    const okRes = await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "waitForText", text: targetLabel, timeoutMs: 1_000 }],
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    expect(sleeps).toEqual([100, 150]);
+    expect(okRes.steps[0]).toMatchObject({ type: "waitForText", waitMs: 250 });
+
+    // Timeout
+    await expect(
+      runUiActions(transport, "PIX-001", {
+        actions: [{ type: "waitForText", text: "Nunca Aparece", timeoutMs: 220 }],
+        sleep: async () => undefined,
+      }),
+    ).rejects.toMatchObject({ code: "ELEMENT_NOT_FOUND", retryable: true });
+
+    // POLICY_BLOCKED stops immediately
+    let checks = 0;
+    const blockedSleeps: number[] = [];
+    const { transport: sensitiveTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        checks += 1;
+        return {
+          stdout: checks >= 2 ? SENSITIVE_ACTIVITIES_DUMP : SAFE_ACTIVITIES_DUMP,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: SCREEN_A_XML, stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(sensitiveTransport, "PIX-001", {
+        actions: [{ type: "waitForText", text: "Algo", timeoutMs: 5_000 }],
+        sleep: async (ms) => {
+          blockedSleeps.push(ms);
+        },
+      }),
+    ).rejects.toMatchObject({ code: "POLICY_BLOCKED", retryable: false });
+    expect(blockedSleeps).toEqual([]);
+  });
+
+  it("uses UiDaemon wait_settle for thenSnapshot when available (zero sleep polling)", async () => {
+    const sleeps: number[] = [];
+    const waitSettleSpy = vi.fn(async () => ({
+      ok: true as const,
+      op: "wait_settle" as const,
+      package: "com.example.notes",
+      activity: "",
+      rotation: 0,
+      totalNodes: 1,
+      settled: true,
+      timedOut: false,
+      eventsEnabled: true,
+      elapsedMs: 185,
+      nodes: [
+        {
+          class: "android.widget.TextView",
+          text: "Carregado",
+          contentDesc: "",
+          resourceId: "",
+          bounds: [10, 20, 200, 80] as const,
+          clickable: false,
+          scrollable: false,
+          focused: false,
+          enabled: true,
+          password: false,
+          checkable: false,
+          checked: false,
+        },
+      ],
+    }));
+
+    const fakeDaemonManager = {
+      isAvailable: vi.fn(async () => true),
+      waitSettle: waitSettleSpy,
+      captureTree: vi.fn(async () => {
+        throw new Error("should not call captureTree when wait_settle succeeds");
+      }),
+    } as unknown as UiDaemonManager;
+
+    const { transport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const res = await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "tap", x: 10, y: 20 }],
+      thenSnapshot: true,
+      settleTimeoutMs: 1_500,
+      uiDaemonManager: fakeDaemonManager,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    expect(waitSettleSpy).toHaveBeenCalledTimes(1);
+    expect(sleeps).toEqual([]);
+    expect(res.snapshot?.elements[0]?.text).toBe("Carregado");
   });
 });

@@ -24,16 +24,19 @@ import {
 } from "./scrcpy.js";
 import {
   DEFAULT_MAX_UI_NODES,
+  captureSettledUiSnapshotInQueue,
   captureUiSnapshotWithContextInQueue,
   resolveUiAccessOptions,
+  type CaptureSettledUiSnapshotOptions,
   type CaptureUiSnapshotOptions,
+  type UiBounds,
   type UiElement,
   type UiGuardOptions,
   type UiSnapshot,
   type UiSnapshotCache,
   type UiSnapshotWithContext,
 } from "./snapshot.js";
-import type { UiDaemonManager, UiDaemonMode } from "./ui-daemon.js";
+import { resolveUiDaemonMode, type UiDaemonManager, type UiDaemonMode } from "./ui-daemon.js";
 
 const UI_REF_RE = /^e[1-9]\d*$/;
 const ANDROID_KEY_NAME_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -41,6 +44,14 @@ const ANDROID_KEY_DIGITS_RE = /^\d+$/;
 const MAX_BATCH_ACTIONS = 50;
 const MAX_COORD = 100_000;
 const MAX_WAIT_MS = 10_000;
+const MIN_WAIT_FOR_TEXT_MS = 200;
+const DEFAULT_WAIT_FOR_TEXT_MS = 3_000;
+const MAX_TEXT_MATCH_LENGTH = 200;
+const MAX_TEXT_MATCH_INDEX = 100;
+const TYPE_INTO_EDITABLE_FOCUS_TIMEOUT_MS = 200;
+const TYPE_INTO_TRANSITION_FOCUS_TIMEOUT_MS = 1_200;
+const MAX_FALLBACK_CLEAR_KEYS = 64;
+const DEFAULT_FALLBACK_CLEAR_KEYS = 32;
 const MAX_SWIPE_DURATION_MS = 10_000;
 const MAX_TYPE_LENGTH = 1_000;
 const INPUT_FAILURE_RE =
@@ -153,6 +164,19 @@ const TapActionSchema = z
     }
   });
 
+const TapTextActionSchema = z
+  .object({
+    type: z.literal("tapText"),
+    text: z
+      .string()
+      .min(1, 'Action "tapText" requires non-empty text.')
+      .max(MAX_TEXT_MATCH_LENGTH, `Action "tapText" text must be at most ${MAX_TEXT_MATCH_LENGTH} characters.`)
+      .refine((value) => value.trim().length > 0, 'Action "tapText" text cannot be blank whitespace.'),
+    exact: z.boolean().optional(),
+    index: z.number().int().min(0).max(MAX_TEXT_MATCH_INDEX).optional(),
+  })
+  .strict();
+
 const TypeActionSchema = z
   .object({
     type: z.literal("type"),
@@ -169,6 +193,71 @@ const TypeActionSchema = z
         'Action "type" text cannot contain literal "%s" because Android input text interprets it as a space.',
       ),
     ref: z.string().regex(UI_REF_RE, 'Element ref must match "e1", "e2", ...').optional(),
+  })
+  .strict();
+
+const TypeIntoActionSchema = z
+  .object({
+    type: z.literal("typeInto"),
+    text: z
+      .string()
+      .min(1, 'Action "typeInto" requires non-empty text.')
+      .max(MAX_TYPE_LENGTH, `Action "typeInto" text must be at most ${MAX_TYPE_LENGTH} characters.`)
+      .refine(
+        (value) => !hasDisallowedTypeChars(value),
+        'Action "typeInto" text cannot contain NUL, CR, LF, or ASCII control characters.',
+      )
+      .refine(
+        (value) => !value.includes("%s"),
+        'Action "typeInto" text cannot contain literal "%s" because Android input text interprets it as a space.',
+      ),
+    ref: z.string().regex(UI_REF_RE, 'Element ref must match "e1", "e2", ...').optional(),
+    textMatch: z
+      .string()
+      .min(1, 'Action "typeInto" textMatch must be non-empty.')
+      .max(MAX_TEXT_MATCH_LENGTH, `Action "typeInto" textMatch must be at most ${MAX_TEXT_MATCH_LENGTH} characters.`)
+      .refine((value) => value.trim().length > 0, 'Action "typeInto" textMatch cannot be blank whitespace.')
+      .optional(),
+    exact: z.boolean().optional(),
+    submit: z.boolean().optional(),
+    clearFirst: z.boolean().optional(),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    const hasRef = val.ref !== undefined;
+    const hasTextMatch = val.textMatch !== undefined;
+    if (hasRef && hasTextMatch) {
+      ctx.addIssue({
+        code: "custom",
+        message: 'Action "typeInto" cannot specify both "ref" and "textMatch".',
+      });
+      return;
+    }
+    if (!hasRef && !hasTextMatch) {
+      ctx.addIssue({
+        code: "custom",
+        message: 'Action "typeInto" requires either "ref" or "textMatch".',
+      });
+      return;
+    }
+    if (hasRef && val.exact !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        message: 'Action "typeInto" cannot specify "exact" when targeting by "ref".',
+      });
+    }
+  });
+
+const WaitForTextActionSchema = z
+  .object({
+    type: z.literal("waitForText"),
+    text: z
+      .string()
+      .min(1, 'Action "waitForText" requires non-empty text.')
+      .max(MAX_TEXT_MATCH_LENGTH, `Action "waitForText" text must be at most ${MAX_TEXT_MATCH_LENGTH} characters.`)
+      .refine((value) => value.trim().length > 0, 'Action "waitForText" text cannot be blank whitespace.'),
+    exact: z.boolean().optional(),
+    timeoutMs: z.number().int().min(MIN_WAIT_FOR_TEXT_MS).max(MAX_WAIT_MS).optional(),
   })
   .strict();
 
@@ -199,7 +288,10 @@ const WaitActionSchema = z
 
 export const UiActionSchema = z.discriminatedUnion("type", [
   TapActionSchema,
+  TapTextActionSchema,
   TypeActionSchema,
+  TypeIntoActionSchema,
+  WaitForTextActionSchema,
   SwipeActionSchema,
   KeyActionSchema,
   WaitActionSchema,
@@ -317,6 +409,141 @@ function assertInputCommandSucceeded(
 
 const MAX_REF_CENTER_DRIFT_PX = 24;
 const MAX_REF_SIZE_DRIFT_RATIO = 0.25;
+const ANCESTOR_CONTAIN_TOLERANCE_PX = 2;
+
+export function normalizeUiMatchText(raw: string): string {
+  return raw.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().trim();
+}
+
+function getElementMatchKind(
+  element: UiElement,
+  normalizedQuery: string,
+  exact: boolean,
+): "exact" | "substring" | null {
+  const normText = normalizeUiMatchText(element.text);
+  const normDesc = normalizeUiMatchText(element.contentDesc);
+  if (
+    (normText.length > 0 && normText === normalizedQuery) ||
+    (normDesc.length > 0 && normDesc === normalizedQuery)
+  ) {
+    return "exact";
+  }
+  if (exact) {
+    return null;
+  }
+  if (
+    (normText.length > 0 && normText.includes(normalizedQuery)) ||
+    (normDesc.length > 0 && normDesc.includes(normalizedQuery))
+  ) {
+    return "substring";
+  }
+  return null;
+}
+
+function boundsContainWithTolerance(outer: UiBounds, inner: UiBounds): boolean {
+  return (
+    outer.left <= inner.left + ANCESTOR_CONTAIN_TOLERANCE_PX &&
+    outer.top <= inner.top + ANCESTOR_CONTAIN_TOLERANCE_PX &&
+    outer.right >= inner.right - ANCESTOR_CONTAIN_TOLERANCE_PX &&
+    outer.bottom >= inner.bottom - ANCESTOR_CONTAIN_TOLERANCE_PX
+  );
+}
+
+function boundsArea(bounds: UiBounds): number {
+  return Math.max(0, bounds.right - bounds.left) * Math.max(0, bounds.bottom - bounds.top);
+}
+
+function findNearestClickableAncestor(
+  elements: readonly UiElement[],
+  target: UiElement,
+): UiElement | null {
+  let best: UiElement | null = null;
+  let bestArea = Number.POSITIVE_INFINITY;
+  for (const candidate of elements) {
+    if (candidate.ref === target.ref || !candidate.clickable || !candidate.enabled) {
+      continue;
+    }
+    if (!boundsContainWithTolerance(candidate.bounds, target.bounds)) {
+      continue;
+    }
+    const area = boundsArea(candidate.bounds);
+    if (area < bestArea) {
+      bestArea = area;
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+export function findUiTextMatches(
+  elements: readonly UiElement[],
+  rawQuery: string,
+  options: { readonly exact?: boolean; readonly preferEditable?: boolean } = {},
+): readonly UiElement[] {
+  const normalizedQuery = normalizeUiMatchText(rawQuery);
+  if (normalizedQuery.length === 0) {
+    return [];
+  }
+  const exact = options.exact === true;
+  const preferEditable = options.preferEditable === true;
+
+  const ranked: Array<{ readonly element: UiElement; readonly tier: number; readonly order: number }> = [];
+
+  for (let i = 0; i < elements.length; i += 1) {
+    const el = elements[i];
+    if (el === undefined || !el.enabled) {
+      continue;
+    }
+    const matchKind = getElementMatchKind(el, normalizedQuery, exact);
+    if (matchKind === null) {
+      continue;
+    }
+    const isExact = matchKind === "exact";
+
+    if (preferEditable && el.editable) {
+      ranked.push({ element: el, tier: isExact ? 0 : 1, order: i });
+      continue;
+    }
+
+    if (el.clickable) {
+      ranked.push({
+        element: el,
+        tier: preferEditable ? (isExact ? 2 : 3) : isExact ? 0 : 1,
+        order: i,
+      });
+      continue;
+    }
+
+    const ancestor = findNearestClickableAncestor(elements, el);
+    if (ancestor !== null) {
+      ranked.push({
+        element: ancestor,
+        tier: preferEditable ? (isExact ? 2 : 3) : isExact ? 0 : 1,
+        order: i,
+      });
+      continue;
+    }
+
+    ranked.push({
+      element: el,
+      tier: preferEditable ? (isExact ? 4 : 5) : isExact ? 2 : 3,
+      order: i,
+    });
+  }
+
+  ranked.sort((a, b) => a.tier - b.tier || a.order - b.order);
+
+  const seen = new Set<string>();
+  const result: UiElement[] = [];
+  for (const item of ranked) {
+    if (seen.has(item.element.ref)) {
+      continue;
+    }
+    seen.add(item.element.ref);
+    result.push(item.element);
+  }
+  return result;
+}
 
 function isCompatibleRefTarget(
   original: UiElement,
@@ -512,7 +739,9 @@ export async function runUiActions(
 
   return transport.enqueue(device.serial, async () => {
     const anyActionUsesRef = actions.some(
-      (action) => (action.type === "tap" || action.type === "type") && action.ref !== undefined,
+      (action) =>
+        (action.type === "tap" || action.type === "type" || action.type === "typeInto") &&
+        action.ref !== undefined,
     );
     const needsInitialSnapshot = expectedStateHash !== undefined || anyActionUsesRef;
 
@@ -631,7 +860,7 @@ export async function runUiActions(
     const resolveRefElement = async (
       ref: string,
       stepIndex: number,
-      actionType: "tap" | "type",
+      actionType: "tap" | "type" | "typeInto",
     ): Promise<UiElement> => {
       const original = initialSnapshot?.elements.find((element) => element.ref === ref);
       if (original === undefined) {
@@ -829,7 +1058,7 @@ export async function runUiActions(
       ) {
         const allRefsPresent = actions.every(
           (action) =>
-            (action.type !== "tap" && action.type !== "type") ||
+            (action.type !== "tap" && action.type !== "type" && action.type !== "typeInto") ||
             action.ref === undefined ||
             cached.snapshot.elements.some((element) => element.ref === action.ref),
         );
@@ -906,6 +1135,162 @@ export async function runUiActions(
         throw error;
       }
     }
+
+    const captureLiveSemanticSnapshot = async (
+      stepIndex: number,
+      actionType: "tapText" | "typeInto" | "waitForText",
+    ): Promise<UiSnapshotWithContext> => {
+      if (!stateDirty && initialSnapshot !== null && !hasMutated) {
+        return {
+          snapshot: initialSnapshot,
+          ...(baseWindowContext !== null ? { windowContext: baseWindowContext } : {}),
+          contextChangedDuringCapture: false,
+        };
+      }
+      const captured = await captureUiSnapshotWithContextInQueue(
+        transport,
+        device.serial,
+        snapshotOpts as CaptureUiSnapshotOptions,
+      );
+      if (captured.contextChangedDuringCapture) {
+        throw new PalmoError({
+          code: "STALE_UI_STATE",
+          message: `UI window/activity context changed during live snapshot capture in step ${stepIndex + 1} (${actionType}) after ${executedSteps.length} executed step(s). Re-capture snapshot and retry.`,
+          retryable: true,
+        });
+      }
+      if (!hasMutated && expectedStateHash !== undefined) {
+        assertWindowContextUnchanged(captured.windowContext, stepIndex, actionType);
+      } else if (captured.windowContext !== undefined) {
+        baseWindowContext = captured.windowContext;
+      }
+      guardFresh = true;
+      return captured;
+    };
+
+    const waitForEditableFocus = async (
+      tappedTarget: UiElement,
+    ): Promise<UiElement | null> => {
+      if (tappedTarget.editable && tappedTarget.focused) {
+        return tappedTarget;
+      }
+      const budgetMs = tappedTarget.editable
+        ? TYPE_INTO_EDITABLE_FOCUS_TIMEOUT_MS
+        : TYPE_INTO_TRANSITION_FOCUS_TIMEOUT_MS;
+      const effectiveEnv = options.env ?? options.guardOptions?.env;
+      const daemonMode = resolveUiDaemonMode(effectiveEnv, options.uiDaemonMode);
+      const canUseDaemon =
+        options.uiDaemonManager !== undefined &&
+        daemonMode !== "off" &&
+        (typeof options.uiDaemonManager.isAvailable === "function"
+          ? await options.uiDaemonManager.isAvailable(effectiveEnv)
+          : true);
+
+      if (canUseDaemon && options.uiDaemonManager !== undefined) {
+        try {
+          const settled = await captureSettledUiSnapshotInQueue(transport, device.serial, {
+            ...(snapshotOpts as CaptureSettledUiSnapshotOptions),
+            settleTimeoutMs: budgetMs,
+            quietMs: tappedTarget.editable ? 80 : 120,
+            sleep: sleepImpl,
+          });
+          if (settled.windowContext !== undefined) {
+            baseWindowContext = settled.windowContext;
+          }
+          guardFresh = !settled.contextChangedDuringCapture;
+          const focusedEditable =
+            settled.snapshot.elements.find((el) => el.editable && el.focused) ?? null;
+          return focusedEditable;
+        } catch (error) {
+          if (error instanceof PalmoError && error.code === "POLICY_BLOCKED") {
+            throw error;
+          }
+          // Fall through to short adaptive polling below.
+        }
+      }
+
+      const useWallClock = options.sleep === undefined;
+      const startMs = useWallClock ? Date.now() : 0;
+      let accumulatedSleepMs = 0;
+      let nextDelayMs = 80;
+
+      while (true) {
+        const elapsedMs = useWallClock ? Date.now() - startMs : accumulatedSleepMs;
+        const remainingMs = budgetMs - elapsedMs;
+        if (remainingMs <= 0) {
+          return null;
+        }
+        const delayMs = Math.min(nextDelayMs, remainingMs);
+        await sleepImpl(delayMs);
+        accumulatedSleepMs += delayMs;
+        nextDelayMs = Math.min(160, nextDelayMs + 40);
+
+        let polled: UiSnapshotWithContext;
+        try {
+          polled = await captureUiSnapshotWithContextInQueue(
+            transport,
+            device.serial,
+            snapshotOpts as CaptureUiSnapshotOptions,
+          );
+        } catch (error) {
+          if (error instanceof PalmoError && error.code === "POLICY_BLOCKED") {
+            throw error;
+          }
+          return null;
+        }
+        if (polled.windowContext !== undefined) {
+          baseWindowContext = polled.windowContext;
+        }
+        guardFresh = !polled.contextChangedDuringCapture;
+        const focusedEditable =
+          polled.snapshot.elements.find((el) => el.editable && el.focused) ?? null;
+        if (focusedEditable !== null) {
+          return focusedEditable;
+        }
+      }
+    };
+
+    const clearFocusedField = async (
+      stepIndex: number,
+      focusedEditable: UiElement | null,
+    ): Promise<void> => {
+      await ensureGuardFresh(stepIndex, "typeInto", undefined, true);
+      const comboCmd = buildShellCommand([
+        "input",
+        "keycombination",
+        "KEYCODE_CTRL_LEFT",
+        "KEYCODE_A",
+      ]);
+      const comboRes = await transport.shell(device.serial, comboCmd, shellOpts);
+      const comboOutput = `${comboRes.stderr}\n${comboRes.stdout}`;
+      const comboFailed =
+        (comboRes.exitCode !== null && comboRes.exitCode !== 0) ||
+        comboRes.truncated ||
+        INPUT_FAILURE_RE.test(comboRes.stderr) ||
+        INPUT_FAILURE_RE.test(comboRes.stdout) ||
+        /\b(?:Unknown|Invalid)\s+(?:command|argument)/i.test(comboOutput);
+
+      if (!comboFailed) {
+        const delCmd = buildShellCommand(["input", "keyevent", "KEYCODE_DEL"]);
+        const delRes = await transport.shell(device.serial, delCmd, shellOpts);
+        assertInputCommandSucceeded(delRes, stepIndex, "typeInto", executedSteps.length, true);
+        return;
+      }
+
+      // Fallback for Android 11 (SDK 30) where `input keycombination` is unavailable.
+      const moveEndCmd = buildShellCommand(["input", "keyevent", "KEYCODE_MOVE_END"]);
+      const moveEndRes = await transport.shell(device.serial, moveEndCmd, shellOpts);
+      assertInputCommandSucceeded(moveEndRes, stepIndex, "typeInto", executedSteps.length, true);
+
+      const delCount =
+        focusedEditable !== null && focusedEditable.text.length > 0
+          ? Math.min(focusedEditable.text.length, MAX_FALLBACK_CLEAR_KEYS)
+          : DEFAULT_FALLBACK_CLEAR_KEYS;
+      const delArgv = ["input", "keyevent", ...Array.from({ length: delCount }, () => "KEYCODE_DEL")];
+      const delCmd = buildShellCommand(delArgv);
+      const delRes = await transport.shell(device.serial, delCmd, shellOpts);
+      assertInputCommandSucceeded(delRes, stepIndex, "typeInto", executedSteps.length, true);
+    };
 
     // Invalidate pre-action cached snapshot and any warm scrcpy display cache before executing steps.
     options.snapshotCache?.invalidate(device.serial);
@@ -990,6 +1375,287 @@ export async function runUiActions(
           step.ref = action.ref;
         }
         executedSteps.push(step);
+        continue;
+      }
+
+      if (action.type === "tapText") {
+        await ensurePreMutationHashUnchanged(i, "tapText");
+        let liveCapture = await captureLiveSemanticSnapshot(i, "tapText");
+        const targetIndex = action.index ?? 0;
+        let matches = findUiTextMatches(liveCapture.snapshot.elements, action.text, {
+          exact: action.exact === true,
+        });
+        let target = matches[targetIndex];
+        if (target === undefined) {
+          throw new PalmoError({
+            code: "ELEMENT_NOT_FOUND",
+            message: `No UI element matching text "${action.text}" (index ${targetIndex}) was found on screen (step ${i + 1}, after ${executedSteps.length} executed step(s)).`,
+            retryable: true,
+          });
+        }
+
+        const tapSessionResult = await acquireScrcpySession(i, "tapText", {
+          allowSamePackageTransition: hasMutated,
+        });
+        if (tapSessionResult.reconnected) {
+          stateDirty = true;
+          liveCapture = await captureLiveSemanticSnapshot(i, "tapText");
+          matches = findUiTextMatches(liveCapture.snapshot.elements, action.text, {
+            exact: action.exact === true,
+          });
+          target = matches[targetIndex];
+          if (target === undefined) {
+            throw new PalmoError({
+              code: "ELEMENT_NOT_FOUND",
+              message: `UI element matching text "${action.text}" (index ${targetIndex}) disappeared after scrcpy reconnect (step ${i + 1}, after ${executedSteps.length} executed step(s)).`,
+              retryable: true,
+            });
+          }
+          await ensureGuardFresh(i, "tapText", target.ref, hasMutated);
+        }
+
+        const targetX = target.center.x;
+        const targetY = target.center.y;
+        let stepCommand: string;
+        if (tapSessionResult.session !== null) {
+          await runOnScrcpySession(tapSessionResult.session, i, "tapText", (session) =>
+            session.tap(targetX, targetY),
+          );
+          stepCommand = `scrcpy:tap(${targetX},${targetY})`;
+        } else {
+          const cmd = buildShellCommand(["input", "tap", String(targetX), String(targetY)]);
+          const res = await transport.shell(device.serial, cmd, shellOpts);
+          assertInputCommandSucceeded(res, i, "tapText", executedSteps.length);
+          stepCommand = cmd;
+        }
+
+        hasMutated = true;
+        stateDirty = true;
+        guardFresh = false;
+        executedSteps.push({
+          index: i,
+          type: "tapText",
+          ref: target.ref,
+          command: stepCommand,
+        });
+        continue;
+      }
+
+      if (action.type === "waitForText") {
+        const timeoutMs = action.timeoutMs ?? DEFAULT_WAIT_FOR_TEXT_MS;
+        const exact = action.exact === true;
+        const useWallClock = options.sleep === undefined;
+        const startMs = useWallClock ? Date.now() : 0;
+        let accumulatedSleepMs = 0;
+        let nextDelayMs = 100;
+        let sawValidSnapshot = false;
+        let lastError: unknown;
+
+        while (true) {
+          let captured: UiSnapshotWithContext | undefined;
+          try {
+            captured = await captureUiSnapshotWithContextInQueue(
+              transport,
+              device.serial,
+              snapshotOpts as CaptureUiSnapshotOptions,
+            );
+            sawValidSnapshot = true;
+          } catch (error) {
+            if (error instanceof PalmoError && error.code === "POLICY_BLOCKED") {
+              throw error;
+            }
+            lastError = error;
+          }
+
+          if (captured !== undefined) {
+            if (captured.windowContext !== undefined) {
+              baseWindowContext = captured.windowContext;
+            }
+            const matches = findUiTextMatches(captured.snapshot.elements, action.text, { exact });
+            if (matches.length > 0) {
+              const waitedMs = useWallClock ? Math.max(0, Date.now() - startMs) : accumulatedSleepMs;
+              stateDirty = true;
+              guardFresh = false;
+              executedSteps.push({
+                index: i,
+                type: "waitForText",
+                waitMs: waitedMs,
+              });
+              break;
+            }
+          }
+
+          const elapsedMs = useWallClock ? Date.now() - startMs : accumulatedSleepMs;
+          const remainingMs = timeoutMs - elapsedMs;
+          if (remainingMs <= 0) {
+            if (!sawValidSnapshot && lastError !== undefined) {
+              throw lastError;
+            }
+            throw new PalmoError({
+              code: "ELEMENT_NOT_FOUND",
+              message: `Timed out after ${timeoutMs}ms waiting for text "${action.text}" (step ${i + 1}, after ${executedSteps.length} executed step(s)).`,
+              retryable: true,
+            });
+          }
+
+          const delayMs = Math.min(nextDelayMs, remainingMs);
+          await sleepImpl(delayMs);
+          accumulatedSleepMs += delayMs;
+          nextDelayMs = Math.min(200, nextDelayMs + 50);
+        }
+        continue;
+      }
+
+      if (action.type === "typeInto") {
+        let target: UiElement;
+        if (action.ref !== undefined) {
+          target = await resolveRefElement(action.ref, i, "typeInto");
+          await ensureGuardFresh(i, "typeInto", action.ref);
+        } else {
+          await ensurePreMutationHashUnchanged(i, "typeInto");
+          const liveCapture = await captureLiveSemanticSnapshot(i, "typeInto");
+          const matches = findUiTextMatches(liveCapture.snapshot.elements, action.textMatch!, {
+            exact: action.exact === true,
+            preferEditable: true,
+          });
+          const first = matches[0];
+          if (first === undefined) {
+            throw new PalmoError({
+              code: "ELEMENT_NOT_FOUND",
+              message: `No UI input matching "${action.textMatch!}" was found on screen (step ${i + 1}, after ${executedSteps.length} executed step(s)).`,
+              retryable: true,
+            });
+          }
+          target = first;
+        }
+
+        const focusSessionResult = await acquireScrcpySession(
+          i,
+          "typeInto",
+          action.ref !== undefined
+            ? { ref: action.ref }
+            : { allowSamePackageTransition: hasMutated },
+        );
+        if (focusSessionResult.reconnected) {
+          if (action.ref !== undefined) {
+            target = await resolveRefElement(action.ref, i, "typeInto");
+          } else {
+            stateDirty = true;
+            const liveCapture = await captureLiveSemanticSnapshot(i, "typeInto");
+            const matches = findUiTextMatches(liveCapture.snapshot.elements, action.textMatch!, {
+              exact: action.exact === true,
+              preferEditable: true,
+            });
+            const revalidated = matches[0];
+            if (revalidated === undefined) {
+              throw new PalmoError({
+                code: "ELEMENT_NOT_FOUND",
+                message: `UI input matching "${action.textMatch!}" disappeared after scrcpy reconnect (step ${i + 1}, after ${executedSteps.length} executed step(s)).`,
+                retryable: true,
+              });
+            }
+            target = revalidated;
+          }
+          await ensureGuardFresh(i, "typeInto", action.ref ?? target.ref, hasMutated);
+        }
+
+        if (focusSessionResult.session !== null) {
+          await runOnScrcpySession(focusSessionResult.session, i, "typeInto", (session) =>
+            session.tap(target.center.x, target.center.y),
+          );
+        } else {
+          const focusCmd = buildShellCommand([
+            "input",
+            "tap",
+            String(target.center.x),
+            String(target.center.y),
+          ]);
+          const focusRes = await transport.shell(device.serial, focusCmd, shellOpts);
+          assertInputCommandSucceeded(focusRes, i, "typeInto", executedSteps.length);
+        }
+
+        hasMutated = true;
+        stateDirty = true;
+        guardFresh = false;
+
+        const focusedEditable = await waitForEditableFocus(target);
+
+        if (action.clearFirst === true) {
+          await clearFocusedField(i, focusedEditable);
+          guardFresh = false;
+        }
+
+        await ensureGuardFresh(i, "typeInto", action.ref, true);
+        const textResult = await acquireScrcpySession(i, "typeInto", {
+          allowSamePackageTransition: true,
+        });
+        if (textResult.reconnected) {
+          await ensureGuardFresh(i, "typeInto", action.ref, true);
+        }
+
+        let stepCommand: string;
+        if (textResult.session !== null) {
+          await runOnScrcpySession(
+            textResult.session,
+            i,
+            "typeInto",
+            (session) => session.type(action.text),
+            true,
+          );
+          stepCommand = "scrcpy:type(<redacted>)";
+        } else {
+          const textCmd = buildInputTextCommand(action.text);
+          let textRes: ShellExecResult;
+          try {
+            textRes = await transport.shell(device.serial, textCmd, shellOpts);
+          } catch (error) {
+            const code = error instanceof PalmoError ? error.code : "ADB_COMMAND_FAILED";
+            const retryable = error instanceof PalmoError ? error.retryable : true;
+            throw new PalmoError({
+              code,
+              message: `UI action step ${i + 1} (typeInto) failed after ${executedSteps.length} executed step(s) (input text redacted).`,
+              retryable,
+            });
+          }
+          assertInputCommandSucceeded(textRes, i, "typeInto", executedSteps.length, true);
+          stepCommand = "'input' 'text' <redacted>";
+        }
+
+        if (action.submit === true) {
+          guardFresh = false;
+          await ensureGuardFresh(i, "typeInto", action.ref, true);
+          const forceAdbEnter =
+            requestedDriver === "auto" && useScrcpy && resolveAndroidKeyCode("ENTER") === null;
+          usedAdbForKey ||= forceAdbEnter;
+          const enterSession = forceAdbEnter
+            ? null
+            : (
+                await acquireScrcpySession(i, "typeInto", {
+                  allowSamePackageTransition: true,
+                })
+              ).session;
+          if (enterSession !== null) {
+            await runOnScrcpySession(enterSession, i, "typeInto", (session) =>
+              session.key("ENTER"),
+            );
+            stepCommand = `${stepCommand}+scrcpy:key(ENTER)`;
+          } else {
+            const enterCmd = buildShellCommand(["input", "keyevent", "ENTER"]);
+            const enterRes = await transport.shell(device.serial, enterCmd, shellOpts);
+            assertInputCommandSucceeded(enterRes, i, "typeInto", executedSteps.length, true);
+            stepCommand = `${stepCommand}+'input' 'keyevent' 'ENTER'`;
+          }
+        }
+
+        hasMutated = true;
+        stateDirty = true;
+        guardFresh = false;
+        executedSteps.push({
+          index: i,
+          type: "typeInto",
+          ref: action.ref ?? target.ref,
+          command: stepCommand,
+        });
         continue;
       }
 
@@ -1187,68 +1853,23 @@ export async function runUiActions(
     let finalSnapshot: UiSnapshot | undefined;
     if (options.thenSnapshot === true) {
       const settleTimeoutMs = options.settleTimeoutMs ?? 0;
-      let finalCapture = await captureUiSnapshotWithContextInQueue(
-        transport,
-        device.serial,
-        snapshotOpts as CaptureUiSnapshotOptions,
-      );
+      const settled = await captureSettledUiSnapshotInQueue(transport, device.serial, {
+        ...(snapshotOpts as CaptureSettledUiSnapshotOptions),
+        settleTimeoutMs,
+        sleep: sleepImpl,
+      });
 
-      let settleAbortedByError = false;
-      if (settleTimeoutMs > 0) {
-        const useWallClock = options.sleep === undefined;
-        const startMs = useWallClock ? Date.now() : 0;
-        let accumulatedSleepMs = 0;
-        let nextDelayMs = 100;
-
-        while (true) {
-          const elapsedMs = useWallClock ? Date.now() - startMs : accumulatedSleepMs;
-          const remainingMs = settleTimeoutMs - elapsedMs;
-          if (remainingMs <= 0) {
-            break;
-          }
-          const delayMs = Math.min(nextDelayMs, remainingMs);
-          await sleepImpl(delayMs);
-          accumulatedSleepMs += delayMs;
-          nextDelayMs = Math.min(200, nextDelayMs + 50);
-
-          let nextCapture: UiSnapshotWithContext;
-          try {
-            nextCapture = await captureUiSnapshotWithContextInQueue(
-              transport,
-              device.serial,
-              snapshotOpts as CaptureUiSnapshotOptions,
-            );
-          } catch (error) {
-            if (error instanceof PalmoError && error.code === "POLICY_BLOCKED") {
-              throw error;
-            }
-            // Keep the last valid post-action snapshot on transient dump/ADB errors
-            // so callers do not retry the already-executed mutation (double-tap risk).
-            settleAbortedByError = true;
-            break;
-          }
-          const settled =
-            !nextCapture.contextChangedDuringCapture &&
-            !finalCapture.contextChangedDuringCapture &&
-            nextCapture.snapshot.stateHash === finalCapture.snapshot.stateHash;
-          finalCapture = nextCapture;
-          if (settled) {
-            break;
-          }
-        }
-      }
-
-      finalSnapshot = finalCapture.snapshot;
+      finalSnapshot = settled.snapshot;
       if (
-        !settleAbortedByError &&
+        !settled.settleAbortedByError &&
         options.snapshotCache !== undefined &&
-        !finalCapture.contextChangedDuringCapture &&
+        !settled.contextChangedDuringCapture &&
         accessOptions.mode === "strict" &&
-        finalCapture.windowContext !== undefined
+        settled.windowContext !== undefined
       ) {
         options.snapshotCache.set(device.serial, {
-          snapshot: finalCapture.snapshot,
-          windowContext: finalCapture.windowContext,
+          snapshot: settled.snapshot,
+          windowContext: settled.windowContext,
           maxNodes: resolvedMaxNodes,
           guardMode: accessOptions.mode,
         });
