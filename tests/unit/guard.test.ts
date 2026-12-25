@@ -2057,7 +2057,9 @@ describe("UiWindowContext and IME detection", () => {
   });
 
   it.each(["missingAct", "missingWin", "duplicateAct", "duplicateWin", "reversed", "junk",
-    "actRc", "winRc", "truncated", "exit", "nullExit"])("fails closed on %s", async fault => {
+    "actRc", "winRc", "truncated", "exit", "valid"].flatMap(fault => [
+      { fault, legacy: false }, { fault, legacy: true },
+    ]))("checks framed output for $fault (legacy=$legacy)", async ({ fault, legacy }) => {
     const { transport } = makeMockTransport(() => { throw new Error("unexpected"); });
     const shell: AdbTransport["shell"] = async (_, cmd) => {
       const nonce = /ACT_RC_([a-f0-9]+)/.exec(String(cmd))?.[1];
@@ -2068,11 +2070,11 @@ describe("UiWindowContext and IME detection", () => {
         (fault === "duplicateAct" ? act : fault === "duplicateWin" ? win : "") +
         (fault === "missingWin" ? "" : fault === "reversed" ? act : win) +
         (fault === "junk" ? "bad" : "");
-      return { stdout, stderr: "", truncated: fault === "truncated",
-        exitCode: fault === "exit" ? 1 : fault === "nullExit" ? null : 0 };
+      return { stdout: legacy ? stdout.replaceAll("\n", "\r\n") : stdout, stderr: "", truncated: fault === "truncated",
+        exitCode: fault === "exit" ? 1 : legacy ? null : 0 };
     };
     await expect(checkUiAccess({ ...transport, shell }, "DEV-1", { mode: "strict" }))
-      .resolves.toMatchObject({ allowed: false, reason: "DUMP_PARSE_FAILED" });
+      .resolves.toMatchObject(fault === "valid" ? { allowed: true } : { allowed: false, reason: "DUMP_PARSE_FAILED" });
   });
 
   it("fails closed on shell rejection", async () => {

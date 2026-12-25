@@ -521,15 +521,21 @@ describe("UiDaemonManager warmUp", () => {
     return new UiDaemonSession({ serial: "MOCK-001", process: fake.proc });
   }
 
-  it.each(["shell", "legacy", "mock"])("checks the DEX with an occupied queue and reuses the session (%s)", async (protocol) => {
+  it.each(["shell", "legacy", "mock", "retry"])("checks the DEX with an occupied queue and reuses the session (%s)", async (protocol) => {
     const dataDir = createTempDir();
     const { sha256 } = writeFakeDex(dataDir);
     const result = { stdout: sha256, stderr: "", exitCode: 0, truncated: false };
     const spawnWaitText = vi.fn(async () => protocol === "legacy" ? result.stdout : result);
     const close = vi.fn(async () => undefined);
+    if (protocol === "retry") spawnWaitText.mockRejectedValueOnce(new Error("transient"));
+    const write = vi.fn(async ({ file }: { file: ReadableStream<Uint8Array> }) => {
+      await file.pipeTo(new WritableStream());
+    });
     const adb = {
+      sync: async () => ({ write, dispose: async () => undefined }),
       subprocess: {
-        shellProtocol: protocol === "shell" ? { isSupported: true, spawnWaitText } : undefined,
+        shellProtocol: protocol === "shell" || protocol === "retry" ? { isSupported: true, spawnWaitText }
+          : { isSupported: false, spawnWaitText: async () => { throw new Error("unsupported"); } },
         noneProtocol: protocol === "legacy" ? { spawnWaitText } : {},
       },
       disconnected: new Promise<void>(() => {}), close,
@@ -547,6 +553,7 @@ describe("UiDaemonManager warmUp", () => {
         expect(await warming).toBe(true);
         expect(await manager.getSession(transport, "MOCK-001")).toBe(session);
       });
+      expect(write).toHaveBeenCalledTimes(protocol === "retry" ? 1 : 0);
       if (protocol === "mock") {
         expect(transport.shell).toHaveBeenCalledWith(
           "MOCK-001", expect.stringContaining("sha256sum"), expect.objectContaining({ allowConcurrent: true }),

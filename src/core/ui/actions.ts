@@ -895,19 +895,20 @@ export async function runUiActions(
       ref?: string,
       allowSamePackageTransition = false,
     ): void => {
+      const baseline = allowSamePackageTransition ? baseWindowContext : initialWindowContext;
       if (
         accessOptions.mode !== "strict" ||
-        baseWindowContext === null ||
+        baseline === null ||
         currentContext === undefined
       ) {
         return;
       }
-      if (areUiWindowContextsEquivalent(baseWindowContext, currentContext)) {
+      if (areUiWindowContextsEquivalent(baseline, currentContext)) {
         return;
       }
       if (
         allowSamePackageTransition &&
-        isSamePackageUiTransitionAllowed(baseWindowContext, currentContext)
+        isSamePackageUiTransitionAllowed(baseline, currentContext)
       ) {
         return;
       }
@@ -1271,6 +1272,8 @@ export async function runUiActions(
       }
     }
 
+    // Semantic navigation may advance baseWindowContext, but coordinates and refs stay pinned.
+    const initialWindowContext = baseWindowContext;
     let lastKnownElements: readonly UiElement[] = [];
     let lastKnownWindowContext: UiWindowContext | null = null;
 

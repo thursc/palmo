@@ -342,7 +342,7 @@ const UndoInputSchema = z
 
 const UiSnapshotInputSchema = z
   .object({
-    sinceStateHash: z.string().min(1).optional().describe(
+    sinceStateHash: OptionalNonEmptyStringSchema.describe(
       "Return changes since this cached stateHash, or compact with deltaFallback if unavailable.",
     ),
     mode: z
@@ -1002,7 +1002,10 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
               const serial = targetSerial;
               // Managers own pending sessions through closeAll. Neither warm-up gates launch.
               void Promise.allSettled([
-                Promise.resolve().then(() => getUiDaemonManager().warmUp(serial, { transport })),
+                Promise.resolve().then(() => getUiDaemonManager().warmUp(serial, {
+                  transport,
+                  ...(deps.env !== undefined ? { env: deps.env } : {}),
+                })),
                 Promise.resolve().then(() => getScrcpyManager().warmUp(serial, { transport })),
               ]);
             }
@@ -1503,6 +1506,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
       if (args.mode === "screenshot") {
         assertDisallowedFields('ui_snapshot mode="screenshot"', {
           maxNodes: args.maxNodes,
+          sinceStateHash: args.sinceStateHash,
           format: args.format,
         });
         const screenshotOpts: {

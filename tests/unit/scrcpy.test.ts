@@ -932,7 +932,8 @@ describe("ScrcpySessionManager warmUp", () => {
     const adb = {
       sync: vi.fn(), createSocket: vi.fn(), reverse: {}, disconnected: pending,
       subprocess: {
-        shellProtocol: protocol === "shell" ? { isSupported: true, spawnWaitText } : undefined,
+        shellProtocol: protocol === "shell" ? { isSupported: true, spawnWaitText }
+          : { isSupported: false, spawnWaitText: async () => { throw new Error("unsupported"); } },
         noneProtocol: protocol === "legacy" ? { spawnWaitText } : {},
       },
       close: vi.fn(async () => undefined),

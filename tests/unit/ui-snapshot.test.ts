@@ -1471,6 +1471,15 @@ describe("compact noise reduction", () => {
 describe("formatDeltaUiSnapshot", () => {
   const rows = Array.from({ length: 30 }, (_, i) => row(i));
 
+  it("splits equal offsets at removed refs", () => {
+    const [a, b, c, banner, button] = ["A", "B", "C", "Banner", "NewBtn"].map(
+      (text, index) => ({ ...row(index), text }),
+    );
+    const delta = formatDeltaUiSnapshot(makeSnapshot([a!, b!, c!]), makeSnapshot([banner!, a!, button!, c!]));
+    expect(delta.removed).toEqual(["e2"]);
+    expect(delta.refShifts).toEqual(["e1\u2192e2", "e3\u2192e4"]);
+  });
+
   it("returns an empty delta for an identical screen", () => {
     const previous = makeSnapshot(rows);
     const current = makeSnapshot(rows);
@@ -1616,31 +1625,39 @@ describe("UiSnapshotCache history and formatUiSnapshotWithDelta", () => {
 });
 
 describe("daemon wait_settle confirmation", () => {
-  it.each(["stable", "cross", "blocked", "drift"])("handles %s after Activity change", async (scenario) => {
+  it.each(["stable", "cross", "blocked", "drift", "offline"])("handles %s after Activity change", async (scenario) => {
     let read = 0;
-    const { transport } = makeUiMockTransport({
+    const { transport, shellSpy } = makeUiMockTransport({
       shellHandler(cmd) {
         const activity = cmd.includes("activities");
         if (activity) read++;
         let stdout = activity ? SAFE_ACTIVITIES_DUMP : SAFE_WINDOWS_DUMP;
         if (read > 1) stdout = stdout.replaceAll("MainActivity", "SearchActivity");
         if (scenario === "cross" && read > 1) stdout = stdout.replaceAll("com.example.notes", "com.other.app");
-        if (scenario === "blocked" && read === 4 && activity) stdout = SENSITIVE_ACTIVITIES_DUMP;
-        if (scenario === "drift" && read === 4) stdout = stdout.replaceAll("SearchActivity", "ThirdActivity");
+        if (scenario === "blocked" && read === 3 && activity) stdout = SENSITIVE_ACTIVITIES_DUMP;
+        if (scenario === "drift" && read === 3) stdout = stdout.replaceAll("SearchActivity", "ThirdActivity");
         return { stdout, stderr: "", exitCode: 0, truncated: false };
       },
     });
     const tree = { ok: true, package: "com.example.notes", rotation: 0, nodes: [], totalNodes: 0 };
-    const captureTree = vi.fn(async () => ({ ...tree, op: "tree" }));
+    const captureTree = vi.fn(async () => {
+      if (scenario === "offline") throw new Error("daemon offline");
+      return { ...tree, op: "tree" };
+    });
     const manager = { captureTree, waitSettle: async () => ({ ...tree, op: "wait_settle" }) };
     const result = captureSettledUiSnapshotInQueue(transport, "PIX-001", {
-      settleTimeoutMs: 1000, guardOptions: { mode: "strict" },
+      settleTimeoutMs: 1, timeoutMs: 4000, guardOptions: { mode: "strict", timeoutMs: 3000 },
       uiDaemonManager: manager as unknown as import("../../src/core/ui/ui-daemon.js").UiDaemonManager,
     });
     if (scenario === "blocked") await expect(result).rejects.toMatchObject({ code: "POLICY_BLOCKED" });
     else await expect(result).resolves.toMatchObject({
       usedDaemonWaitSettle: true, contextChangedDuringCapture: scenario !== "stable",
     });
+    if (scenario !== "cross") {
+      expect(captureTree).toHaveBeenCalledWith(transport, "PIX-001", expect.objectContaining({ timeoutMs: 4000 }));
+    }
+    expect(read).toBe(scenario === "cross" || scenario === "offline" ? 2 : 3);
+    for (const [, , opts] of shellSpy.mock.calls) expect(opts.timeoutMs).toBe(3000);
     expect(captureTree).toHaveBeenCalledTimes(scenario === "cross" ? 0 : 1);
   });
 });

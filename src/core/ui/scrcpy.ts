@@ -1620,7 +1620,7 @@ async function queryScreenSizeFromWm(
   // A queued launch may already be waiting for this session.
   const { shellProtocol, noneProtocol } = adb.subprocess;
   const query: Promise<{ stdout: string; exitCode: number | null }> =
-    typeof shellProtocol?.spawnWaitText === "function"
+    shellProtocol?.isSupported && typeof shellProtocol.spawnWaitText === "function"
       ? shellProtocol.spawnWaitText("wm size")
       : typeof noneProtocol?.spawnWaitText === "function"
         ? noneProtocol.spawnWaitText("wm size").then((stdout) => ({ stdout, exitCode: null }))

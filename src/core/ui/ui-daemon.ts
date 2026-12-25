@@ -1305,7 +1305,7 @@ async function defaultPushDex(
     const checkCmd = buildShellCommand(["sha256sum", remotePath]);
     const checkTimeout = Math.min(timeoutMs, 5_000);
     const check: Promise<{ stdout: string; exitCode?: number | null; truncated?: boolean }> =
-      typeof subprocess?.shellProtocol?.spawnWaitText === "function"
+      subprocess?.shellProtocol?.isSupported && typeof subprocess.shellProtocol.spawnWaitText === "function"
         ? subprocess.shellProtocol.spawnWaitText(checkCmd)
         : typeof subprocess?.noneProtocol?.spawnWaitText === "function"
           ? subprocess.noneProtocol.spawnWaitText(checkCmd).then((stdout) => ({ stdout }))
@@ -1314,8 +1314,9 @@ async function defaultPushDex(
       code: "UI_DAEMON_TIMEOUT",
       message: `Checking UI daemon DEX timed out after ${checkTimeout}ms.`,
       retryable: true,
-    }));
+    })).catch(() => null);
     if (
+      checkRes !== null &&
       (checkRes.exitCode === 0 || checkRes.exitCode === undefined) &&
       !checkRes.truncated &&
       checkRes.stdout.trim().toLowerCase().split(/\s+/, 1)[0] === sha256

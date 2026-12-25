@@ -1348,6 +1348,8 @@ describe("Palmo MCP server (stdio tools contract)", () => {
         { name: "ui_snapshot", arguments: { mode: "snapshot", maxDimension: 640 } },
         { name: "ui_snapshot", arguments: { mode: "screenshot", maxNodes: 10 } },
         { name: "ui_snapshot", arguments: { mode: "screenshot", format: "compact" } },
+        { name: "ui_snapshot", arguments: { mode: "screenshot", sinceStateHash: "hash" } },
+        { name: "ui_snapshot", arguments: { sinceStateHash: "   " } },
         { name: "ui_act", arguments: { actions: [] } },
         { name: "ui_act", arguments: { actions: [{ type: "tap" }] } },
       ];
@@ -2616,6 +2618,26 @@ describe("Phase 4 launch and snapshot deltas", () => {
     }
     expect(daemonClose).toHaveBeenCalledTimes(1);
     expect(scrcpyClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("forwards the disabled daemon mode during launch", async () => {
+    const { transport } = createMockTransport();
+    const dataDir = createTempDir();
+    const env = { PALMO_UI_DAEMON: "off" };
+    const uiDaemonManager = new UiDaemonManager({ dataDir });
+    const warm = vi.spyOn(uiDaemonManager, "warmUp");
+    const session = vi.spyOn(uiDaemonManager, "getSession");
+    const { client, close } = await connectTestClient({ transport, uiDaemonManager, dataDir, env });
+    try {
+      const res = await client.callTool({ name: "app_manage", arguments: {
+        action: "launch", packageName: "com.example.user", thenSnapshot: true, settleTimeoutMs: 0,
+      } });
+      expect(res.isError).toBeFalsy();
+      expect(warm).toHaveBeenCalledExactlyOnceWith("EMU-001", { transport, env });
+      expect(session).not.toHaveBeenCalled();
+    } finally {
+      await close();
+    }
   });
 
   it("uses compatible pre-action history, reports misses, and preserves full snapshots", async () => {

@@ -627,7 +627,10 @@ function formatUiRefShifts(pairs: readonly UiElementPair[]): string[] {
   const offsetOf = (pair: UiElementPair): number => pair.current.index - pair.previous.index;
   for (const pair of ordered) {
     const run = runs.at(-1);
-    if (run !== undefined && offsetOf(run.last) === offsetOf(pair)) {
+    if (
+      run !== undefined && offsetOf(run.last) === offsetOf(pair) &&
+      pair.previous.index === run.last.previous.index + 1
+    ) {
       run.last = pair;
     } else {
       runs.push({ first: pair, last: pair });
@@ -1524,7 +1527,6 @@ export async function captureSettledUiSnapshotInQueue(
         ? await options.uiDaemonManager.isAvailable(effectiveEnv)
         : true);
     if (daemonAvailable) {
-      const deadline = Date.now() + Math.min(settleTimeoutMs, options.timeoutMs ?? Infinity);
       const preFlight = await assertUiAllowed(transport, serial, accessOptions);
 
       let daemonSettle: Awaited<ReturnType<UiDaemonManager["waitSettle"]>> | undefined;
@@ -1597,24 +1599,22 @@ export async function captureSettledUiSnapshotInQueue(
           contextChangedDuringCapture && preFlight.windowContext && daemonPostFlightContext &&
           isSamePackageUiTransitionAllowed(preFlight.windowContext, daemonPostFlightContext)
         ) {
-          const remaining = () => deadline - Date.now();
-          const confirmGuard = () => assertUiAllowed(transport, serial, {
-            ...accessOptions,
-            timeoutMs: Math.min(accessOptions.timeoutMs ?? Infinity, Math.max(1, remaining())),
-          });
-          if (remaining() <= 0) return result;
-          const before = (await confirmGuard()).windowContext;
-          const timeoutMs = remaining();
-          if (!before || !areUiWindowContextsEquivalent(daemonPostFlightContext, before) || timeoutMs <= 0) {
+          // The post-flight guard is also the pre-flight for this immediate confirmation.
+          // The event wait budget does not bound the independent tree and guard RPCs.
+          const before = daemonPostFlightContext;
+          let tree: Awaited<ReturnType<UiDaemonManager["captureTree"]>>;
+          try {
+            tree = await options.uiDaemonManager.captureTree(transport, serial, {
+              includeInvisible: false,
+              ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+              ...(effectiveEnv !== undefined ? { env: effectiveEnv } : {}),
+            });
+          } catch (error) {
+            if (error instanceof PalmoError && error.code === "POLICY_BLOCKED") throw error;
             return result;
           }
-          const tree = await options.uiDaemonManager.captureTree(transport, serial, {
-            timeoutMs, includeInvisible: false,
-            ...(effectiveEnv !== undefined ? { env: effectiveEnv } : {}),
-          });
-          if (remaining() <= 0) return result;
-          const after = (await confirmGuard()).windowContext;
-          if (after && areUiWindowContextsEquivalent(before, after) && remaining() > 0) {
+          const after = (await assertUiAllowed(transport, serial, accessOptions)).windowContext;
+          if (after && areUiWindowContextsEquivalent(before, after)) {
             return {
               ...result,
               snapshot: convertDaemonTreeToUiSnapshot(serial, tree, { maxNodes }),

@@ -2058,13 +2058,13 @@ export async function checkUiAccess(
   }
 
   // Require unique marker prefixes even inside window titles, and only accept exact zero statuses.
-  const { stdout } = result;
+  const stdout = result.stdout.replaceAll("\r\n", "\n");
   const actEnd = "\n" + act + "=0__\n";
   const winEnd = "\n" + win + "=0__\n";
   const a = stdout.indexOf(actEnd);
   const w = stdout.indexOf(winEnd);
   if (
-    result.truncated || result.exitCode !== 0 || a < 0 || w < a + actEnd.length ||
+    result.truncated || (result.exitCode !== null && result.exitCode !== 0) || a < 0 || w < a + actEnd.length ||
     stdout.indexOf(act) !== stdout.lastIndexOf(act) ||
     stdout.indexOf(win) !== stdout.lastIndexOf(win) ||
     stdout.slice(w + winEnd.length).trim() !== ""

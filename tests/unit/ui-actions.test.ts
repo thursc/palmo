@@ -4281,6 +4281,26 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
     }
   });
 
+  it.each([
+    { type: "tap", x: 100, y: 200 },
+    { type: "tap", ref: "e1" },
+    { type: "swipe", x1: 100, y1: 200, x2: 100, y2: 400, durationMs: 200 },
+    { type: "tapText", text: "Busca" },
+  ] as const)("keeps exact targets pinned across waitSettle ($type)", async action => {
+    const { transport, state, inputs } = makeDevice(HOME);
+    const result = runUiActions(transport, "PIX-001", {
+      actions: [{ type: "waitSettle" }, action],
+      sleep: async () => { state.screen = { ...SEARCH, xml: HOME_XML }; },
+    });
+    if (action.type === "tapText") {
+      await expect(result).resolves.toMatchObject({ executedCount: 2 });
+      expect(inputs).toEqual(["'input' 'tap' '520' '560'"]);
+    } else {
+      await expect(result).rejects.toMatchObject({ code: "STALE_UI_STATE" });
+      expect(inputs).toEqual([]);
+    }
+  });
+
   it("runs a multi-screen same-package batch in one call", async () => {
     const { transport, inputs } = makeDevice(HOME, {
       onInput: (cmd) =>
