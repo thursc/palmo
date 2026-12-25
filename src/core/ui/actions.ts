@@ -792,11 +792,11 @@ export async function runUiActions(
       const cached = options.snapshotCache?.get(device.serial);
       if (
         cached !== undefined &&
+        expectedStateHash === undefined &&
         accessOptions.mode === "strict" &&
         cached.guardMode === "strict" &&
         cached.windowContext !== undefined &&
-        cached.maxNodes === resolvedMaxNodes &&
-        (expectedStateHash === undefined || cached.snapshot.stateHash === expectedStateHash)
+        cached.maxNodes === resolvedMaxNodes
       ) {
         const allRefsPresent = actions.every(
           (action) =>

@@ -1,3 +1,4 @@
+import { createServer, type AddressInfo, type Socket } from "node:net";
 import { describe, expect, it, vi } from "vitest";
 import type {
   AdbNoneProtocolProcess,
@@ -1065,5 +1066,137 @@ describe("TangoAdbTransport", () => {
     await expect(r2).rejects.toMatchObject({ code: "ADB_UNAVAILABLE", retryable: false });
     expect(closeSpy2).toHaveBeenCalledTimes(1);
     expect(spawnSpy2).not.toHaveBeenCalled();
+  });
+
+  it("times out listDevices cleanly and closes sockets when ADB daemon accepts and hangs (Audit 2B B2)", async () => {
+    expect(() => new TangoAdbTransport({ listDevicesTimeoutMs: 0 })).toThrowError(
+      /listDevicesTimeoutMs/,
+    );
+
+    const startHangingServer = async (sendOkay: boolean) => {
+      const sockets: Socket[] = [];
+      let resolveClosed!: () => void;
+      const closedPromise = new Promise<void>((resolve) => {
+        resolveClosed = resolve;
+      });
+      const server = createServer((socket) => {
+        sockets.push(socket);
+        socket.on("error", () => undefined);
+        socket.once("close", () => resolveClosed());
+        if (sendOkay) {
+          socket.on("data", () => {
+            socket.write("OKAY");
+            socket.removeAllListeners("data");
+            socket.resume();
+          });
+        } else {
+          socket.resume();
+        }
+      });
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", () => resolve());
+      });
+      const { port } = server.address() as AddressInfo;
+      return {
+        port,
+        closedPromise,
+        close: async () => {
+          for (const s of sockets) {
+            s.destroy();
+          }
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        },
+      };
+    };
+
+    // 1. Accepts TCP and never replies to host:devices-l
+    const silentServer = await startHangingServer(false);
+    try {
+      const transport = new TangoAdbTransport({
+        host: "127.0.0.1",
+        port: silentServer.port,
+        listDevicesTimeoutMs: 30,
+      });
+      await expect(transport.listDevices()).rejects.toMatchObject({
+        code: "ADB_TIMEOUT",
+        retryable: true,
+      });
+      await silentServer.closedPromise;
+    } finally {
+      await silentServer.close();
+    }
+
+    // 2. Accepts TCP, replies OKAY, then hangs before sending device list payload
+    const okayHangServer = await startHangingServer(true);
+    try {
+      const transport = new TangoAdbTransport({
+        host: "127.0.0.1",
+        port: okayHangServer.port,
+        listDevicesTimeoutMs: 30,
+      });
+      await expect(transport.listDevices()).rejects.toMatchObject({
+        code: "ADB_TIMEOUT",
+        retryable: true,
+      });
+      await okayHangServer.closedPromise;
+    } finally {
+      await okayHangServer.close();
+    }
+
+    // 3. Injected client.getDevices hang times out via fake timers
+    vi.useFakeTimers();
+    try {
+      const mockTransport = new TangoAdbTransport({
+        listDevicesTimeoutMs: 25,
+        client: {
+          getDevices: vi.fn(() => new Promise<AdbServerClient.Device[]>(() => undefined)),
+          createAdb: vi.fn(),
+        },
+      });
+      const pending = mockTransport.listDevices();
+      const assertion = expect(pending).rejects.toMatchObject({
+        code: "ADB_TIMEOUT",
+        retryable: true,
+      });
+      await vi.advanceTimersByTimeAsync(25);
+      await assertion;
+
+      // 4. Custom connector ignoring AbortSignal still closes late connection after timeout
+      const lateClose = vi.fn(async () => undefined);
+      const lateConnector: AdbServerClient.ServerConnector = {
+        connect: vi.fn(
+          () =>
+            new Promise((resolve) => {
+              setTimeout(() => {
+                resolve({
+                  readable: new ReadableStream<Uint8Array>(),
+                  writable: new WritableStream<Uint8Array>(),
+                  closed: new Promise<void>(() => undefined),
+                  close: lateClose,
+                });
+              }, 80);
+            }),
+        ),
+        addReverseTunnel: vi.fn(),
+        removeReverseTunnel: vi.fn(),
+        clearReverseTunnels: vi.fn(),
+      };
+      const connectorTransport = new TangoAdbTransport({
+        listDevicesTimeoutMs: 25,
+        connector: lateConnector,
+      });
+      const pendingConn = connectorTransport.listDevices();
+      const connAssertion = expect(pendingConn).rejects.toMatchObject({
+        code: "ADB_TIMEOUT",
+        retryable: true,
+      });
+      await vi.advanceTimersByTimeAsync(25);
+      await connAssertion;
+      await vi.advanceTimersByTimeAsync(60);
+      expect(lateClose).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

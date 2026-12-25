@@ -93,6 +93,7 @@ export interface UiSnapshot {
   readonly elementCount: number;
   readonly truncated: boolean;
   readonly elements: readonly UiElement[];
+  readonly cleanupWarning?: string;
 }
 
 export interface CompactUiSnapshot {
@@ -105,6 +106,7 @@ export interface CompactUiSnapshot {
   readonly elementCount: number;
   readonly truncated: boolean;
   readonly elements: readonly string[];
+  readonly cleanupWarning?: string;
 }
 
 export interface CachedUiSnapshotEntry {
@@ -230,6 +232,7 @@ export interface CaptureUiSnapshotOptions {
   readonly maxNodes?: number;
   readonly timeoutMs?: number;
   readonly snapshotCache?: UiSnapshotCache;
+  readonly onCleanupWarning?: (warning: string) => void;
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -237,6 +240,7 @@ export interface UiSnapshotWithContext {
   readonly snapshot: UiSnapshot;
   readonly windowContext?: UiWindowContext;
   readonly contextChangedDuringCapture: boolean;
+  readonly cleanupWarning?: string;
 }
 
 export function resolveUiAccessOptions(
@@ -414,7 +418,18 @@ export function formatCompactUiElement(el: UiElement): string {
 }
 
 export function formatCompactUiSnapshot(snapshot: UiSnapshot): CompactUiSnapshot {
-  return {
+  const compact: {
+    format: "compact";
+    serial: string;
+    stateHash: string;
+    capturedAt: string;
+    rotation: number | null;
+    totalNodes: number;
+    elementCount: number;
+    truncated: boolean;
+    elements: readonly string[];
+    cleanupWarning?: string;
+  } = {
     format: "compact",
     serial: snapshot.serial,
     stateHash: snapshot.stateHash,
@@ -425,6 +440,10 @@ export function formatCompactUiSnapshot(snapshot: UiSnapshot): CompactUiSnapshot
     truncated: snapshot.truncated,
     elements: snapshot.elements.map(formatCompactUiElement),
   };
+  if (snapshot.cleanupWarning !== undefined) {
+    compact.cleanupWarning = snapshot.cleanupWarning;
+  }
+  return compact;
 }
 
 export function computeUiStateHash(elements: readonly UiElement[]): string {
@@ -858,6 +877,22 @@ function firstErrorLine(stdout: string, stderr: string): string {
   return firstNonEmptyLine(stderr) ?? firstNonEmptyLine(stdout) ?? "unknown error";
 }
 
+function sanitizeCleanupReason(raw: string): string {
+  const line = firstNonEmptyLine(raw) ?? "unknown error";
+  return line.length > 160 ? `${line.slice(0, 157)}...` : line;
+}
+
+function reportCleanupWarning(
+  warning: string,
+  onCleanupWarning?: (warning: string) => void,
+): void {
+  if (onCleanupWarning !== undefined) {
+    onCleanupWarning(warning);
+    return;
+  }
+  process.stderr.write(`[palmo] warning: ${warning}\n`);
+}
+
 /**
  * Internal helper for callers that already hold `transport.enqueue(serial, ...)`
  * and also need the strict-mode window context verified during capture.
@@ -880,8 +915,9 @@ export async function captureUiSnapshotWithContextInQueue(
   const remotePath = `/data/local/tmp/palmo-ui-${randomBytes(8).toString("hex")}.xml`;
   let rawXml: string;
   let postFlightWindowContext: UiWindowContext | undefined;
-  let cleanupPromise: Promise<unknown> | null = null;
-  const startCleanup = (allowConcurrent = false): Promise<unknown> => {
+  let cleanupWarning: string | undefined;
+  let cleanupPromise: Promise<string | undefined> | null = null;
+  const startCleanup = (allowConcurrent = false): Promise<string | undefined> => {
     if (cleanupPromise === null) {
       const rmCmd = buildShellCommand(["rm", "-f", remotePath]);
       try {
@@ -893,9 +929,38 @@ export async function captureUiSnapshotWithContextInQueue(
               ? { timeoutMs: DEFAULT_UI_CLEANUP_TIMEOUT_MS, allowConcurrent: true }
               : { timeoutMs: DEFAULT_UI_CLEANUP_TIMEOUT_MS },
           ),
-        ).catch(() => undefined);
-      } catch {
-        cleanupPromise = Promise.resolve(undefined);
+        ).then(
+          (rmRes) => {
+            if (rmRes.truncated) {
+              return `Failed to confirm removal of temporary UI XML "${remotePath}" on device "${serial}" (cleanup output truncated).`;
+            }
+            if (rmRes.exitCode !== null && rmRes.exitCode !== 0) {
+              // Never include rmRes.stdout or UI XML content in cleanup warnings.
+              const stderrLine = firstNonEmptyLine(rmRes.stderr);
+              const detail =
+                stderrLine !== null
+                  ? `exit code ${rmRes.exitCode}: ${sanitizeCleanupReason(stderrLine)}`
+                  : `exit code ${rmRes.exitCode}`;
+              return `Failed to remove temporary UI XML "${remotePath}" on device "${serial}" (${detail}).`;
+            }
+            return undefined;
+          },
+          (error: unknown) => {
+            const detail =
+              error instanceof PalmoError
+                ? error.code
+                : sanitizeCleanupReason(error instanceof Error ? error.message : String(error));
+            return `Failed to remove temporary UI XML "${remotePath}" on device "${serial}" (${detail}).`;
+          },
+        );
+      } catch (error) {
+        const detail =
+          error instanceof PalmoError
+            ? error.code
+            : sanitizeCleanupReason(error instanceof Error ? error.message : String(error));
+        cleanupPromise = Promise.resolve(
+          `Failed to remove temporary UI XML "${remotePath}" on device "${serial}" (${detail}).`,
+        );
       }
     }
     return cleanupPromise;
@@ -961,17 +1026,33 @@ export async function captureUiSnapshotWithContextInQueue(
         const postFlight = await postFlightPromise;
         postFlightWindowContext = postFlight.windowContext;
       } finally {
-        await cleanup;
+        cleanupWarning = await cleanup;
       }
     }
 
     rawXml = catRes.stdout;
   } finally {
-    await startCleanup();
+    const finalWarning = await startCleanup();
+    if (cleanupWarning === undefined && finalWarning !== undefined) {
+      cleanupWarning = finalWarning;
+    }
+    if (cleanupWarning !== undefined) {
+      reportCleanupWarning(cleanupWarning, options.onCleanupWarning);
+    }
   }
 
   const parsed = parseUiHierarchyXml(rawXml, { maxNodes });
-  const snapshot: UiSnapshot = {
+  const snapshot: {
+    serial: string;
+    stateHash: string;
+    capturedAt: string;
+    rotation: number | null;
+    totalNodes: number;
+    elementCount: number;
+    truncated: boolean;
+    elements: readonly UiElement[];
+    cleanupWarning?: string;
+  } = {
     serial,
     stateHash: parsed.stateHash,
     capturedAt: new Date().toISOString(),
@@ -981,6 +1062,9 @@ export async function captureUiSnapshotWithContextInQueue(
     truncated: parsed.truncated,
     elements: parsed.elements,
   };
+  if (cleanupWarning !== undefined) {
+    snapshot.cleanupWarning = cleanupWarning;
+  }
 
   const windowContext = postFlightWindowContext ?? preFlight.windowContext;
   const contextChangedDuringCapture =
@@ -993,12 +1077,16 @@ export async function captureUiSnapshotWithContextInQueue(
     snapshot: UiSnapshot;
     windowContext?: UiWindowContext;
     contextChangedDuringCapture: boolean;
+    cleanupWarning?: string;
   } = {
     snapshot,
     contextChangedDuringCapture,
   };
   if (windowContext !== undefined) {
     result.windowContext = windowContext;
+  }
+  if (cleanupWarning !== undefined) {
+    result.cleanupWarning = cleanupWarning;
   }
   return result;
 }

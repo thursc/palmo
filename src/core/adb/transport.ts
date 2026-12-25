@@ -136,6 +136,7 @@ export interface TangoAdbTransportOptions {
   readonly port?: number;
   readonly adbPath?: string;
   readonly bootstrapTimeoutMs?: number;
+  readonly listDevicesTimeoutMs?: number;
   readonly defaultShellTimeoutMs?: number;
   readonly defaultMaxOutputBytes?: number;
   readonly connector?: AdbServerClient.ServerConnector;
@@ -857,9 +858,11 @@ export class TangoAdbTransport implements AdbTransport {
   readonly #port: number;
   readonly #adbPath: string;
   readonly #bootstrapTimeoutMs: number;
+  readonly #listDevicesTimeoutMs: number;
   readonly #defaultShellTimeoutMs: number;
   readonly #defaultMaxOutputBytes: number;
   readonly #client: AdbServerClientLike;
+  readonly #adbServerClient?: AdbServerClient;
   readonly #startServer: (adbBin: string, timeoutMs: number) => Promise<void>;
   readonly #queue = new SerialQueue();
   readonly #adbSessions = new Map<string, AdbSessionLike>();
@@ -874,6 +877,14 @@ export class TangoAdbTransport implements AdbTransport {
       options.adbPath ?? (envAdbPath !== undefined && envAdbPath.length > 0 ? envAdbPath : "adb");
     this.#bootstrapTimeoutMs = options.bootstrapTimeoutMs ?? DEFAULT_BOOTSTRAP_TIMEOUT_MS;
     this.#defaultShellTimeoutMs = options.defaultShellTimeoutMs ?? DEFAULT_SHELL_TIMEOUT_MS;
+    this.#listDevicesTimeoutMs = options.listDevicesTimeoutMs ?? this.#defaultShellTimeoutMs;
+    if (!Number.isFinite(this.#listDevicesTimeoutMs) || this.#listDevicesTimeoutMs <= 0) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: `Invalid listDevicesTimeoutMs: ${String(this.#listDevicesTimeoutMs)}.`,
+        retryable: false,
+      });
+    }
     this.#defaultMaxOutputBytes = options.defaultMaxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
     this.#startServer = options.startServer ?? defaultStartServer;
 
@@ -886,7 +897,8 @@ export class TangoAdbTransport implements AdbTransport {
           host: this.#host,
           port: this.#port,
         });
-      this.#client = new AdbServerClient(connector);
+      this.#adbServerClient = new AdbServerClient(connector);
+      this.#client = this.#adbServerClient;
     }
   }
 
@@ -895,10 +907,91 @@ export class TangoAdbTransport implements AdbTransport {
   }
 
   async listDevices(): Promise<readonly AdbDeviceSummary[]> {
-    const devices = await this.#withBootstrap(() =>
-      this.#client.getDevices(ALL_DEVICE_STATES),
-    );
+    const devices = await this.#withBootstrap(() => this.#getDevicesWithTimeout());
     return devices.map((device) => toDeviceSummary(device));
+  }
+
+  async #getDevicesWithTimeout(): Promise<AdbServerClient.Device[]> {
+    const timeoutMs = this.#listDevicesTimeoutMs;
+    const abortController = new AbortController();
+    let timedOut = false;
+    let stream: Awaited<ReturnType<AdbServerClient["createConnection"]>> | undefined;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      abortController.abort(new Error(`ADB host:devices-l timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    try {
+      if (this.#adbServerClient !== undefined) {
+        const client = this.#adbServerClient;
+        const connPromise = client.createConnection("host:devices-l", {
+          signal: abortController.signal,
+        });
+        void connPromise.then(
+          (lateStream) => {
+            if (abortController.signal.aborted) {
+              void lateStream.dispose().catch(() => undefined);
+            }
+          },
+          () => undefined,
+        );
+        const connected = await waitOrAbort(connPromise, abortController.signal);
+        if (!connected.settled || timedOut) {
+          throw new PalmoError({
+            code: "ADB_TIMEOUT",
+            message: `Listing ADB devices timed out after ${timeoutMs}ms at ${this.#host}:${this.#port}.`,
+            retryable: true,
+          });
+        }
+        stream = connected.value;
+
+        const readPromise = Promise.resolve(stream.readString());
+        void readPromise.catch(() => undefined);
+        const readOutcome = await waitOrAbort(readPromise, abortController.signal);
+        if (!readOutcome.settled || timedOut) {
+          throw new PalmoError({
+            code: "ADB_TIMEOUT",
+            message: `Listing ADB devices timed out after ${timeoutMs}ms at ${this.#host}:${this.#port}.`,
+            retryable: true,
+          });
+        }
+        return AdbServerClient.parseDeviceList(readOutcome.value, ALL_DEVICE_STATES);
+      }
+
+      const devicesPromise = this.#client.getDevices(ALL_DEVICE_STATES);
+      void devicesPromise.catch(() => undefined);
+      const outcome = await waitOrAbort(devicesPromise, abortController.signal);
+      if (!outcome.settled || timedOut) {
+        throw new PalmoError({
+          code: "ADB_TIMEOUT",
+          message: `Listing ADB devices timed out after ${timeoutMs}ms at ${this.#host}:${this.#port}.`,
+          retryable: true,
+        });
+      }
+      return outcome.value;
+    } catch (error) {
+      if (timedOut) {
+        throw new PalmoError({
+          code: "ADB_TIMEOUT",
+          message: `Listing ADB devices timed out after ${timeoutMs}ms at ${this.#host}:${this.#port}.`,
+          retryable: true,
+        });
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      if (stream !== undefined) {
+        const activeStream = stream;
+        if (timedOut) {
+          void settleWithinTimeout(
+            () => activeStream.dispose(),
+            Math.min(DEFAULT_DISPOSE_TIMEOUT_MS, Math.max(1, timeoutMs)),
+          );
+        } else {
+          await activeStream.dispose().catch(() => undefined);
+        }
+      }
+    }
   }
 
   async shell(

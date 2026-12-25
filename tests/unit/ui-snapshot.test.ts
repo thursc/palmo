@@ -1244,4 +1244,117 @@ describe("formatCompactUiSnapshot, concurrent cleanup, and UiSnapshotCache", () 
     expect(cache.get("PIX-001")).toBeUndefined();
     expect(cache.size).toBe(0);
   });
+
+  it("reports temporary XML rm cleanup failures without leaking XML or masking primary errors (Audit 2B B3)", async () => {
+    const secretXml = SAMPLE_XML.replace("Save", "SUPER_SECRET_TOKEN_XYZ");
+
+    // 1. Non-zero exit code on rm -f reports cleanupWarning without leaking stdout/XML
+    const warnings1: string[] = [];
+    const { transport: exitFailTransport } = makeUiMockTransport({
+      shellHandler: (cmd) => {
+        if (cmd.includes("dumpsys activity activities")) {
+          return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("dumpsys window windows")) {
+          return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("uiautomator")) {
+          return { stdout: "UI hierchary dumped", stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("'cat'")) {
+          return { stdout: secretXml, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("'rm'")) {
+          return {
+            stdout: secretXml,
+            stderr: "Permission denied",
+            exitCode: 1,
+            truncated: false,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      },
+    });
+
+    const snap1 = await captureUiSnapshot(exitFailTransport, undefined, {
+      onCleanupWarning: (w) => warnings1.push(w),
+    });
+    expect(snap1.cleanupWarning).toContain("exit code 1");
+    expect(snap1.cleanupWarning).toContain("Permission denied");
+    expect(snap1.cleanupWarning).not.toContain("SUPER_SECRET_TOKEN_XYZ");
+    expect(warnings1).toEqual([snap1.cleanupWarning]);
+    expect(formatCompactUiSnapshot(snap1).cleanupWarning).toBe(snap1.cleanupWarning);
+
+    // 2. Truncated rm output emits stderr warning when no callback is provided
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const { transport: truncTransport } = makeUiMockTransport({
+        shellHandler: (cmd) => {
+          if (cmd.includes("dumpsys activity activities")) {
+            return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+          }
+          if (cmd.includes("dumpsys window windows")) {
+            return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+          }
+          if (cmd.includes("uiautomator")) {
+            return { stdout: "UI hierchary dumped", stderr: "", exitCode: 0, truncated: false };
+          }
+          if (cmd.includes("'cat'")) {
+            return { stdout: secretXml, stderr: "", exitCode: 0, truncated: false };
+          }
+          if (cmd.includes("'rm'")) {
+            return { stdout: secretXml, stderr: "", exitCode: 0, truncated: true };
+          }
+          return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+        },
+      });
+
+      const snap2 = await captureUiSnapshot(truncTransport);
+      expect(snap2.cleanupWarning).toContain("truncated");
+      expect(snap2.cleanupWarning).not.toContain("SUPER_SECRET_TOKEN_XYZ");
+      expect(stderrSpy).toHaveBeenCalledWith(expect.stringContaining("[palmo] warning:"));
+      expect(stderrSpy).not.toHaveBeenCalledWith(expect.stringContaining("SUPER_SECRET_TOKEN_XYZ"));
+    } finally {
+      stderrSpy.mockRestore();
+    }
+
+    // 3. Rejected rm during post-flight POLICY_BLOCKED reports warning without masking POLICY_BLOCKED
+    let activitiesCalls = 0;
+    const warnings3: string[] = [];
+    const { transport: maskedTestTransport } = makeUiMockTransport({
+      shellHandler: (cmd) => {
+        if (cmd.includes("dumpsys activity activities")) {
+          activitiesCalls += 1;
+          return {
+            stdout: activitiesCalls === 1 ? SAFE_ACTIVITIES_DUMP : SENSITIVE_ACTIVITIES_DUMP,
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (cmd.includes("dumpsys window windows")) {
+          return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("uiautomator")) {
+          return { stdout: "UI hierchary dumped", stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("'cat'")) {
+          return { stdout: secretXml, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("'rm'")) {
+          throw new Error("rm transport failed");
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      },
+    });
+
+    await expect(
+      captureUiSnapshot(maskedTestTransport, undefined, {
+        onCleanupWarning: (w) => warnings3.push(w),
+      }),
+    ).rejects.toMatchObject({ code: "POLICY_BLOCKED", retryable: false });
+    expect(warnings3).toHaveLength(1);
+    expect(warnings3[0]).toContain("rm transport failed");
+    expect(warnings3[0]).not.toContain("SUPER_SECRET_TOKEN_XYZ");
+  });
 });
