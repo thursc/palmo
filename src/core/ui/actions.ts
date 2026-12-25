@@ -32,6 +32,7 @@ import {
   type UiSnapshotCache,
   type UiSnapshotWithContext,
 } from "./snapshot.js";
+import type { UiDaemonManager, UiDaemonMode } from "./ui-daemon.js";
 
 const UI_REF_RE = /^e[1-9]\d*$/;
 const ANDROID_KEY_NAME_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -231,6 +232,8 @@ export interface RunUiActionsOptions {
   readonly driver?: UiDriver;
   readonly scrcpyManager?: ScrcpySessionManager;
   readonly snapshotCache?: UiSnapshotCache;
+  readonly uiDaemonManager?: UiDaemonManager;
+  readonly uiDaemonMode?: UiDaemonMode;
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -481,6 +484,8 @@ export async function runUiActions(
     guardOptions?: UiGuardOptions;
     maxNodes?: number;
     timeoutMs?: number;
+    uiDaemonManager?: UiDaemonManager;
+    uiDaemonMode?: UiDaemonMode;
     env?: NodeJS.ProcessEnv;
   } = {};
   if (options.guardOptions !== undefined) {
@@ -491,6 +496,12 @@ export async function runUiActions(
   }
   if (options.timeoutMs !== undefined) {
     snapshotOpts.timeoutMs = options.timeoutMs;
+  }
+  if (options.uiDaemonManager !== undefined) {
+    snapshotOpts.uiDaemonManager = options.uiDaemonManager;
+  }
+  if (options.uiDaemonMode !== undefined) {
+    snapshotOpts.uiDaemonMode = options.uiDaemonMode;
   }
   if (options.env !== undefined) {
     snapshotOpts.env = options.env;

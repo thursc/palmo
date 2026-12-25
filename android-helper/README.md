@@ -1,0 +1,59 @@
+# Palmo Resident UI Daemon (`palmo-ui-daemon.dex`)
+
+Minimal on-device `UiAutomation` helper launched via `app_process` without APK installation or root:
+
+```text
+CLASSPATH=/data/local/tmp/palmo-ui-daemon.dex app_process / dev.palmo.UiDaemon
+```
+
+## Compatibility
+
+- Android 11–17 (SDK 30–37)
+- Zero external Java dependencies
+- Connects `UiAutomation` with `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES` so TalkBack and autofill services keep running
+- Probes `clearCache()` at runtime (`UiAutomation.clearCache()`, falling back to `AccessibilityInteractionClient.clearCache()` or `none`) so API differences never crash with `NoSuchMethodException`
+- Exits cleanly on `{"op":"quit"}` or `stdin` EOF (no zombie process)
+- Redacts `text` to `""` on any node with `isPassword() == true`
+
+## Protocol (NDJSON over stdin/stdout)
+
+Requests:
+
+- `{"op":"ping","id":1}`
+- `{"op":"window","id":2}`
+- `{"op":"tree","id":3,"includeInvisible":false,"maxNodes":200}`
+- `{"op":"quit","id":4}`
+
+Responses always include `ok` (`true`/`false`), echoed `id` (when provided), and `elapsedMs`.
+
+## Reproducible Build (Windows)
+
+Prerequisites:
+
+- JDK 17+ (`javac` on `PATH` or `JAVA_HOME`)
+- Android SDK with `platforms/android-30+` (`android.jar`) and `build-tools` (`d8`)
+
+Build and install directly into `PALMO_DATA_DIR/bin/` (defaults to `%LOCALAPPDATA%\palmo\bin\`):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File android-helper\build-dex.ps1
+```
+
+Optional parameters: `-JavaHome`, `-AndroidSdk`, `-ApiLevel`, `-MinApi`, `-OutDir`.
+
+The script produces:
+
+- `palmo-ui-daemon.dex`
+- `palmo-ui-daemon.dex.sha256` (lowercase `<sha256>  palmo-ui-daemon.dex`)
+
+## Runtime Configuration
+
+| Env var | Default | Behavior |
+| --- | --- | --- |
+| `PALMO_UI_DAEMON` | `auto` | `auto` uses the daemon when `palmo-ui-daemon.dex` exists; `on` enables it explicitly (still falling back to `uiautomator dump` if missing/broken); `off` disables it |
+| `PALMO_UI_DAEMON_PATH` | `<PALMO_DATA_DIR>/bin/palmo-ui-daemon.dex` | Override local `.dex` file path |
+| `PALMO_UI_DAEMON_SHA256` | sidecar `.sha256` (if present) | Optional pinned 64-char hex SHA-256 checksum enforced before pushing/executing the `.dex` |
+
+Palmo **never** downloads `palmo-ui-daemon.dex` implicitly at runtime.
+If the `.dex` is missing, fails SHA-256 verification, times out, or crashes, `captureUiSnapshot` falls back transparently to `uiautomator dump`.
+In `strict` mode, pre-flight and post-flight `assertUiAllowed` checks remain mandatory before returning any UI nodes.

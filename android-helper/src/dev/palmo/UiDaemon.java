@@ -1,0 +1,842 @@
+package dev.palmo;
+
+import android.accessibilityservice.AccessibilityServiceInfo;
+import android.graphics.Rect;
+import android.os.Build;
+import android.os.HandlerThread;
+import android.os.Looper;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
+
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+
+/**
+ * Minimal resident UiAutomation daemon for Palmo.
+ *
+ * Runs without APK installation or root via:
+ *   CLASSPATH=/data/local/tmp/palmo-ui-daemon.dex app_process / dev.palmo.UiDaemon
+ *
+ * Protocol: newline-delimited JSON (NDJSON) over stdin/stdout.
+ * Commands:
+ *   {"op":"ping","id":1}
+ *   {"op":"window","id":2}
+ *   {"op":"tree","id":3,"includeInvisible":false,"maxNodes":200}
+ *   {"op":"quit","id":4}
+ *
+ * Compatible with Android 11–17 (SDK 30–37). Uses runtime reflection for
+ * UiAutomation connection and clearCache() so signature differences across
+ * API levels never trigger NoSuchMethodException.
+ *
+ * Exits cleanly on stdin EOF or "quit" command to avoid leaving zombie processes.
+ */
+public final class UiDaemon {
+    private static final int PROTOCOL_VERSION = 1;
+    private static final int DEFAULT_MAX_DEPTH = 64;
+    private static final int DEFAULT_MAX_TRAVERSE_NODES = 4096;
+    private static final int FALLBACK_FLAG_DONT_SUPPRESS_ACCESSIBILITY = 1;
+
+    private final HandlerThread handlerThread;
+    private final Object uiAutomation;
+    private final Method disconnectMethod;
+    private final Method getRootMethod;
+    private final Method getWindowsMethod;
+    private final Method getServiceInfoMethod;
+    private final Method setServiceInfoMethod;
+    private final Method clearCacheMethod;
+    private final Object clearCacheTarget;
+    private final String clearCacheMode;
+    private boolean disconnected;
+
+    private UiDaemon() throws Exception {
+        this.handlerThread = new HandlerThread("palmo-ui-daemon");
+        this.handlerThread.start();
+        Looper looper = this.handlerThread.getLooper();
+        if (looper == null) {
+            throw new IllegalStateException("Failed to initialize HandlerThread looper.");
+        }
+
+        Class<?> connectionClass = Class.forName("android.app.UiAutomationConnection");
+        Constructor<?> connectionCtor = connectionClass.getDeclaredConstructor();
+        connectionCtor.setAccessible(true);
+        Object connection = connectionCtor.newInstance();
+
+        Class<?> uiAutoClass = Class.forName("android.app.UiAutomation");
+        this.uiAutomation = instantiateUiAutomation(uiAutoClass, looper, connection);
+
+        int flags = resolveDontSuppressFlags(uiAutoClass);
+        connectUiAutomation(uiAutoClass, this.uiAutomation, flags);
+
+        this.disconnectMethod = findZeroArgMethod(uiAutoClass, "disconnect");
+        this.getRootMethod = findZeroArgMethod(uiAutoClass, "getRootInActiveWindow");
+        this.getWindowsMethod = findZeroArgMethod(uiAutoClass, "getWindows");
+        this.getServiceInfoMethod = findZeroArgMethod(uiAutoClass, "getServiceInfo");
+        this.setServiceInfoMethod = findSingleArgMethod(
+                uiAutoClass,
+                "setServiceInfo",
+                AccessibilityServiceInfo.class
+        );
+
+        configureServiceInfo();
+
+        ClearCacheHandle cacheHandle = discoverClearCache(uiAutoClass, this.uiAutomation);
+        this.clearCacheMethod = cacheHandle.method;
+        this.clearCacheTarget = cacheHandle.target;
+        this.clearCacheMode = cacheHandle.mode;
+    }
+
+    private static Object instantiateUiAutomation(
+            Class<?> uiAutoClass,
+            Looper looper,
+            Object connection
+    ) throws Exception {
+        for (Constructor<?> ctor : uiAutoClass.getDeclaredConstructors()) {
+            Class<?>[] params = ctor.getParameterTypes();
+            if (params.length == 2
+                    && params[0].isAssignableFrom(looper.getClass())
+                    && params[1].isAssignableFrom(connection.getClass())) {
+                ctor.setAccessible(true);
+                return ctor.newInstance(looper, connection);
+            }
+        }
+        throw new NoSuchMethodException("No compatible UiAutomation(Looper, IUiAutomationConnection) constructor found.");
+    }
+
+    private static int resolveDontSuppressFlags(Class<?> uiAutoClass) {
+        try {
+            Field field = uiAutoClass.getField("FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES");
+            return field.getInt(null);
+        } catch (Throwable ignored) {
+            return FALLBACK_FLAG_DONT_SUPPRESS_ACCESSIBILITY;
+        }
+    }
+
+    private static void connectUiAutomation(
+            Class<?> uiAutoClass,
+            Object uiAutomation,
+            int flags
+    ) throws Exception {
+        try {
+            Method connectWithFlags = uiAutoClass.getMethod("connect", int.class);
+            connectWithFlags.invoke(uiAutomation, flags);
+            return;
+        } catch (NoSuchMethodException ignored) {
+            // Older/OEM variant without flags overload.
+        }
+        Method connectNoArg = uiAutoClass.getMethod("connect");
+        connectNoArg.invoke(uiAutomation);
+    }
+
+    private static Method findZeroArgMethod(Class<?> type, String name) {
+        try {
+            return type.getMethod(name);
+        } catch (NoSuchMethodException ignored) {
+            return null;
+        }
+    }
+
+    private static Method findSingleArgMethod(Class<?> type, String name, Class<?> paramType) {
+        try {
+            return type.getMethod(name, paramType);
+        } catch (NoSuchMethodException ignored) {
+            return null;
+        }
+    }
+
+    private static final class ClearCacheHandle {
+        final Method method;
+        final Object target;
+        final String mode;
+
+        ClearCacheHandle(Method method, Object target, String mode) {
+            this.method = method;
+            this.target = target;
+            this.mode = mode;
+        }
+    }
+
+    private static ClearCacheHandle discoverClearCache(Class<?> uiAutoClass, Object uiAutomation) {
+        Method direct = findZeroArgMethod(uiAutoClass, "clearCache");
+        if (direct != null) {
+            return new ClearCacheHandle(direct, uiAutomation, "uiAutomation.clearCache");
+        }
+
+        // Fallback for Android 11/12/OEM signatures where clearCache lives on
+        // AccessibilityInteractionClient.
+        try {
+            Class<?> clientClass = Class.forName("android.view.accessibility.AccessibilityInteractionClient");
+            Method getInstance = findZeroArgMethod(clientClass, "getInstance");
+            if (getInstance != null) {
+                Object client = getInstance.invoke(null);
+                if (client != null) {
+                    Method clientClear = findZeroArgMethod(clientClass, "clearCache");
+                    if (clientClear != null) {
+                        return new ClearCacheHandle(clientClear, client, "interactionClient.clearCache");
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // Optional compatibility probe.
+        }
+
+        return new ClearCacheHandle(null, null, "none");
+    }
+
+    private void configureServiceInfo() {
+        if (this.getServiceInfoMethod == null || this.setServiceInfoMethod == null) {
+            return;
+        }
+        try {
+            Object raw = this.getServiceInfoMethod.invoke(this.uiAutomation);
+            if (!(raw instanceof AccessibilityServiceInfo)) {
+                return;
+            }
+            AccessibilityServiceInfo info = (AccessibilityServiceInfo) raw;
+            info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+                    | AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
+            this.setServiceInfoMethod.invoke(this.uiAutomation, info);
+        } catch (Throwable ignored) {
+            // Non-fatal; default UiAutomation service info remains active.
+        }
+    }
+
+    private void clearCacheSafe() {
+        if (this.clearCacheMethod == null) {
+            return;
+        }
+        try {
+            this.clearCacheMethod.invoke(this.clearCacheTarget);
+        } catch (Throwable ignored) {
+            // Do not crash on vendor-specific clearCache() quirks.
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private AccessibilityNodeInfo getActiveRoot() {
+        if (this.getRootMethod != null) {
+            try {
+                Object root = this.getRootMethod.invoke(this.uiAutomation);
+                if (root instanceof AccessibilityNodeInfo) {
+                    return (AccessibilityNodeInfo) root;
+                }
+            } catch (Throwable ignored) {
+                // Fall through to getWindows() lookup.
+            }
+        }
+
+        if (this.getWindowsMethod != null) {
+            try {
+                Object rawWindows = this.getWindowsMethod.invoke(this.uiAutomation);
+                if (rawWindows instanceof List<?>) {
+                    List<AccessibilityWindowInfo> windows = (List<AccessibilityWindowInfo>) rawWindows;
+                    AccessibilityNodeInfo fallback = null;
+                    for (AccessibilityWindowInfo win : windows) {
+                        if (win == null) {
+                            continue;
+                        }
+                        AccessibilityNodeInfo root = win.getRoot();
+                        if (root == null) {
+                            continue;
+                        }
+                        if (win.isActive() || win.isFocused()) {
+                            if (fallback != null) {
+                                recycleNode(fallback);
+                            }
+                            return root;
+                        }
+                        if (fallback == null) {
+                            fallback = root;
+                        } else {
+                            recycleNode(root);
+                        }
+                    }
+                    return fallback;
+                }
+            } catch (Throwable ignored) {
+                // No accessible window root available.
+            }
+        }
+
+        return null;
+    }
+
+    private static Integer queryDisplayRotation() {
+        try {
+            Class<?> dmgClass = Class.forName("android.hardware.display.DisplayManagerGlobal");
+            Method getInstance = dmgClass.getMethod("getInstance");
+            Object dmg = getInstance.invoke(null);
+            if (dmg == null) {
+                return null;
+            }
+            Method getRealDisplay = dmgClass.getMethod("getRealDisplay", int.class);
+            Object display = getRealDisplay.invoke(dmg, 0);
+            if (display == null) {
+                return null;
+            }
+            Method getRotation = display.getClass().getMethod("getRotation");
+            Object rot = getRotation.invoke(display);
+            if (rot instanceof Integer) {
+                return (Integer) rot;
+            }
+        } catch (Throwable ignored) {
+            // Rotation is optional metadata.
+        }
+        return null;
+    }
+
+    private static void recycleNode(AccessibilityNodeInfo node) {
+        if (node == null || Build.VERSION.SDK_INT >= 33) {
+            return;
+        }
+        try {
+            node.recycle();
+        } catch (Throwable ignored) {
+            // Already recycled.
+        }
+    }
+
+    private synchronized void disconnect() {
+        if (this.disconnected) {
+            return;
+        }
+        this.disconnected = true;
+        if (this.disconnectMethod != null) {
+            try {
+                this.disconnectMethod.invoke(this.uiAutomation);
+            } catch (Throwable ignored) {
+                // Best-effort teardown.
+            }
+        }
+        try {
+            this.handlerThread.quitSafely();
+        } catch (Throwable ignored) {
+            // Best-effort looper shutdown.
+        }
+    }
+
+    private static final class Request {
+        String op;
+        Long id;
+        boolean includeInvisible;
+        int maxNodes = DEFAULT_MAX_TRAVERSE_NODES;
+    }
+
+    private static final class TraverseState {
+        int totalNodes;
+        int emittedNodes;
+        final int maxNodes;
+        final boolean includeInvisible;
+        final StringBuilder nodesJson = new StringBuilder(4096);
+        String rootPackage = "";
+
+        TraverseState(boolean includeInvisible, int maxNodes) {
+            this.includeInvisible = includeInvisible;
+            this.maxNodes = Math.max(1, Math.min(DEFAULT_MAX_TRAVERSE_NODES, maxNodes));
+        }
+    }
+
+    private void traverseNode(AccessibilityNodeInfo node, int depth, TraverseState state) {
+        if (node == null || depth > DEFAULT_MAX_DEPTH || state.totalNodes >= DEFAULT_MAX_TRAVERSE_NODES) {
+            return;
+        }
+
+        boolean visible = node.isVisibleToUser();
+        if (!state.includeInvisible && !visible) {
+            return;
+        }
+
+        state.totalNodes += 1;
+
+        CharSequence pkgCs = node.getPackageName();
+        String pkg = pkgCs != null ? pkgCs.toString() : "";
+        if (state.rootPackage.isEmpty() && !pkg.isEmpty()) {
+            state.rootPackage = pkg;
+        }
+
+        Rect bounds = new Rect();
+        node.getBoundsInScreen(bounds);
+
+        if (state.emittedNodes < state.maxNodes) {
+            if (state.emittedNodes > 0) {
+                state.nodesJson.append(',');
+            }
+            boolean isPassword = node.isPassword();
+            CharSequence clsCs = node.getClassName();
+            CharSequence textCs = isPassword ? "" : node.getText();
+            CharSequence descCs = node.getContentDescription();
+            String resId = node.getViewIdResourceName();
+
+            state.nodesJson.append("{\"class\":");
+            appendJsonString(state.nodesJson, clsCs != null ? clsCs.toString() : "");
+            state.nodesJson.append(",\"text\":");
+            appendJsonString(state.nodesJson, textCs != null ? textCs.toString() : "");
+            state.nodesJson.append(",\"contentDesc\":");
+            appendJsonString(state.nodesJson, descCs != null ? descCs.toString() : "");
+            state.nodesJson.append(",\"resourceId\":");
+            appendJsonString(state.nodesJson, resId != null ? resId : "");
+            state.nodesJson.append(",\"package\":");
+            appendJsonString(state.nodesJson, pkg);
+            state.nodesJson.append(",\"bounds\":[")
+                    .append(bounds.left).append(',')
+                    .append(bounds.top).append(',')
+                    .append(bounds.right).append(',')
+                    .append(bounds.bottom).append(']');
+            state.nodesJson.append(",\"clickable\":").append(node.isClickable());
+            state.nodesJson.append(",\"longClickable\":").append(node.isLongClickable());
+            state.nodesJson.append(",\"scrollable\":").append(node.isScrollable());
+            state.nodesJson.append(",\"editable\":").append(node.isEditable());
+            state.nodesJson.append(",\"focused\":").append(node.isFocused());
+            state.nodesJson.append(",\"enabled\":").append(node.isEnabled());
+            state.nodesJson.append(",\"selected\":").append(node.isSelected());
+            state.nodesJson.append(",\"password\":").append(isPassword);
+            state.nodesJson.append(",\"checkable\":").append(node.isCheckable());
+            state.nodesJson.append(",\"checked\":").append(node.isChecked());
+            state.nodesJson.append(",\"visible\":").append(visible);
+            state.nodesJson.append('}');
+            state.emittedNodes += 1;
+        }
+
+        int childCount = node.getChildCount();
+        for (int i = 0; i < childCount; i += 1) {
+            if (state.totalNodes >= DEFAULT_MAX_TRAVERSE_NODES) {
+                break;
+            }
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child == null) {
+                continue;
+            }
+            try {
+                traverseNode(child, depth + 1, state);
+            } finally {
+                recycleNode(child);
+            }
+        }
+    }
+
+    private String handlePing(Request req, long startNs) {
+        StringBuilder sb = new StringBuilder(160);
+        sb.append("{\"ok\":true,\"op\":\"ping\"");
+        appendOptionalId(sb, req.id);
+        sb.append(",\"protocolVersion\":").append(PROTOCOL_VERSION);
+        sb.append(",\"sdkInt\":").append(Build.VERSION.SDK_INT);
+        sb.append(",\"clearCacheMode\":");
+        appendJsonString(sb, this.clearCacheMode);
+        sb.append(",\"elapsedMs\":").append(elapsedMs(startNs)).append('}');
+        return sb.toString();
+    }
+
+    private String handleWindow(Request req, long startNs) {
+        clearCacheSafe();
+        AccessibilityNodeInfo root = getActiveRoot();
+        String pkg = "";
+        try {
+            if (root != null && root.getPackageName() != null) {
+                pkg = root.getPackageName().toString();
+            }
+        } finally {
+            recycleNode(root);
+        }
+        Integer rotation = queryDisplayRotation();
+        StringBuilder sb = new StringBuilder(160);
+        sb.append("{\"ok\":true,\"op\":\"window\"");
+        appendOptionalId(sb, req.id);
+        sb.append(",\"package\":");
+        appendJsonString(sb, pkg);
+        sb.append(",\"activity\":\"\"");
+        sb.append(",\"rotation\":").append(rotation != null ? rotation.toString() : "null");
+        sb.append(",\"elapsedMs\":").append(elapsedMs(startNs)).append('}');
+        return sb.toString();
+    }
+
+    private String handleTree(Request req, long startNs) {
+        clearCacheSafe();
+        AccessibilityNodeInfo root = getActiveRoot();
+        if (root == null) {
+            return buildErrorResponse(req.id, "UI_ROOT_UNAVAILABLE", "No active accessibility window root available.", startNs);
+        }
+
+        TraverseState state = new TraverseState(req.includeInvisible, req.maxNodes);
+        try {
+            traverseNode(root, 0, state);
+        } finally {
+            recycleNode(root);
+        }
+
+        Integer rotation = queryDisplayRotation();
+        StringBuilder sb = new StringBuilder(state.nodesJson.length() + 192);
+        sb.append("{\"ok\":true,\"op\":\"tree\"");
+        appendOptionalId(sb, req.id);
+        sb.append(",\"package\":");
+        appendJsonString(sb, state.rootPackage);
+        sb.append(",\"activity\":\"\"");
+        sb.append(",\"rotation\":").append(rotation != null ? rotation.toString() : "null");
+        sb.append(",\"totalNodes\":").append(state.totalNodes);
+        sb.append(",\"elapsedMs\":").append(elapsedMs(startNs));
+        sb.append(",\"nodes\":[").append(state.nodesJson).append("]}");
+        return sb.toString();
+    }
+
+    private String handleQuit(Request req, long startNs) {
+        StringBuilder sb = new StringBuilder(96);
+        sb.append("{\"ok\":true,\"op\":\"quit\"");
+        appendOptionalId(sb, req.id);
+        sb.append(",\"elapsedMs\":").append(elapsedMs(startNs)).append('}');
+        return sb.toString();
+    }
+
+    private static long elapsedMs(long startNs) {
+        return Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
+    }
+
+    private static void appendOptionalId(StringBuilder sb, Long id) {
+        if (id != null) {
+            sb.append(",\"id\":").append(id.longValue());
+        }
+    }
+
+    private static String buildErrorResponse(Long id, String code, String message, long startNs) {
+        StringBuilder sb = new StringBuilder(160);
+        sb.append("{\"ok\":false");
+        appendOptionalId(sb, id);
+        sb.append(",\"code\":");
+        appendJsonString(sb, code);
+        sb.append(",\"error\":");
+        appendJsonString(sb, message);
+        sb.append(",\"elapsedMs\":").append(elapsedMs(startNs)).append('}');
+        return sb.toString();
+    }
+
+    private static void appendJsonString(StringBuilder sb, String value) {
+        sb.append('"');
+        if (value != null) {
+            for (int i = 0; i < value.length(); i += 1) {
+                char ch = value.charAt(i);
+                switch (ch) {
+                    case '"':
+                        sb.append("\\\"");
+                        break;
+                    case '\\':
+                        sb.append("\\\\");
+                        break;
+                    case '\b':
+                        sb.append("\\b");
+                        break;
+                    case '\f':
+                        sb.append("\\f");
+                        break;
+                    case '\n':
+                        sb.append("\\n");
+                        break;
+                    case '\r':
+                        sb.append("\\r");
+                        break;
+                    case '\t':
+                        sb.append("\\t");
+                        break;
+                    default:
+                        if (ch < 0x20) {
+                            String hex = Integer.toHexString(ch);
+                            sb.append("\\u");
+                            for (int z = hex.length(); z < 4; z += 1) {
+                                sb.append('0');
+                            }
+                            sb.append(hex);
+                        } else {
+                            sb.append(ch);
+                        }
+                        break;
+                }
+            }
+        }
+        sb.append('"');
+    }
+
+    private static final class JsonParser {
+        private final String input;
+        private int pos;
+
+        JsonParser(String input) {
+            this.input = input;
+        }
+
+        private void skipWs() {
+            while (pos < input.length()) {
+                char c = input.charAt(pos);
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        private String readString() {
+            if (pos >= input.length() || input.charAt(pos) != '"') {
+                throw new IllegalArgumentException("Expected string.");
+            }
+            pos += 1;
+            StringBuilder sb = new StringBuilder();
+            while (pos < input.length()) {
+                char c = input.charAt(pos++);
+                if (c == '"') {
+                    return sb.toString();
+                }
+                if (c == '\\') {
+                    if (pos >= input.length()) {
+                        throw new IllegalArgumentException("Unterminated escape sequence.");
+                    }
+                    char esc = input.charAt(pos++);
+                    switch (esc) {
+                        case '"': sb.append('"'); break;
+                        case '\\': sb.append('\\'); break;
+                        case '/': sb.append('/'); break;
+                        case 'b': sb.append('\b'); break;
+                        case 'f': sb.append('\f'); break;
+                        case 'n': sb.append('\n'); break;
+                        case 'r': sb.append('\r'); break;
+                        case 't': sb.append('\t'); break;
+                        case 'u':
+                            if (pos + 4 > input.length()) {
+                                throw new IllegalArgumentException("Invalid unicode escape.");
+                            }
+                            sb.append((char) Integer.parseInt(input.substring(pos, pos + 4), 16));
+                            pos += 4;
+                            break;
+                        default:
+                            throw new IllegalArgumentException("Invalid escape character.");
+                    }
+                } else {
+                    sb.append(c);
+                }
+            }
+            throw new IllegalArgumentException("Unterminated string.");
+        }
+
+        private long readLong() {
+            int start = pos;
+            if (pos < input.length() && input.charAt(pos) == '-') {
+                pos += 1;
+            }
+            while (pos < input.length() && Character.isDigit(input.charAt(pos))) {
+                pos += 1;
+            }
+            if (pos == start || (pos == start + 1 && input.charAt(start) == '-')) {
+                throw new IllegalArgumentException("Expected integer.");
+            }
+            return Long.parseLong(input.substring(start, pos));
+        }
+
+        private boolean readBoolean() {
+            if (input.startsWith("true", pos)) {
+                pos += 4;
+                return true;
+            }
+            if (input.startsWith("false", pos)) {
+                pos += 5;
+                return false;
+            }
+            throw new IllegalArgumentException("Expected boolean.");
+        }
+
+        private void skipValue() {
+            skipWs();
+            if (pos >= input.length()) {
+                throw new IllegalArgumentException("Unexpected end of JSON.");
+            }
+            char c = input.charAt(pos);
+            if (c == '"') {
+                readString();
+            } else if (c == 't' || c == 'f') {
+                readBoolean();
+            } else if (c == 'n' && input.startsWith("null", pos)) {
+                pos += 4;
+            } else if (c == '-' || Character.isDigit(c)) {
+                while (pos < input.length()) {
+                    char ch = input.charAt(pos);
+                    if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+                        break;
+                    }
+                    pos += 1;
+                }
+            } else if (c == '{') {
+                pos += 1;
+                skipWs();
+                if (pos < input.length() && input.charAt(pos) == '}') {
+                    pos += 1;
+                    return;
+                }
+                while (true) {
+                    skipWs();
+                    readString();
+                    skipWs();
+                    if (pos >= input.length() || input.charAt(pos++) != ':') {
+                        throw new IllegalArgumentException("Expected ':'.");
+                    }
+                    skipValue();
+                    skipWs();
+                    if (pos >= input.length()) {
+                        throw new IllegalArgumentException("Unterminated object.");
+                    }
+                    char sep = input.charAt(pos++);
+                    if (sep == '}') {
+                        return;
+                    }
+                    if (sep != ',') {
+                        throw new IllegalArgumentException("Expected ',' or '}'.");
+                    }
+                }
+            } else if (c == '[') {
+                pos += 1;
+                skipWs();
+                if (pos < input.length() && input.charAt(pos) == ']') {
+                    pos += 1;
+                    return;
+                }
+                while (true) {
+                    skipValue();
+                    skipWs();
+                    if (pos >= input.length()) {
+                        throw new IllegalArgumentException("Unterminated array.");
+                    }
+                    char sep = input.charAt(pos++);
+                    if (sep == ']') {
+                        return;
+                    }
+                    if (sep != ',') {
+                        throw new IllegalArgumentException("Expected ',' or ']'.");
+                    }
+                }
+            } else {
+                throw new IllegalArgumentException("Unexpected JSON token.");
+            }
+        }
+
+        Request parseRequest() {
+            Request req = new Request();
+            skipWs();
+            if (pos >= input.length() || input.charAt(pos++) != '{') {
+                throw new IllegalArgumentException("Expected JSON object.");
+            }
+            skipWs();
+            if (pos < input.length() && input.charAt(pos) == '}') {
+                pos += 1;
+                return req;
+            }
+            while (true) {
+                skipWs();
+                String key = readString();
+                skipWs();
+                if (pos >= input.length() || input.charAt(pos++) != ':') {
+                    throw new IllegalArgumentException("Expected ':'.");
+                }
+                skipWs();
+                if ("op".equals(key)) {
+                    req.op = readString();
+                } else if ("id".equals(key)) {
+                    req.id = readLong();
+                } else if ("includeInvisible".equals(key)) {
+                    req.includeInvisible = readBoolean();
+                } else if ("maxNodes".equals(key)) {
+                    long rawMax = readLong();
+                    if (rawMax < 1 || rawMax > DEFAULT_MAX_TRAVERSE_NODES) {
+                        throw new IllegalArgumentException("maxNodes out of range.");
+                    }
+                    req.maxNodes = (int) rawMax;
+                } else {
+                    skipValue();
+                }
+                skipWs();
+                if (pos >= input.length()) {
+                    throw new IllegalArgumentException("Unterminated JSON object.");
+                }
+                char sep = input.charAt(pos++);
+                if (sep == '}') {
+                    break;
+                }
+                if (sep != ',') {
+                    throw new IllegalArgumentException("Expected ',' or '}'.");
+                }
+            }
+            skipWs();
+            if (pos != input.length()) {
+                throw new IllegalArgumentException("Trailing characters after JSON object.");
+            }
+            return req;
+        }
+    }
+
+    private static void writeLine(BufferedWriter writer, String jsonLine) throws IOException {
+        writer.write(jsonLine);
+        writer.write('\n');
+        writer.flush();
+    }
+
+    public static void main(String[] args) {
+        final UiDaemon daemon;
+        try {
+            daemon = new UiDaemon();
+        } catch (Throwable err) {
+            String msg = err.getMessage() != null ? err.getMessage() : err.getClass().getSimpleName();
+            System.err.println("palmo-ui-daemon init failed: " + msg);
+            System.exit(1);
+            return;
+        }
+
+        Runtime.getRuntime().addShutdownHook(new Thread(daemon::disconnect, "palmo-ui-daemon-shutdown"));
+
+        try (
+                BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+                BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(System.out, StandardCharsets.UTF_8))
+        ) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.trim().isEmpty()) {
+                    continue;
+                }
+                long startNs = System.nanoTime();
+                Request req;
+                try {
+                    req = new JsonParser(line).parseRequest();
+                } catch (IllegalArgumentException parseErr) {
+                    writeLine(writer, buildErrorResponse(null, "INVALID_REQUEST", parseErr.getMessage(), startNs));
+                    continue;
+                }
+
+                if (req.op == null || req.op.isEmpty()) {
+                    writeLine(writer, buildErrorResponse(req.id, "INVALID_REQUEST", "Missing required field 'op'.", startNs));
+                    continue;
+                }
+
+                try {
+                    if ("ping".equals(req.op)) {
+                        writeLine(writer, daemon.handlePing(req, startNs));
+                    } else if ("window".equals(req.op)) {
+                        writeLine(writer, daemon.handleWindow(req, startNs));
+                    } else if ("tree".equals(req.op)) {
+                        writeLine(writer, daemon.handleTree(req, startNs));
+                    } else if ("quit".equals(req.op)) {
+                        writeLine(writer, daemon.handleQuit(req, startNs));
+                        break;
+                    } else {
+                        writeLine(writer, buildErrorResponse(req.id, "UNKNOWN_OP", "Unsupported op: " + req.op, startNs));
+                    }
+                } catch (Throwable opErr) {
+                    String msg = opErr.getMessage() != null ? opErr.getMessage() : opErr.getClass().getSimpleName();
+                    writeLine(writer, buildErrorResponse(req.id, "DAEMON_OP_FAILED", msg, startNs));
+                }
+            }
+        } catch (IOException ignored) {
+            // Broken pipe / stdin EOF terminates cleanly.
+        } finally {
+            daemon.disconnect();
+        }
+    }
+}

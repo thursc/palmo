@@ -16,6 +16,12 @@ import {
   type UiWindowContext,
 } from "../guard/guard.js";
 import { PalmoError } from "../types.js";
+import {
+  convertDaemonTreeToUiSnapshot,
+  resolveUiDaemonMode,
+  type UiDaemonManager,
+  type UiDaemonMode,
+} from "./ui-daemon.js";
 
 export const DEFAULT_MAX_UI_NODES = 200;
 export const DEFAULT_UI_SNAPSHOT_CACHE_TTL_MS = 15_000;
@@ -232,6 +238,8 @@ export interface CaptureUiSnapshotOptions {
   readonly maxNodes?: number;
   readonly timeoutMs?: number;
   readonly snapshotCache?: UiSnapshotCache;
+  readonly uiDaemonManager?: UiDaemonManager;
+  readonly uiDaemonMode?: UiDaemonMode;
   readonly onCleanupWarning?: (warning: string) => void;
   readonly env?: NodeJS.ProcessEnv;
 }
@@ -911,6 +919,75 @@ export async function captureUiSnapshotWithContextInQueue(
 
   // Pre-flight guard before dumping UI hierarchy.
   const preFlight = await assertUiAllowed(transport, serial, accessOptions);
+
+  // Fast path: resident DEX UiAutomation daemon (falls back cleanly to uiautomator dump).
+  if (options.uiDaemonManager !== undefined) {
+    const daemonMode = resolveUiDaemonMode(
+      options.env ?? options.guardOptions?.env,
+      options.uiDaemonMode,
+    );
+    if (daemonMode !== "off") {
+      let daemonTree: Awaited<ReturnType<UiDaemonManager["captureTree"]>> | undefined;
+      try {
+        const daemonOpts: {
+          includeInvisible: boolean;
+          maxNodes: number;
+          timeoutMs?: number;
+          env?: NodeJS.ProcessEnv;
+        } = {
+          includeInvisible: false,
+          maxNodes,
+        };
+        if (options.timeoutMs !== undefined) {
+          daemonOpts.timeoutMs = options.timeoutMs;
+        }
+        const effectiveEnv = options.env ?? options.guardOptions?.env;
+        if (effectiveEnv !== undefined) {
+          daemonOpts.env = effectiveEnv;
+        }
+        daemonTree = await options.uiDaemonManager.captureTree(
+          transport,
+          serial,
+          daemonOpts,
+        );
+      } catch (error) {
+        if (error instanceof PalmoError && error.code === "POLICY_BLOCKED") {
+          throw error;
+        }
+        daemonTree = undefined;
+      }
+
+      if (daemonTree !== undefined) {
+        let daemonPostFlightContext: UiWindowContext | undefined;
+        // Post-flight TOCTOU guard in strict mode: discard tree if a sensitive screen opened mid-read.
+        if (accessOptions.mode === "strict") {
+          const postFlight = await assertUiAllowed(transport, serial, accessOptions);
+          daemonPostFlightContext = postFlight.windowContext;
+        }
+
+        const snapshot = convertDaemonTreeToUiSnapshot(serial, daemonTree, { maxNodes });
+        const windowContext = daemonPostFlightContext ?? preFlight.windowContext;
+        const contextChangedDuringCapture =
+          accessOptions.mode === "strict" &&
+          preFlight.windowContext !== undefined &&
+          daemonPostFlightContext !== undefined &&
+          !areUiWindowContextsEquivalent(preFlight.windowContext, daemonPostFlightContext);
+
+        const result: {
+          snapshot: UiSnapshot;
+          windowContext?: UiWindowContext;
+          contextChangedDuringCapture: boolean;
+        } = {
+          snapshot,
+          contextChangedDuringCapture,
+        };
+        if (windowContext !== undefined) {
+          result.windowContext = windowContext;
+        }
+        return result;
+      }
+    }
+  }
 
   const remotePath = `/data/local/tmp/palmo-ui-${randomBytes(8).toString("hex")}.xml`;
   let rawXml: string;
