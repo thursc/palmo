@@ -2352,3 +2352,219 @@ describe("Portable skills/palmo/SKILL.md", () => {
     expect(content).not.toMatch(/Fully Kiosk/i);
   });
 });
+
+describe("MCP Phase 3 turbo launch & semantic actions", () => {
+  it("resolves fuzzy app query, launches, waits, returns compact snapshot in 1 turn, enforces ambiguity & strict guard", async () => {
+    const pmOutput = [
+      "package:/data/app/~~a==/br.com.brainweb.ifood-1/base.apk=br.com.brainweb.ifood",
+      "package:/data/app/~~a==/br.com.brainweb.ifood.driver-1/base.apk=br.com.brainweb.ifood.driver",
+      "package:/data/app/~~a==/com.foo.bank-1/base.apk=com.foo.bank",
+      "package:/data/app/~~a==/com.bar.bank-1/base.apk=com.bar.bank",
+      "package:/data/app/~~a==/com.nu.production-1/base.apk=com.nu.production",
+    ].join("\n");
+
+    let activePackage = "com.example.shop";
+    const shellCmds: string[] = [];
+    const transport: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "EMU-P3", state: "device" }]),
+      shell: vi.fn(async (_serial, cmd) => {
+        const text = Array.isArray(cmd) ? cmd.join(" ") : cmd;
+        shellCmds.push(text);
+        if (text.includes("pm") && text.includes("list") && text.includes("packages")) {
+          return { stdout: pmOutput, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (text.includes("resolve-activity")) {
+          if (text.includes("com.nu.production")) {
+            return { stdout: "com.nu.production/.MainActivity\n", stderr: "", exitCode: 0, truncated: false };
+          }
+          return {
+            stdout: "br.com.brainweb.ifood/.MainActivity\n",
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (text.includes("am") && text.includes("start")) {
+          if (text.includes("com.nu.production")) {
+            activePackage = "com.nu.production";
+          } else {
+            activePackage = "br.com.brainweb.ifood";
+          }
+          return { stdout: "Starting: Intent { cmp=... }\n", stderr: "", exitCode: 0, truncated: false };
+        }
+        if (text.includes("dumpsys activity activities")) {
+          return {
+            stdout: activePackage === "com.nu.production"
+              ? SENSITIVE_ACTIVITIES
+              : [
+                  "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+                  `  mResumedActivity: ActivityRecord{abc u0 ${activePackage}/.MainActivity t12}`,
+                ].join("\n"),
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (text.includes("dumpsys window windows")) {
+          return {
+            stdout: activePackage === "com.nu.production"
+              ? SECURE_WINDOWS
+              : [
+                  "WINDOW MANAGER WINDOWS (dumpsys window windows)",
+                  `  Window #1 Window{111 u0 ${activePackage}/${activePackage}.MainActivity}:`,
+                  "    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true",
+                  "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=LAYOUT_IN_SCREEN}",
+                  `  mCurrentFocus=Window{111 u0 ${activePackage}/${activePackage}.MainActivity}`,
+                ].join("\n"),
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (text.includes("'cat'")) {
+          return { stdout: SAMPLE_UI_XML, stderr: "", exitCode: 0, truncated: false };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }),
+      getDeviceProps: vi.fn(async () => ({})),
+      enqueue: vi.fn(async (_serial, task) => task()),
+    };
+
+    const server = createPalmoMcpServer({ transport, env: { PALMO_UI_DAEMON: "off" } });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "phase3-test", version: "0.0.1" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      // 1-turn fuzzy launch + snapshot
+      const launchRes = await client.callTool({
+        name: "app_manage",
+        arguments: {
+          action: "launch",
+          device: "EMU-P3",
+          query: "Ifóod",
+          thenSnapshot: true,
+          settleTimeoutMs: 250,
+        },
+      });
+      expect(launchRes.isError).toBeFalsy();
+      const launchPayload = getSingleTextJson(launchRes) as {
+        packageName: string;
+        matchedQuery: string;
+        launched: boolean;
+        snapshot: { format: string; elements: readonly string[] };
+      };
+      expect(launchPayload).toMatchObject({
+        packageName: "br.com.brainweb.ifood",
+        matchedQuery: "Ifóod",
+        launched: true,
+        snapshot: { format: "compact" },
+      });
+      expect(launchPayload.snapshot.elements.length).toBeGreaterThan(0);
+
+      // Ambiguous query fails closed (and reuses 5-min cache -> still only 1 pm list packages!)
+      const ambRes = await client.callTool({
+        name: "app_manage",
+        arguments: { action: "launch", device: "EMU-P3", query: "bank" },
+      });
+      expect(ambRes.isError).toBe(true);
+      expect(getSingleTextJson(ambRes)).toMatchObject({
+        error: {
+          code: "AMBIGUOUS_APP_QUERY",
+          retryable: false,
+        },
+      });
+      const pmListCalls = shellCmds.filter((c) => c.includes("pm") && c.includes("list"));
+      expect(pmListCalls).toHaveLength(1);
+
+      // Disallowed launch-only fields rejected on other actions
+      const invalidList = await client.callTool({
+        name: "app_manage",
+        arguments: { action: "list", thenSnapshot: true },
+      });
+      expect(invalidList.isError).toBe(true);
+      expect(getSingleTextJson(invalidList)).toMatchObject({
+        error: { code: "INVALID_ARGUMENTS" },
+      });
+
+      // Strict privacy guard blocks sensitive app snapshot on launch(thenSnapshot: true)
+      const sensitiveRes = await client.callTool({
+        name: "app_manage",
+        arguments: {
+          action: "launch",
+          device: "EMU-P3",
+          packageName: "com.nu.production",
+          thenSnapshot: true,
+        },
+      });
+      expect(sensitiveRes.isError).toBe(true);
+      expect(getSingleTextJson(sensitiveRes)).toMatchObject({
+        error: { code: "POLICY_BLOCKED", retryable: false },
+      });
+
+      // ui_act accepts semantic tapText over MCP without expectedStateHash
+      activePackage = "br.com.brainweb.ifood";
+      const actRes = await client.callTool({
+        name: "ui_act",
+        arguments: {
+          device: "EMU-P3",
+          actions: [{ type: "tapText", text: "Continue" }],
+        },
+      });
+      expect(actRes.isError).toBeFalsy();
+      expect(getSingleTextJson(actRes)).toMatchObject({
+        executedCount: 1,
+        steps: [{ type: "tapText" }],
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("blocks guardMode='open' on app_manage launch(thenSnapshot: true) when PALMO_FORCE_STRICT=1", async () => {
+    const transport: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "EMU-FS", state: "device" }]),
+      shell: vi.fn(async (_serial, cmd) => {
+        const text = Array.isArray(cmd) ? cmd.join(" ") : cmd;
+        if (text.includes("resolve-activity")) {
+          return { stdout: "com.example.shop/.MainActivity\n", stderr: "", exitCode: 0, truncated: false };
+        }
+        if (text.includes("am") && text.includes("start")) {
+          return { stdout: "Starting: Intent { cmp=... }\n", stderr: "", exitCode: 0, truncated: false };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }),
+      getDeviceProps: vi.fn(async () => ({})),
+      enqueue: vi.fn(async (_serial, task) => task()),
+    };
+
+    const server = createPalmoMcpServer({
+      transport,
+      env: { PALMO_FORCE_STRICT: "1", PALMO_UI_DAEMON: "off" },
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "force-strict-p3", version: "0.0.1" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const res = await client.callTool({
+        name: "app_manage",
+        arguments: {
+          action: "launch",
+          device: "EMU-FS",
+          packageName: "com.example.shop",
+          thenSnapshot: true,
+          guardMode: "open",
+        },
+      });
+      expect(res.isError).toBe(true);
+      expect(getSingleTextJson(res)).toMatchObject({
+        error: { code: "POLICY_BLOCKED", retryable: false },
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+});

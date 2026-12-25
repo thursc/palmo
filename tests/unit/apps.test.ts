@@ -17,12 +17,15 @@ import {
 import {
   formatCompactAppsList,
   installApp,
+  invalidateAppResolveCache,
   isSystemApkPath,
   launchApp,
   listApps,
+  matchInstalledAppByQuery,
   openUrl,
   parsePmListPackagesOutput,
   parseResolvedActivityComponent,
+  resolveAppPackageByQuery,
   stopApp,
 } from "../../src/core/apps/apps.js";
 
@@ -1028,5 +1031,144 @@ describe("launchApp, stopApp, and openUrl", () => {
     await expect(stopApp(stopWarnMock.transport, undefined, "com.example.app")).rejects.toMatchObject({
       code: "APP_STOP_FAILED",
     });
+  });
+});
+
+describe("fuzzy app resolver & cache (Phase 3)", () => {
+  const sampleApps = [
+    {
+      packageName: "br.com.brainweb.ifood",
+      codePath: "/data/app/~~abc==/br.com.brainweb.ifood-xyz==/base.apk",
+      isSystemPath: false,
+    },
+    {
+      packageName: "br.com.brainweb.ifood.driver",
+      codePath: "/data/app/~~abc==/br.com.brainweb.ifood.driver-xyz==/base.apk",
+      isSystemPath: false,
+    },
+    {
+      packageName: "com.spotify.music",
+      codePath: "/data/app/~~abc==/com.spotify.music-xyz==/base.apk",
+      isSystemPath: false,
+    },
+    {
+      packageName: "com.oem.calc",
+      codePath: "/system/app/Calculator/Calculator.apk",
+      isSystemPath: true,
+    },
+    {
+      packageName: "com.foo.bank",
+      codePath: "/data/app/~~abc==/com.foo.bank-xyz==/base.apk",
+      isSystemPath: false,
+    },
+    {
+      packageName: "com.bar.bank",
+      codePath: "/data/app/~~abc==/com.bar.bank-xyz==/base.apk",
+      isSystemPath: false,
+    },
+    {
+      packageName: "com.whatsapp",
+      codePath: "/data/app/~~abc==/com.whatsapp-xyz==/base.apk",
+      isSystemPath: false,
+    },
+  ] as const;
+
+  it("matches case-insensitively with diacritic normalization and ranks exact/last segment higher", () => {
+    expect(matchInstalledAppByQuery(sampleApps, "Ifóod").app.packageName).toBe(
+      "br.com.brainweb.ifood",
+    );
+    expect(matchInstalledAppByQuery(sampleApps, "spotify music").app.packageName).toBe(
+      "com.spotify.music",
+    );
+    expect(matchInstalledAppByQuery(sampleApps, "Calculator").app.packageName).toBe(
+      "com.oem.calc",
+    );
+    expect(matchInstalledAppByQuery(sampleApps, "com.whatsapp").app.packageName).toBe(
+      "com.whatsapp",
+    );
+  });
+
+  it("fails closed with AMBIGUOUS_APP_QUERY listing sorted candidates and APP_NOT_FOUND when missing", () => {
+    expect(() => matchInstalledAppByQuery(sampleApps, "bank")).toThrowError(
+      expect.objectContaining({
+        code: "AMBIGUOUS_APP_QUERY",
+        retryable: false,
+        message: expect.stringContaining("com.bar.bank, com.foo.bank"),
+      }),
+    );
+
+    expect(() => matchInstalledAppByQuery(sampleApps, "nonexistentapp")).toThrowError(
+      expect.objectContaining({
+        code: "APP_NOT_FOUND",
+        retryable: false,
+      }),
+    );
+  });
+
+  it("caches pm list packages per transport+serial for 5 minutes and invalidates on expiry or explicit clear", async () => {
+    let nowMs = 1_000;
+    const pmOutput = [
+      "package:/data/app/~~abc==/br.com.brainweb.ifood-xyz==/base.apk=br.com.brainweb.ifood",
+      "package:/data/app/~~abc==/com.spotify.music-xyz==/base.apk=com.spotify.music",
+    ].join("\n");
+    const mock = makeMockTransport({
+      shellImpl: () => ({ stdout: pmOutput, stderr: "", exitCode: 0, truncated: false }),
+    });
+
+    const first = await resolveAppPackageByQuery(mock.transport, "PIX-001", "iFood", {
+      now: () => nowMs,
+    });
+    expect(first).toMatchObject({
+      serial: "PIX-001",
+      packageName: "br.com.brainweb.ifood",
+      cached: false,
+    });
+    expect(mock.shellSpy).toHaveBeenCalledTimes(1);
+
+    nowMs += 60_000; // 1 min later -> still warm
+    const second = await resolveAppPackageByQuery(mock.transport, "PIX-001", "Spotify", {
+      now: () => nowMs,
+    });
+    expect(second).toMatchObject({
+      serial: "PIX-001",
+      packageName: "com.spotify.music",
+      cached: true,
+    });
+    expect(mock.shellSpy).toHaveBeenCalledTimes(1);
+
+    nowMs += 5 * 60_000; // past 5-min TTL -> refreshes
+    const third = await resolveAppPackageByQuery(mock.transport, "PIX-001", "iFood", {
+      now: () => nowMs,
+    });
+    expect(third.cached).toBe(false);
+    expect(mock.shellSpy).toHaveBeenCalledTimes(2);
+
+    invalidateAppResolveCache(mock.transport, "PIX-001");
+    const fourth = await resolveAppPackageByQuery(mock.transport, "PIX-001", "iFood", {
+      now: () => nowMs,
+    });
+    expect(fourth.cached).toBe(false);
+    expect(mock.shellSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("ignores base.apk and split_*.apk stems when scoring", () => {
+    const apps = [
+      {
+        packageName: "com.example.alpha",
+        codePath: "/data/app/~~abc==/com.example.alpha-1/base.apk",
+        isSystemPath: false,
+      },
+      {
+        packageName: "com.example.beta",
+        codePath: "/data/app/~~abc==/com.example.beta-1/split_config.arm64.apk",
+        isSystemPath: false,
+      },
+    ];
+    expect(() => matchInstalledAppByQuery(apps, "base")).toThrowError(
+      expect.objectContaining({ code: "APP_NOT_FOUND" }),
+    );
+    expect(() => matchInstalledAppByQuery(apps, "split")).toThrowError(
+      expect.objectContaining({ code: "APP_NOT_FOUND" }),
+    );
   });
 });

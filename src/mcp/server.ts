@@ -18,9 +18,11 @@ import {
   launchApp,
   listApps,
   openUrl,
+  resolveAppPackageByQuery,
   stopApp,
   type AppListFilter,
   type ListAppsOptions,
+  type ResolveAppPackageOptions,
 } from "../core/apps/apps.js";
 import {
   DEBLOAT_ACTIONS,
@@ -82,13 +84,18 @@ import {
 } from "../core/ui/scrcpy.js";
 import {
   UiSnapshotCache,
+  captureSettledUiSnapshot,
   captureUiSnapshot,
   formatCompactUiSnapshot,
+  type CaptureSettledUiSnapshotOptions,
   type CaptureUiSnapshotOptions,
   type UiGuardOptions,
   type UiSnapshotFormat,
 } from "../core/ui/snapshot.js";
-import { UiDaemonManager } from "../core/ui/ui-daemon.js";
+import {
+  DEFAULT_UI_SETTLE_TIMEOUT_MS,
+  UiDaemonManager,
+} from "../core/ui/ui-daemon.js";
 import { getPackageVersion } from "../core/version.js";
 
 export const PALMO_MCP_SERVER_NAME = "palmo";
@@ -175,16 +182,37 @@ const AppManageInputSchema = z
       .optional()
       .describe('Filter for action="list": "all", "user", "system", or "disabled".'),
     query: OptionalNonEmptyStringSchema.describe(
-      'Optional case-insensitive packageName substring filter for action="list" (e.g. "maps" or "delivery").',
+      'For action="list": case-insensitive packageName substring filter. For action="launch": fuzzy app name/package resolver (mutually exclusive with packageName, fails closed on ambiguity).',
     ),
     apkPath: OptionalNonEmptyStringSchema.describe(
       'Local .apk file path required when action="install".',
     ),
     packageName: OptionalNonEmptyStringSchema.describe(
-      'Android package name required when action="launch" or "stop".',
+      'Android package name required when action="stop", or for action="launch" when "query" is omitted.',
     ),
     url: OptionalNonEmptyStringSchema.describe(
       'Safe http:// or https:// URL required when action="open-url".',
+    ),
+    thenSnapshot: z
+      .boolean()
+      .optional()
+      .describe(
+        'For action="launch": wait until the launched app settles in focus and include a UI snapshot in the same response (default: false). Enforces strict privacy guard by default.',
+      ),
+    format: UiSnapshotFormatSchema.optional().describe(
+      'Snapshot format when action="launch" and thenSnapshot=true: "compact" (default) or "full".',
+    ),
+    settleTimeoutMs: z
+      .number()
+      .int("settleTimeoutMs must be an integer.")
+      .min(0, "settleTimeoutMs must be >= 0.")
+      .max(10_000, "settleTimeoutMs must be at most 10000.")
+      .optional()
+      .describe(
+        `For action="launch" with thenSnapshot=true: UI settle wait budget in ms (default: ${DEFAULT_UI_SETTLE_TIMEOUT_MS}).`,
+      ),
+    guardMode: GuardModeSchema.optional().describe(
+      'Privacy guard mode when action="launch" and thenSnapshot=true: "strict" (default) or "open" (blocked when PALMO_FORCE_STRICT=1).',
     ),
   })
   .strict();
@@ -359,10 +387,10 @@ const UiSnapshotInputSchema = z
 const UiActInputSchema = z
   .object({
     actions: UiActionBatchSchema.describe(
-      "Ordered batch of UI actions (tap, type, swipe, key, wait), between 1 and 50 items.",
+      "Ordered batch of UI actions (tap, tapText, type, typeInto, waitForText, swipe, key, wait), between 1 and 50 items. Prefer tapText/typeInto/waitForText on dynamic screens with animated banners.",
     ),
     expectedStateHash: OptionalNonEmptyStringSchema.describe(
-      "Expected stateHash from ui_snapshot; aborts with STALE_UI_STATE if the screen changed.",
+      "Optional stateHash from ui_snapshot; aborts with STALE_UI_STATE if the screen changed. Reserve for sensitive or irreversible actions.",
     ),
     thenSnapshot: z
       .boolean()
@@ -854,7 +882,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   registerPalmoTool({
     name: "app_manage",
     description:
-      "Manage apps directly via ADB: list installed packages, install a local APK, launch/force-stop a package, or open a safe http(s) URL.",
+      "Manage apps directly via ADB: list installed packages, install a local APK, launch by packageName or fuzzy query (optionally with thenSnapshot=true), force-stop a package, or open a safe http(s) URL.",
     schema: AppManageInputSchema,
     annotations: {
       readOnlyHint: false,
@@ -869,6 +897,10 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
             apkPath: args.apkPath,
             packageName: args.packageName,
             url: args.url,
+            thenSnapshot: args.thenSnapshot,
+            format: args.format,
+            settleTimeoutMs: args.settleTimeoutMs,
+            guardMode: args.guardMode,
           });
           const listOpts: { filter?: AppListFilter; query?: string; env?: NodeJS.ProcessEnv } = {};
           if (args.filter !== undefined) {
@@ -893,6 +925,10 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
             query: args.query,
             packageName: args.packageName,
             url: args.url,
+            thenSnapshot: args.thenSnapshot,
+            format: args.format,
+            settleTimeoutMs: args.settleTimeoutMs,
+            guardMode: args.guardMode,
           });
           if (args.apkPath === undefined) {
             throw new PalmoError({
@@ -912,26 +948,82 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
         case "launch": {
           assertDisallowedFields('app_manage action="launch"', {
             filter: args.filter,
-            query: args.query,
             apkPath: args.apkPath,
             url: args.url,
           });
-          if (args.packageName === undefined) {
+          if (args.packageName !== undefined && args.query !== undefined) {
             throw new PalmoError({
               code: "INVALID_ARGUMENTS",
-              message: 'Parameter "packageName" is required when app_manage action="launch".',
+              message:
+                'Parameters "packageName" and "query" are mutually exclusive for app_manage action="launch".',
+              retryable: false,
+            });
+          }
+          if (args.packageName === undefined && args.query === undefined) {
+            throw new PalmoError({
+              code: "INVALID_ARGUMENTS",
+              message:
+                'Either "packageName" or "query" is required when app_manage action="launch".',
               retryable: false,
             });
           }
           try {
-            const result = await launchApp(
-              getTransport(),
-              args.device,
-              args.packageName,
+            const transport = getTransport();
+            let targetSerial = args.device;
+            let targetPackage = args.packageName;
+            let matchedQuery: string | undefined;
+
+            if (targetPackage === undefined && args.query !== undefined) {
+              const resolveOpts: ResolveAppPackageOptions =
+                deps.env !== undefined ? { env: deps.env } : {};
+              const resolved = await resolveAppPackageByQuery(
+                transport,
+                targetSerial,
+                args.query,
+                resolveOpts,
+              );
+              targetSerial = resolved.serial;
+              targetPackage = resolved.packageName;
+              matchedQuery = resolved.query;
+            }
+
+            const launchResult = await launchApp(
+              transport,
+              targetSerial,
+              targetPackage!,
               deps.env !== undefined ? { env: deps.env } : undefined,
             );
-            snapshotCache.invalidate(result.serial);
-            return formatJsonResult(result);
+            snapshotCache.invalidate(launchResult.serial);
+
+            const payloadBase =
+              matchedQuery !== undefined ? { ...launchResult, matchedQuery } : launchResult;
+
+            if (args.thenSnapshot === true) {
+              const guardOptions = buildUiGuardOptions(
+                { guardMode: args.guardMode ?? "strict" },
+                deps.env,
+              );
+              const settleOpts: CaptureSettledUiSnapshotOptions = {
+                expectedPackage: launchResult.packageName,
+                settleTimeoutMs: args.settleTimeoutMs ?? DEFAULT_UI_SETTLE_TIMEOUT_MS,
+                guardOptions,
+                snapshotCache,
+                uiDaemonManager: getUiDaemonManager(),
+                ...(deps.env !== undefined ? { env: deps.env } : {}),
+              };
+              const snap = await captureSettledUiSnapshot(
+                transport,
+                launchResult.serial,
+                settleOpts,
+              );
+              const format: UiSnapshotFormat = args.format ?? "compact";
+              return formatJsonResult({
+                ...payloadBase,
+                snapshot: format === "full" ? snap : formatCompactUiSnapshot(snap),
+              });
+            }
+
+            return formatJsonResult(payloadBase);
           } catch (error) {
             invalidateSnapshotCache(args.device);
             throw error;
@@ -943,6 +1035,10 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
             query: args.query,
             apkPath: args.apkPath,
             url: args.url,
+            thenSnapshot: args.thenSnapshot,
+            format: args.format,
+            settleTimeoutMs: args.settleTimeoutMs,
+            guardMode: args.guardMode,
           });
           if (args.packageName === undefined) {
             throw new PalmoError({
@@ -971,6 +1067,10 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
             query: args.query,
             apkPath: args.apkPath,
             packageName: args.packageName,
+            thenSnapshot: args.thenSnapshot,
+            format: args.format,
+            settleTimeoutMs: args.settleTimeoutMs,
+            guardMode: args.guardMode,
           });
           if (args.url === undefined) {
             throw new PalmoError({
@@ -1482,7 +1582,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   registerPalmoTool({
     name: "ui_act",
     description:
-      "Execute a batch of UI actions (tap, type, swipe, key, wait) with optional expectedStateHash staleness check, strict privacy guard by default, and optional post-action snapshot.",
+      "Execute a batch of UI actions (tap, tapText, type, typeInto, waitForText, swipe, key, wait) with semantic banner-resilient targeting, optional expectedStateHash check, strict privacy guard by default, and optional event-settled post-action snapshot.",
     schema: UiActInputSchema,
     annotations: {
       readOnlyHint: false,
