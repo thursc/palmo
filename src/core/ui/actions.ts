@@ -223,6 +223,7 @@ export interface RunUiActionsOptions {
   readonly actions: readonly UiActionInput[];
   readonly expectedStateHash?: string;
   readonly thenSnapshot?: boolean;
+  readonly settleTimeoutMs?: number;
   readonly guardOptions?: UiGuardOptions;
   readonly maxNodes?: number;
   readonly timeoutMs?: number;
@@ -411,6 +412,19 @@ export async function runUiActions(
     throw new PalmoError({
       code: "INVALID_ARGUMENTS",
       message: `Invalid maxNodes value: ${String(options.maxNodes)}. Expected an integer >= 1.`,
+      retryable: false,
+    });
+  }
+
+  if (
+    options.settleTimeoutMs !== undefined &&
+    (!Number.isInteger(options.settleTimeoutMs) ||
+      options.settleTimeoutMs < 0 ||
+      options.settleTimeoutMs > MAX_WAIT_MS)
+  ) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Invalid settleTimeoutMs value: ${String(options.settleTimeoutMs)}. Expected an integer between 0 and ${MAX_WAIT_MS}.`,
       retryable: false,
     });
   }
@@ -1146,11 +1160,46 @@ export async function runUiActions(
 
     let finalSnapshot: UiSnapshot | undefined;
     if (options.thenSnapshot === true) {
-      const finalCapture = await captureUiSnapshotWithContextInQueue(
+      const settleTimeoutMs = options.settleTimeoutMs ?? 0;
+      let finalCapture = await captureUiSnapshotWithContextInQueue(
         transport,
         device.serial,
         snapshotOpts as CaptureUiSnapshotOptions,
       );
+
+      if (settleTimeoutMs > 0) {
+        const useWallClock = options.sleep === undefined;
+        const startMs = useWallClock ? Date.now() : 0;
+        let accumulatedSleepMs = 0;
+        let nextDelayMs = 100;
+
+        while (true) {
+          const elapsedMs = useWallClock ? Date.now() - startMs : accumulatedSleepMs;
+          const remainingMs = settleTimeoutMs - elapsedMs;
+          if (remainingMs <= 0) {
+            break;
+          }
+          const delayMs = Math.min(nextDelayMs, remainingMs);
+          await sleepImpl(delayMs);
+          accumulatedSleepMs += delayMs;
+          nextDelayMs = Math.min(200, nextDelayMs + 50);
+
+          const nextCapture = await captureUiSnapshotWithContextInQueue(
+            transport,
+            device.serial,
+            snapshotOpts as CaptureUiSnapshotOptions,
+          );
+          const settled =
+            !nextCapture.contextChangedDuringCapture &&
+            !finalCapture.contextChangedDuringCapture &&
+            nextCapture.snapshot.stateHash === finalCapture.snapshot.stateHash;
+          finalCapture = nextCapture;
+          if (settled) {
+            break;
+          }
+        }
+      }
+
       finalSnapshot = finalCapture.snapshot;
       if (
         options.snapshotCache !== undefined &&

@@ -776,22 +776,27 @@ describe("TangoAdbTransport", () => {
       },
     });
 
-    const startedAt = Date.now();
-    await expect(
-      transport.shell("SLOW_OPEN", ["echo", "hi"], { timeoutMs: 20 }),
-    ).rejects.toMatchObject({
-      code: "SHELL_TIMEOUT",
-      retryable: true,
-    });
-    expect(Date.now() - startedAt).toBeLessThan(65);
+    vi.useFakeTimers();
+    try {
+      const slowPromise = transport.shell("SLOW_OPEN", ["echo", "hi"], { timeoutMs: 20 });
+      const slowAssertion = expect(slowPromise).rejects.toMatchObject({
+        code: "SHELL_TIMEOUT",
+        retryable: true,
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      await slowAssertion;
+      expect(lateCloseSpy).not.toHaveBeenCalled();
 
-    // Queue must not remain blocked and next command should succeed with a fresh session.
-    const nextRes = await transport.shell("SLOW_OPEN", ["echo", "after"]);
-    expect(nextRes.stdout).toBe("recovered\n");
+      // Queue must not remain blocked and next command should succeed with a fresh session.
+      const nextRes = await transport.shell("SLOW_OPEN", ["echo", "after"]);
+      expect(nextRes.stdout).toBe("recovered\n");
 
-    // Wait past late createAdb resolution and verify abandoned session was closed.
-    await new Promise((resolve) => setTimeout(resolve, 90));
-    expect(lateCloseSpy).toHaveBeenCalledTimes(1);
+      // Advance past late createAdb resolution (70ms total) and verify abandoned session was closed.
+      await vi.advanceTimersByTimeAsync(50);
+      expect(lateCloseSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("streams many tiny chunks cleanly with O(1) abort listeners", async () => {

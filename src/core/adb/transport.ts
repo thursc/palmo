@@ -87,7 +87,11 @@ export interface AdbTransport {
     command: string | readonly string[],
     options?: ShellExecOptions,
   ): Promise<ShellBinaryResult>;
-  getDeviceProps(serial: string, keys: readonly string[]): Promise<Record<string, string>>;
+  getDeviceProps(
+    serial: string,
+    keys: readonly string[],
+    options?: { readonly allowConcurrent?: boolean },
+  ): Promise<Record<string, string>>;
   enqueue<T>(serial: string, task: () => Promise<T>): Promise<T>;
   installApk?(
     serial: string,
@@ -1094,6 +1098,7 @@ export class TangoAdbTransport implements AdbTransport {
   async getDeviceProps(
     serial: string,
     keys: readonly string[],
+    options?: { readonly allowConcurrent?: boolean },
   ): Promise<Record<string, string>> {
     if (keys.length === 0) {
       return {};
@@ -1109,12 +1114,15 @@ export class TangoAdbTransport implements AdbTransport {
       }
     }
 
+    const shellOpts: ShellExecOptions | undefined =
+      options?.allowConcurrent === true ? { allowConcurrent: true } : undefined;
+
     if (keys.length === 1) {
       const singleKey = keys[0];
       if (singleKey === undefined) {
         return {};
       }
-      const res = await this.shell(serial, ["getprop", singleKey]);
+      const res = await this.shell(serial, ["getprop", singleKey], shellOpts);
       if (res.exitCode !== null && res.exitCode !== 0) {
         throw new PalmoError({
           code: "ADB_COMMAND_FAILED",
@@ -1132,7 +1140,7 @@ export class TangoAdbTransport implements AdbTransport {
       return { [singleKey]: res.stdout.trim() };
     }
 
-    const res = await this.shell(serial, ["getprop"]);
+    const res = await this.shell(serial, ["getprop"], shellOpts);
     if (res.exitCode !== null && res.exitCode !== 0) {
       throw new PalmoError({
         code: "ADB_COMMAND_FAILED",

@@ -70,6 +70,7 @@ export const DEFAULT_SCRCPY_SYNC_TIMEOUT_MS = 30_000;
 export const DEFAULT_SCRCPY_SYNC_MAX_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_SCRCPY_TIMEOUT_MS = 15_000;
 export const DEFAULT_CONTROL_TIMEOUT_MS = 5_000;
+export const DEFAULT_CONTROL_DISPLAY_CACHE_TTL_MS = 5_000;
 export const DEFAULT_FFMPEG_TIMEOUT_MS = 5_000;
 export const DEFAULT_SWIPE_DURATION_MS = 300;
 
@@ -86,7 +87,7 @@ const FFMPEG_FORCE_KILL_GRACE_MS = 250;
 const FFMPEG_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
 const MAX_GOP_PACKETS = 120;
 const MAX_GOP_BYTES = 8 * 1024 * 1024;
-const RESET_VIDEO_GOP_THRESHOLD = 10;
+const RESET_VIDEO_GOP_THRESHOLD = 60;
 const RESET_VIDEO_WAIT_MS = 300;
 const MAX_OUTPUT_TAIL_LINES = 20;
 const MAX_SWIPE_STEPS = 30;
@@ -283,6 +284,7 @@ export interface FastUiSession {
   type(text: string): Promise<void>;
   key(key: string): Promise<void>;
   captureFramePng?(options?: CaptureFramePngOptions): Promise<Uint8Array>;
+  invalidateDisplayCache?(): void;
   close(): Promise<void>;
 }
 
@@ -344,6 +346,8 @@ export interface TangoScrcpySessionInit {
   readonly sleep?: (ms: number) => Promise<void>;
   readonly defaultFrameTimeoutMs?: number;
   readonly defaultControlTimeoutMs?: number;
+  readonly controlDisplayCacheTtlMs?: number;
+  readonly now?: () => number;
   readonly retainIdleFrames?: boolean;
 }
 
@@ -1760,6 +1764,10 @@ export class TangoScrcpySession implements FastUiSession {
   #open = true;
   readonly #controlTransport?: AdbTransport;
   readonly #naturalSize: ScrcpyScreenSize;
+  readonly #controlDisplayCacheTtlMs: number;
+  readonly #now: () => number;
+  #controlDisplayCachedAtMs: number | null = null;
+  #controlDisplayRefreshPromise: Promise<void> | null = null;
   #screenWidth: number;
   #screenHeight: number;
   #closePromise: Promise<void> | undefined;
@@ -1769,6 +1777,9 @@ export class TangoScrcpySession implements FastUiSession {
   #latestConfig: Uint8Array | null = null;
   #latestGopPackets: Uint8Array[] = [];
   #latestGopBytes = 0;
+  #videoFrameVersion = 0;
+  #lastDecodedVersion: number | null = null;
+  #lastDecodedPng: Uint8Array | null = null;
   #keyframeSeq = 0;
   #capturingFrame = false;
   #awaitingKeyframe = false;
@@ -1976,6 +1987,17 @@ export class TangoScrcpySession implements FastUiSession {
       init.defaultFrameTimeoutMs ?? DEFAULT_FFMPEG_TIMEOUT_MS;
     this.#defaultControlTimeoutMs =
       init.defaultControlTimeoutMs ?? DEFAULT_CONTROL_TIMEOUT_MS;
+    const displayCacheTtlMs =
+      init.controlDisplayCacheTtlMs ?? DEFAULT_CONTROL_DISPLAY_CACHE_TTL_MS;
+    if (!Number.isFinite(displayCacheTtlMs) || displayCacheTtlMs < 0) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: `Invalid controlDisplayCacheTtlMs value: ${String(displayCacheTtlMs)}.`,
+        retryable: false,
+      });
+    }
+    this.#controlDisplayCacheTtlMs = displayCacheTtlMs;
+    this.#now = init.now ?? Date.now;
     this.#retainIdleFrames = init.retainIdleFrames ?? false;
     this.#screenWidth = Math.min(65_535, Math.max(1, Math.round(init.screenSize.width)));
     this.#screenHeight = Math.min(65_535, Math.max(1, Math.round(init.screenSize.height)));
@@ -2014,9 +2036,13 @@ export class TangoScrcpySession implements FastUiSession {
     return this.#outputTail;
   }
 
+  invalidateDisplayCache(): void {
+    this.#controlDisplayCachedAtMs = null;
+  }
+
   async tap(x: number, y: number): Promise<void> {
     this.#assertOpen();
-    if (this.#controlTransport) await this.#refreshControlDisplay(this.#controlTransport);
+    if (this.#controlTransport) await this.#ensureControlDisplayFresh(this.#controlTransport);
     const { px, py, width, height } = this.#clampPoint(x, y);
 
     await this.#runControlOperation("tap", async () => {
@@ -2053,7 +2079,7 @@ export class TangoScrcpySession implements FastUiSession {
     durationMs = DEFAULT_SWIPE_DURATION_MS,
   ): Promise<void> {
     this.#assertOpen();
-    if (this.#controlTransport) await this.#refreshControlDisplay(this.#controlTransport);
+    if (this.#controlTransport) await this.#ensureControlDisplayFresh(this.#controlTransport);
     const effectiveDuration = Math.max(1, Math.round(durationMs));
     const steps = Math.max(
       MIN_SWIPE_STEPS,
@@ -2211,12 +2237,47 @@ export class TangoScrcpySession implements FastUiSession {
     }
   }
 
+  async #ensureControlDisplayFresh(transport: AdbTransport): Promise<void> {
+    if (
+      this.#controlDisplayCacheTtlMs > 0 &&
+      this.#controlDisplayCachedAtMs !== null
+    ) {
+      const elapsed = this.#now() - this.#controlDisplayCachedAtMs;
+      if (elapsed >= 0 && elapsed < this.#controlDisplayCacheTtlMs) {
+        return;
+      }
+    }
+
+    if (this.#controlDisplayRefreshPromise !== null) {
+      await this.#controlDisplayRefreshPromise;
+      this.#assertOpen();
+      return;
+    }
+
+    const refresh = this.#refreshControlDisplay(transport);
+    this.#controlDisplayRefreshPromise = refresh;
+    try {
+      await refresh;
+    } finally {
+      if (this.#controlDisplayRefreshPromise === refresh) {
+        this.#controlDisplayRefreshPromise = null;
+      }
+    }
+  }
+
   async #refreshControlDisplay(transport: AdbTransport): Promise<void> {
-    const res = await transport.shell(this.serial, ["dumpsys", "window", "displays"], {
-      timeoutMs: this.#defaultControlTimeoutMs,
-    });
+    let res;
+    try {
+      res = await transport.shell(this.serial, ["dumpsys", "window", "displays"], {
+        timeoutMs: this.#defaultControlTimeoutMs,
+      });
+    } catch (error) {
+      this.#controlDisplayCachedAtMs = null;
+      throw error;
+    }
     this.#assertOpen();
     if (res.truncated || (res.exitCode !== null && res.exitCode !== 0)) {
+      this.#controlDisplayCachedAtMs = null;
       throw new PalmoError({
         code: "SCRCPY_SESSION_ERROR",
         message: "Failed to read current display dimensions via dumpsys window displays.",
@@ -2229,10 +2290,12 @@ export class TangoScrcpySession implements FastUiSession {
     const current = /\bcur=(\d+)x(\d+)\b/.exec(primary);
     if (current && Number(current[1]) > 0 && Number(current[2]) > 0) {
       this.#updateScreenSize(Number(current[1]), Number(current[2]));
+      this.#controlDisplayCachedAtMs = this.#now();
       return;
     }
     const rotation = /\b(?:mCurrentRotation|curRotation|displayRotation|mRotation)\s*=\s*(?:ROTATION_)?(0|1|2|3|90|180|270)\b/.exec(primary);
     if (!rotation) {
+      this.#controlDisplayCachedAtMs = null;
       throw new PalmoError({
         code: "SCRCPY_SESSION_ERROR",
         message: "Unable to determine size or rotation of display 0.",
@@ -2243,6 +2306,7 @@ export class TangoScrcpySession implements FastUiSession {
     const swap = [1, 3, 90, 270].includes(Number(rotation[1]));
     const { width, height } = this.#naturalSize;
     this.#updateScreenSize(swap ? height : width, swap ? width : height);
+    this.#controlDisplayCachedAtMs = this.#now();
   }
 
   #updateScreenSize(width: number, height: number): void {
@@ -2287,6 +2351,7 @@ export class TangoScrcpySession implements FastUiSession {
         });
       });
     } catch (error) {
+      this.#controlDisplayCachedAtMs = null;
       this.#markDisconnected();
       void this.close().catch(() => undefined);
       if (redactErrorDetail) {
@@ -2313,6 +2378,9 @@ export class TangoScrcpySession implements FastUiSession {
   }
 
   #markDisconnected(): void {
+    this.#controlDisplayCachedAtMs = null;
+    this.#lastDecodedVersion = null;
+    this.#lastDecodedPng = null;
     if (!this.#open) {
       return;
     }
@@ -2375,6 +2443,7 @@ export class TangoScrcpySession implements FastUiSession {
 
           if (value.type === "configuration") {
             this.#latestConfig = value.data.slice();
+            this.#videoFrameVersion += 1;
             this.#notifyFrameWaiters();
             continue;
           }
@@ -2394,6 +2463,7 @@ export class TangoScrcpySession implements FastUiSession {
           if (isKeyframe || this.#latestGopPackets.length === 0) {
             this.#latestGopPackets = [value.data.slice()];
             this.#latestGopBytes = value.data.byteLength;
+            this.#videoFrameVersion += 1;
             this.#keyframeSeq += 1;
             this.#awaitingKeyframe = false;
           } else if (
@@ -2402,6 +2472,7 @@ export class TangoScrcpySession implements FastUiSession {
           ) {
             this.#latestGopPackets.push(value.data.slice());
             this.#latestGopBytes += value.data.byteLength;
+            this.#videoFrameVersion += 1;
           }
 
           this.#notifyFrameWaiters();
@@ -2499,6 +2570,8 @@ export class TangoScrcpySession implements FastUiSession {
   #clearFrameBuffer(): void {
     this.#latestGopPackets = [];
     this.#latestGopBytes = 0;
+    this.#lastDecodedVersion = null;
+    this.#lastDecodedPng = null;
   }
 
   async #resetVideoWithTimeout(timeoutMs: number): Promise<void> {
@@ -2526,6 +2599,7 @@ export class TangoScrcpySession implements FastUiSession {
     const requireFresh = options?.requireFresh === true || !this.#retainIdleFrames;
     const deadline = Date.now() + timeoutMs;
     let bitstream: Uint8Array;
+    let capturedVersion = this.#videoFrameVersion;
 
     try {
       if (requireFresh) {
@@ -2547,6 +2621,16 @@ export class TangoScrcpySession implements FastUiSession {
         await this.#waitForFrame(targetKeyframeSeq, Math.max(1, deadline - Date.now()));
       } else {
         this.#capturingFrame = true;
+        if (
+          this.#retainIdleFrames &&
+          options?.beforeDecode === undefined &&
+          this.#hasDecodableFrame() &&
+          this.#lastDecodedPng !== null &&
+          this.#lastDecodedVersion === this.#videoFrameVersion
+        ) {
+          this.#assertOpen();
+          return this.#lastDecodedPng.slice();
+        }
         if (!this.#hasDecodableFrame()) {
           this.#awaitingKeyframe = true;
           await this.#waitForFrame(1, Math.max(1, deadline - Date.now()));
@@ -2562,6 +2646,7 @@ export class TangoScrcpySession implements FastUiSession {
       }
 
       this.#assertOpen();
+      capturedVersion = this.#videoFrameVersion;
       const chunks: Uint8Array[] = [];
       if (this.#latestConfig !== null) {
         chunks.push(this.#latestConfig);
@@ -2584,12 +2669,22 @@ export class TangoScrcpySession implements FastUiSession {
     }
 
     const decodeBudget = Math.max(1, deadline - Date.now());
-    return decodeVideoBufferToPngWithFfmpeg(bitstream, {
+    const png = await decodeVideoBufferToPngWithFfmpeg(bitstream, {
       ffmpegPath: this.#ffmpegPath,
       codec: this.#videoCodec,
       timeoutMs: decodeBudget,
       execFileImpl: this.#execFileImpl,
     });
+    if (
+      !requireFresh &&
+      this.#retainIdleFrames &&
+      this.#open &&
+      this.#videoFrameVersion === capturedVersion
+    ) {
+      this.#lastDecodedVersion = capturedVersion;
+      this.#lastDecodedPng = png.slice();
+    }
+    return png;
   }
 }
 

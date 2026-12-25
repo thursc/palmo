@@ -509,8 +509,12 @@ async function runDiagnosticCommand(
   serial: string,
   argv: readonly string[],
   label: string,
+  options?: { readonly allowConcurrent?: boolean },
 ): Promise<string> {
-  const result = await transport.shell(serial, argv);
+  const result =
+    options?.allowConcurrent === true
+      ? await transport.shell(serial, argv, { allowConcurrent: true })
+      : await transport.shell(serial, argv);
 
   if (result.exitCode !== null && result.exitCode !== 0) {
     throw new PalmoError({
@@ -668,31 +672,60 @@ export async function getDeviceDiag(
   const device = await resolveDevice(transport, requestedSerial, env);
 
   return transport.enqueue(device.serial, async () => {
-    const props = await transport.getDeviceProps(device.serial, DEVICE_DIAG_PROP_KEYS);
-    const batteryOut = await runDiagnosticCommand(
-      transport,
-      device.serial,
-      ["dumpsys", "battery"],
-      "dumpsys battery",
-    );
-    const powerOut = await runDiagnosticCommand(
-      transport,
-      device.serial,
-      ["dumpsys", "power"],
-      "dumpsys power",
-    );
-    const memOut = await runDiagnosticCommand(
-      transport,
-      device.serial,
-      ["cat", "/proc/meminfo"],
-      "cat /proc/meminfo",
-    );
-    const storageOut = await runDiagnosticCommand(
-      transport,
-      device.serial,
-      ["df", "-k", "/data"],
-      "df -k /data",
-    );
+    const concurrentOpts = { allowConcurrent: true } as const;
+    const [propsRes, batteryRes, powerRes, memRes, storageRes] = await Promise.allSettled([
+      transport.getDeviceProps(device.serial, DEVICE_DIAG_PROP_KEYS, concurrentOpts),
+      runDiagnosticCommand(
+        transport,
+        device.serial,
+        ["dumpsys", "battery"],
+        "dumpsys battery",
+        concurrentOpts,
+      ),
+      runDiagnosticCommand(
+        transport,
+        device.serial,
+        ["dumpsys", "power"],
+        "dumpsys power",
+        concurrentOpts,
+      ),
+      runDiagnosticCommand(
+        transport,
+        device.serial,
+        ["cat", "/proc/meminfo"],
+        "cat /proc/meminfo",
+        concurrentOpts,
+      ),
+      runDiagnosticCommand(
+        transport,
+        device.serial,
+        ["df", "-k", "/data"],
+        "df -k /data",
+        concurrentOpts,
+      ),
+    ]);
+
+    if (propsRes.status === "rejected") {
+      throw propsRes.reason;
+    }
+    if (batteryRes.status === "rejected") {
+      throw batteryRes.reason;
+    }
+    if (powerRes.status === "rejected") {
+      throw powerRes.reason;
+    }
+    if (memRes.status === "rejected") {
+      throw memRes.reason;
+    }
+    if (storageRes.status === "rejected") {
+      throw storageRes.reason;
+    }
+
+    const props = propsRes.value;
+    const batteryOut = batteryRes.value;
+    const powerOut = powerRes.value;
+    const memOut = memRes.value;
+    const storageOut = storageRes.value;
 
     const model = props["ro.product.model"] || device.model || "unknown";
     const manufacturer = props["ro.product.manufacturer"] || "";

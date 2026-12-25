@@ -366,6 +366,15 @@ const UiActInputSchema = z
       .boolean()
       .optional()
       .describe("Capture and include a fresh UI snapshot after the action batch succeeds."),
+    settleTimeoutMs: z
+      .number()
+      .int("settleTimeoutMs must be an integer.")
+      .min(0, "settleTimeoutMs must be >= 0.")
+      .max(10_000, "settleTimeoutMs must be at most 10000.")
+      .optional()
+      .describe(
+        "Optional adaptive UI settle budget in ms when thenSnapshot=true; polls briefly until two consecutive snapshots share the same stateHash.",
+      ),
     device: OptionalNonEmptyStringSchema.describe(TARGET_DEVICE_DESCRIPTION),
     guardMode: GuardModeSchema.default("strict").describe(
       'Privacy guard mode: "strict" (default) or "open".',
@@ -1473,6 +1482,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
         actions: readonly UiActionInput[];
         expectedStateHash?: string;
         thenSnapshot?: boolean;
+        settleTimeoutMs?: number;
         guardOptions: UiGuardOptions;
         maxNodes?: number;
         driver?: UiDriver;
@@ -1493,6 +1503,9 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
       }
       if (args.thenSnapshot === true) {
         actOpts.thenSnapshot = true;
+      }
+      if (args.settleTimeoutMs !== undefined) {
+        actOpts.settleTimeoutMs = args.settleTimeoutMs;
       }
       if (args.maxNodes !== undefined) {
         actOpts.maxNodes = args.maxNodes;

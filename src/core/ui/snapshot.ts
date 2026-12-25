@@ -1091,19 +1091,6 @@ export async function captureUiSnapshotWithContextInQueue(
   return result;
 }
 
-/**
- * Internal helper for callers that already hold `transport.enqueue(serial, ...)`.
- * Avoids nested re-entrancy on transports whose queue implementation is non-reentrant.
- */
-export async function captureUiSnapshotInQueue(
-  transport: AdbTransport,
-  serial: string,
-  options: CaptureUiSnapshotOptions = {},
-): Promise<UiSnapshot> {
-  const { snapshot } = await captureUiSnapshotWithContextInQueue(transport, serial, options);
-  return snapshot;
-}
-
 export async function captureUiSnapshot(
   transport: AdbTransport,
   serial?: string,
