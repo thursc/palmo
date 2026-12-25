@@ -11,15 +11,16 @@ Use **Palmo** whenever you need to diagnose, manage apps, optimize, or operate A
 
 1. **Tier 1 — Direct system commands over ADB (preferred, instant):**
    - `device_list`, `device_info`, `device_diag`: list devices, battery, wakelocks, RAM, display size, and `/data` usage.
-   - `app_manage`: `list` (pass `query` to filter package names compactly), `install`, `launch`, `stop`, `open-url` (`http://` and `https://` only).
+   - `app_manage`: `list` (pass `query` to filter package names compactly), `install`, `launch` (accepts `packageName` or fuzzy `query` with `thenSnapshot: true` to launch, wait for focus, and return the initial snapshot in 1 turn), `stop`, `open-url` (`http://` and `https://` only).
    - `debloat`: `sync` (updates external UAD-ng cache), `dry-run` (default), and `apply` (`mode: "disable" | "suspend" | "uninstall"`; prefer `mode: "suspend"` / `--action suspend` as a safe, reversible alternative on modern OEMs such as HyperOS / Android 16–17 where `disable-user` is blocked).
    - `profile_apply` supports `dry-run` (default), idempotent `apply` and `verify`. Set `guardMode` inside the YAML file. The tool does not accept it as an argument or persist it for future UI calls. Use `batteryWhitelist` for packages that need Doze exemptions.
    - `storage_manage`: fast read-only `analyze` (hybrid `MediaStore` + `dumpsys diskstats`, excluding `/sdcard/Android/data|obb` unless `includeAndroid: true`) and `list` under `/sdcard`, plus reversible `trash` (quarantine into `/sdcard/.palmo-trash`, never `rm -rf`) and `move` (`dryRun: true` and `guardMode: "strict"` by default).
    - `undo`: reverts changes recorded in `history/<historyId>.json` in exact reverse order.
 2. **Tier 2 — Structured UI tree (when interacting with an app):**
-   - Call `ui_snapshot` (`mode: "snapshot"`, default `format: "compact"`; pass `format: "full"` only when raw bounds/attributes are needed) to get concise elements (`e1..eN`) and `stateHash`.
-   - Prefer fast loops: filter apps with `app_manage(action: "list", query: "...")`, batch `tap` + `wait` + `type` + `key` in one `ui_act` call with `expectedStateHash` and `thenSnapshot: true` (explicit `expectedStateHash` always revalidates the live UI tree; ref-only batches reuse the guard-verified snapshot cache).
-   - If `STALE_UI_STATE` is returned, call `ui_snapshot` again before issuing further actions.
+   - **Fastest launch path (1 turn):** call `app_manage({ action: "launch", query: "...", thenSnapshot: true })` to resolve the package, launch it, wait for UI focus/settle (event-driven via `UiDaemon` when available), and receive the compact snapshot in the same turn (strict privacy guard stays active by default).
+   - **Prefer semantic actions over blind waits:** inside `ui_act`, use `tapText` (`{ type: "tapText", text: "..." }`), `typeInto` (`{ type: "typeInto", textMatch: "...", text: "...", submit: true }`), and `waitForText` (`{ type: "waitForText", text: "...", timeoutMs: 3000 }`) instead of manual `wait` steps. These resolve against live UI nodes and stay resilient to animated banners/carousels.
+   - **Reserve `expectedStateHash` for sensitive or irreversible actions:** pass `ui_snapshot`'s `stateHash` to `ui_act` when confirming purchases, deletions, or state-critical taps; omit it on dynamic feeds/carousels to avoid false `STALE_UI_STATE` retries.
+   - Call `ui_snapshot` (`mode: "snapshot"`, default `format: "compact"`; pass `format: "full"` only when raw bounds/attributes are needed) when inspecting the current screen before acting. Ref-only batches reuse the guard-verified snapshot cache; if `STALE_UI_STATE` is returned, re-capture before retrying.
 3. **Tier 3 — On-demand screenshot (last resort):**
    - Use `ui_snapshot` with `mode: "screenshot"` only when the screen exposes no usable accessibility nodes or for final visual confirmation.
 
