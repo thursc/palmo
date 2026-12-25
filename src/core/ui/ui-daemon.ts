@@ -28,6 +28,11 @@ export const UI_DAEMON_MAIN_CLASS = "dev.palmo.UiDaemon";
 export const DEFAULT_UI_DAEMON_TIMEOUT_MS = 3_000;
 export const DEFAULT_UI_DAEMON_PUSH_TIMEOUT_MS = 10_000;
 export const DEFAULT_UI_DAEMON_IDLE_TIMEOUT_MS = 30_000;
+export const DEFAULT_UI_SETTLE_TIMEOUT_MS = 2_500;
+export const DEFAULT_UI_SETTLE_QUIET_MS = 180;
+export const MIN_UI_SETTLE_QUIET_MS = 50;
+export const MAX_UI_SETTLE_QUIET_MS = 1_000;
+export const MAX_UI_SETTLE_TIMEOUT_MS = 10_000;
 export const MAX_UI_DAEMON_DEX_BYTES = 4 * 1024 * 1024;
 export const MAX_UI_DAEMON_LINE_BYTES = 4 * 1024 * 1024;
 export const UI_DAEMON_MODES = ["auto", "on", "off"] as const;
@@ -68,6 +73,7 @@ export interface UiDaemonPingResponse {
   readonly id?: number;
   readonly protocolVersion?: number;
   readonly sdkInt?: number;
+  readonly events?: boolean;
   readonly clearCacheMode?: string;
   readonly elapsedMs: number;
 }
@@ -94,6 +100,24 @@ export interface UiDaemonTreeResponse {
   readonly elapsedMs: number;
   readonly nodes: readonly UiDaemonNode[];
 }
+
+export interface UiDaemonWaitSettleResponse {
+  readonly ok: true;
+  readonly op: "wait_settle";
+  readonly id?: number;
+  readonly package: string;
+  readonly activity: string;
+  readonly rotation: number | null;
+  readonly totalNodes: number;
+  readonly truncated?: boolean;
+  readonly settled?: boolean;
+  readonly timedOut?: boolean;
+  readonly eventsEnabled?: boolean;
+  readonly elapsedMs: number;
+  readonly nodes: readonly UiDaemonNode[];
+}
+
+export type UiDaemonTreeLike = UiDaemonTreeResponse | UiDaemonWaitSettleResponse;
 
 export interface UiDaemonProcessLike {
   readonly stdin: {
@@ -456,7 +480,7 @@ export function buildUiDaemonCommand(remotePath = UI_DAEMON_REMOTE_PATH): string
 
 export function convertDaemonTreeToUiSnapshot(
   serial: string,
-  tree: UiDaemonTreeResponse,
+  tree: UiDaemonTreeLike,
   options: { readonly maxNodes?: number; readonly capturedAt?: string } = {},
 ): UiSnapshot {
   const maxNodes = options.maxNodes ?? DEFAULT_MAX_UI_NODES;
@@ -778,6 +802,8 @@ export class UiDaemonSession {
     | undefined;
   #nextId = 1;
   #open = true;
+  #protocolVersion: number | null = null;
+  #waitSettleSupported: boolean | null = null;
   #closePromise: Promise<void> | undefined;
   #requestChain: Promise<unknown> = Promise.resolve();
 
@@ -827,6 +853,17 @@ export class UiDaemonSession {
     return this.#open;
   }
 
+  get protocolVersion(): number | null {
+    return this.#protocolVersion;
+  }
+
+  get supportsWaitSettle(): boolean {
+    if (this.#waitSettleSupported !== null) {
+      return this.#waitSettleSupported;
+    }
+    return this.#protocolVersion === null || this.#protocolVersion >= 2;
+  }
+
   async ping(timeoutMs = this.#defaultTimeoutMs): Promise<UiDaemonPingResponse> {
     const raw = await this.#enqueueRequest({ op: "ping" }, timeoutMs, true);
     if (raw.op !== "ping") {
@@ -842,6 +879,7 @@ export class UiDaemonSession {
       id?: number;
       protocolVersion?: number;
       sdkInt?: number;
+      events?: boolean;
       clearCacheMode?: string;
       elapsedMs: number;
     } = {
@@ -850,8 +888,13 @@ export class UiDaemonSession {
       elapsedMs: typeof raw.elapsedMs === "number" ? raw.elapsedMs : 0,
     };
     if (typeof raw.id === "number") resp.id = raw.id;
-    if (typeof raw.protocolVersion === "number") resp.protocolVersion = raw.protocolVersion;
+    if (typeof raw.protocolVersion === "number") {
+      resp.protocolVersion = raw.protocolVersion;
+      this.#protocolVersion = raw.protocolVersion;
+      this.#waitSettleSupported = raw.protocolVersion >= 2;
+    }
     if (typeof raw.sdkInt === "number") resp.sdkInt = raw.sdkInt;
+    if (typeof raw.events === "boolean") resp.events = raw.events;
     if (typeof raw.clearCacheMode === "string") resp.clearCacheMode = raw.clearCacheMode;
     return resp;
   }
@@ -945,6 +988,113 @@ export class UiDaemonSession {
       nodes,
     };
     if (typeof raw.truncated === "boolean") resp.truncated = raw.truncated;
+    if (typeof raw.id === "number") resp.id = raw.id;
+    return resp;
+  }
+
+  async waitSettle(
+    options: {
+      readonly timeoutMs?: number;
+      readonly quietMs?: number;
+      readonly expectedPackage?: string;
+      readonly includeInvisible?: boolean;
+      readonly maxNodes?: number;
+      readonly rpcTimeoutMs?: number;
+    } = {},
+  ): Promise<UiDaemonWaitSettleResponse> {
+    const rawTimeoutMs = options.timeoutMs ?? DEFAULT_UI_SETTLE_TIMEOUT_MS;
+    if (!Number.isFinite(rawTimeoutMs) || rawTimeoutMs < 0) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: `Invalid wait_settle timeoutMs: ${String(options.timeoutMs)}.`,
+        retryable: false,
+      });
+    }
+    const timeoutMs = Math.min(MAX_UI_SETTLE_TIMEOUT_MS, Math.round(rawTimeoutMs));
+
+    const rawQuietMs = options.quietMs ?? DEFAULT_UI_SETTLE_QUIET_MS;
+    if (!Number.isFinite(rawQuietMs) || rawQuietMs < 0) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: `Invalid wait_settle quietMs: ${String(options.quietMs)}.`,
+        retryable: false,
+      });
+    }
+    const quietMs = Math.min(
+      MAX_UI_SETTLE_QUIET_MS,
+      Math.max(MIN_UI_SETTLE_QUIET_MS, Math.round(rawQuietMs)),
+    );
+
+    if (!this.supportsWaitSettle) {
+      throw new PalmoError({
+        code: "UI_DAEMON_UNSUPPORTED_OP",
+        message: `UI daemon protocol v${String(this.#protocolVersion)} does not support "wait_settle".`,
+        retryable: false,
+      });
+    }
+
+    const payload: Record<string, unknown> = {
+      op: "wait_settle",
+      timeoutMs,
+      quietMs,
+      includeInvisible: options.includeInvisible === true,
+    };
+    const expectedPackage = options.expectedPackage?.trim();
+    if (expectedPackage !== undefined && expectedPackage.length > 0) {
+      payload.expectedPackage = expectedPackage;
+    }
+    if (options.maxNodes !== undefined) {
+      payload.maxNodes = options.maxNodes;
+    }
+
+    const rpcTimeoutMs = Math.max(
+      options.rpcTimeoutMs ?? this.#defaultTimeoutMs,
+      timeoutMs + 2_000,
+    );
+    const raw = await this.#enqueueRequest(payload, rpcTimeoutMs, false);
+    if (raw.op !== "wait_settle" || !Array.isArray(raw.nodes)) {
+      throw new PalmoError({
+        code: "UI_DAEMON_PROTOCOL_ERROR",
+        message: "UI daemon returned a malformed wait_settle response.",
+        retryable: true,
+      });
+    }
+
+    const nodes = raw.nodes.map(parseDaemonNode);
+    const resp: {
+      ok: true;
+      op: "wait_settle";
+      id?: number;
+      package: string;
+      activity: string;
+      rotation: number | null;
+      totalNodes: number;
+      truncated?: boolean;
+      settled?: boolean;
+      timedOut?: boolean;
+      eventsEnabled?: boolean;
+      elapsedMs: number;
+      nodes: readonly UiDaemonNode[];
+    } = {
+      ok: true,
+      op: "wait_settle",
+      package: typeof raw.package === "string" ? raw.package : "",
+      activity: typeof raw.activity === "string" ? raw.activity : "",
+      rotation:
+        typeof raw.rotation === "number" && Number.isInteger(raw.rotation)
+          ? raw.rotation
+          : null,
+      totalNodes:
+        typeof raw.totalNodes === "number" && Number.isInteger(raw.totalNodes)
+          ? raw.totalNodes
+          : nodes.length,
+      elapsedMs: typeof raw.elapsedMs === "number" ? raw.elapsedMs : 0,
+      nodes,
+    };
+    if (typeof raw.truncated === "boolean") resp.truncated = raw.truncated;
+    if (typeof raw.settled === "boolean") resp.settled = raw.settled;
+    if (typeof raw.timedOut === "boolean") resp.timedOut = raw.timedOut;
+    if (typeof raw.eventsEnabled === "boolean") resp.eventsEnabled = raw.eventsEnabled;
     if (typeof raw.id === "number") resp.id = raw.id;
     return resp;
   }
@@ -1075,6 +1225,16 @@ export class UiDaemonSession {
           const code = typeof parsed.code === "string" ? parsed.code : "UI_DAEMON_FAILED";
           const detail =
             typeof parsed.error === "string" ? parsed.error : "unknown daemon error";
+          if (code === "UNKNOWN_OP") {
+            if (payload.op === "wait_settle") {
+              this.#waitSettleSupported = false;
+            }
+            throw new PalmoError({
+              code: "UI_DAEMON_UNSUPPORTED_OP",
+              message: `UI daemon does not support op "${String(payload.op)}" on device "${this.serial}": ${detail}`,
+              retryable: false,
+            });
+          }
           throw new PalmoError({
             code,
             message: `UI daemon error on device "${this.serial}": ${detail}`,
@@ -1095,6 +1255,9 @@ export class UiDaemonSession {
         });
       });
     } catch (error) {
+      if (error instanceof PalmoError && error.code === "UI_DAEMON_UNSUPPORTED_OP") {
+        throw error;
+      }
       await this.close().catch(() => undefined);
       if (error instanceof PalmoError) {
         throw error;
@@ -1521,6 +1684,72 @@ export class UiDaemonManager {
       }
       return result;
     } catch (error) {
+      await this.invalidateSession(serial, session);
+      throw error;
+    }
+  }
+
+  async waitSettle(
+    transport: AdbTransport,
+    serial: string,
+    options: {
+      readonly timeoutMs?: number;
+      readonly quietMs?: number;
+      readonly expectedPackage?: string;
+      readonly includeInvisible?: boolean;
+      readonly maxNodes?: number;
+      readonly rpcTimeoutMs?: number;
+      readonly env?: NodeJS.ProcessEnv;
+    } = {},
+  ): Promise<UiDaemonWaitSettleResponse> {
+    const connectTimeoutMs = options.rpcTimeoutMs ?? options.timeoutMs;
+    const session = await this.getSession(transport, serial, {
+      ...(connectTimeoutMs !== undefined
+        ? { timeoutMs: Math.max(this.#defaultTimeoutMs, Math.min(connectTimeoutMs, 10_000)) }
+        : {}),
+      ...(options.env !== undefined ? { env: options.env } : {}),
+    });
+
+    if (!session.supportsWaitSettle) {
+      throw new PalmoError({
+        code: "UI_DAEMON_UNSUPPORTED_OP",
+        message: `UI daemon protocol v${String(session.protocolVersion)} does not support "wait_settle".`,
+        retryable: false,
+      });
+    }
+
+    try {
+      const settleOpts: {
+        timeoutMs?: number;
+        quietMs?: number;
+        expectedPackage?: string;
+        includeInvisible?: boolean;
+        maxNodes?: number;
+        rpcTimeoutMs?: number;
+      } = {};
+      if (options.timeoutMs !== undefined) settleOpts.timeoutMs = options.timeoutMs;
+      if (options.quietMs !== undefined) settleOpts.quietMs = options.quietMs;
+      if (options.expectedPackage !== undefined) {
+        settleOpts.expectedPackage = options.expectedPackage;
+      }
+      if (options.includeInvisible !== undefined) {
+        settleOpts.includeInvisible = options.includeInvisible;
+      }
+      if (options.maxNodes !== undefined) settleOpts.maxNodes = options.maxNodes;
+      if (options.rpcTimeoutMs !== undefined) settleOpts.rpcTimeoutMs = options.rpcTimeoutMs;
+
+      const result = await session.waitSettle(settleOpts);
+      if (this.#sessions.get(serial) === session && session.isOpen) {
+        this.#resetIdleTimer(serial, session);
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof PalmoError && error.code === "UI_DAEMON_UNSUPPORTED_OP") {
+        if (this.#sessions.get(serial) === session && session.isOpen) {
+          this.#resetIdleTimer(serial, session);
+        }
+        throw error;
+      }
       await this.invalidateSession(serial, session);
       throw error;
     }

@@ -1169,6 +1169,242 @@ export async function captureUiSnapshotWithContextInQueue(
   return result;
 }
 
+export interface CaptureSettledUiSnapshotOptions extends CaptureUiSnapshotOptions {
+  readonly settleTimeoutMs?: number;
+  readonly quietMs?: number;
+  readonly expectedPackage?: string;
+  readonly sleep?: (ms: number) => Promise<void>;
+}
+
+export interface SettledUiSnapshotWithContext extends UiSnapshotWithContext {
+  readonly settleAbortedByError: boolean;
+  readonly usedDaemonWaitSettle: boolean;
+}
+
+function doesWindowContextMatchPackage(
+  windowContext: UiWindowContext | undefined,
+  expectedPackage: string,
+): boolean {
+  if (windowContext === undefined) {
+    // In open mode windowContext is omitted; rely on stateHash settling only.
+    return true;
+  }
+  return (
+    windowContext.resumedPackages.includes(expectedPackage) ||
+    windowContext.currentFocusPackages.includes(expectedPackage)
+  );
+}
+
+async function defaultSleep(ms: number): Promise<void> {
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/**
+ * Capture a UI snapshot after waiting for UI settling inside an active `transport.enqueue`.
+ * Prefers `UiDaemon` event-driven `wait_settle` when available, falling back cleanly
+ * to adaptive polling. Enforces pre- and post-flight `strict` privacy guards on both paths.
+ */
+export async function captureSettledUiSnapshotInQueue(
+  transport: AdbTransport,
+  serial: string,
+  options: CaptureSettledUiSnapshotOptions = {},
+): Promise<SettledUiSnapshotWithContext> {
+  const maxNodes = validateMaxNodes(options.maxNodes);
+  validateOptionalTimeout(options.timeoutMs);
+
+  const settleTimeoutMs = options.settleTimeoutMs ?? 0;
+  if (!Number.isInteger(settleTimeoutMs) || settleTimeoutMs < 0 || settleTimeoutMs > 10_000) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Invalid settleTimeoutMs value: ${String(options.settleTimeoutMs)}. Expected an integer between 0 and 10000.`,
+      retryable: false,
+    });
+  }
+
+  const accessOptions = resolveUiAccessOptions(options.guardOptions, options.env);
+  const expectedPackage = options.expectedPackage?.trim();
+  const normalizedExpectedPackage =
+    expectedPackage !== undefined && expectedPackage.length > 0 ? expectedPackage : undefined;
+
+  // Fast path: event-driven wait_settle on resident UiDaemon (when settleTimeoutMs > 0).
+  if (settleTimeoutMs > 0 && options.uiDaemonManager !== undefined) {
+    const effectiveEnv = options.env ?? options.guardOptions?.env;
+    const daemonMode = resolveUiDaemonMode(effectiveEnv, options.uiDaemonMode);
+    const daemonAvailable =
+      daemonMode !== "off" &&
+      (typeof options.uiDaemonManager.isAvailable === "function"
+        ? await options.uiDaemonManager.isAvailable(effectiveEnv)
+        : true);
+    if (daemonAvailable) {
+      const preFlight = await assertUiAllowed(transport, serial, accessOptions);
+
+      let daemonSettle: Awaited<ReturnType<UiDaemonManager["waitSettle"]>> | undefined;
+      try {
+        const settleOpts: {
+          timeoutMs: number;
+          quietMs?: number;
+          expectedPackage?: string;
+          includeInvisible: boolean;
+          rpcTimeoutMs?: number;
+          env?: NodeJS.ProcessEnv;
+        } = {
+          timeoutMs: settleTimeoutMs,
+          includeInvisible: false,
+        };
+        if (options.quietMs !== undefined) settleOpts.quietMs = options.quietMs;
+        if (normalizedExpectedPackage !== undefined) {
+          settleOpts.expectedPackage = normalizedExpectedPackage;
+        }
+        if (options.timeoutMs !== undefined) {
+          settleOpts.rpcTimeoutMs = Math.max(options.timeoutMs, settleTimeoutMs + 2_000);
+        }
+        if (effectiveEnv !== undefined) settleOpts.env = effectiveEnv;
+
+        daemonSettle = await options.uiDaemonManager.waitSettle(
+          transport,
+          serial,
+          settleOpts,
+        );
+      } catch (error) {
+        if (error instanceof PalmoError && error.code === "POLICY_BLOCKED") {
+          throw error;
+        }
+        daemonSettle = undefined;
+      }
+
+      if (daemonSettle !== undefined) {
+        let daemonPostFlightContext: UiWindowContext | undefined;
+        // Post-flight TOCTOU guard in strict mode: discard tree if a sensitive screen opened while waiting.
+        if (accessOptions.mode === "strict") {
+          const postFlight = await assertUiAllowed(transport, serial, accessOptions);
+          daemonPostFlightContext = postFlight.windowContext;
+        }
+
+        const snapshot = convertDaemonTreeToUiSnapshot(serial, daemonSettle, { maxNodes });
+        const windowContext = daemonPostFlightContext ?? preFlight.windowContext;
+        const contextChangedDuringCapture =
+          accessOptions.mode === "strict" &&
+          preFlight.windowContext !== undefined &&
+          daemonPostFlightContext !== undefined &&
+          !areUiWindowContextsEquivalent(preFlight.windowContext, daemonPostFlightContext);
+
+        const result: {
+          snapshot: UiSnapshot;
+          windowContext?: UiWindowContext;
+          contextChangedDuringCapture: boolean;
+          settleAbortedByError: boolean;
+          usedDaemonWaitSettle: boolean;
+        } = {
+          snapshot,
+          contextChangedDuringCapture,
+          settleAbortedByError: false,
+          usedDaemonWaitSettle: true,
+        };
+        if (windowContext !== undefined) {
+          result.windowContext = windowContext;
+        }
+        return result;
+      }
+    }
+  }
+
+  const sleepImpl = options.sleep ?? defaultSleep;
+  let finalCapture = await captureUiSnapshotWithContextInQueue(transport, serial, options);
+  let settleAbortedByError = false;
+
+  if (settleTimeoutMs > 0) {
+    const useWallClock = options.sleep === undefined;
+    const startMs = useWallClock ? Date.now() : 0;
+    let accumulatedSleepMs = 0;
+    let nextDelayMs = 100;
+
+    while (true) {
+      const elapsedMs = useWallClock ? Date.now() - startMs : accumulatedSleepMs;
+      const remainingMs = settleTimeoutMs - elapsedMs;
+      if (remainingMs <= 0) {
+        break;
+      }
+      const delayMs = Math.min(nextDelayMs, remainingMs);
+      await sleepImpl(delayMs);
+      accumulatedSleepMs += delayMs;
+      nextDelayMs = Math.min(200, nextDelayMs + 50);
+
+      let nextCapture: UiSnapshotWithContext;
+      try {
+        nextCapture = await captureUiSnapshotWithContextInQueue(transport, serial, options);
+      } catch (error) {
+        if (error instanceof PalmoError && error.code === "POLICY_BLOCKED") {
+          throw error;
+        }
+        settleAbortedByError = true;
+        break;
+      }
+      const packageReady =
+        normalizedExpectedPackage === undefined ||
+        doesWindowContextMatchPackage(nextCapture.windowContext, normalizedExpectedPackage);
+      const settled =
+        packageReady &&
+        !nextCapture.contextChangedDuringCapture &&
+        !finalCapture.contextChangedDuringCapture &&
+        nextCapture.snapshot.stateHash === finalCapture.snapshot.stateHash;
+      finalCapture = nextCapture;
+      if (settled) {
+        break;
+      }
+    }
+  }
+
+  return {
+    ...finalCapture,
+    settleAbortedByError,
+    usedDaemonWaitSettle: false,
+  };
+}
+
+export async function captureSettledUiSnapshot(
+  transport: AdbTransport,
+  serial?: string,
+  options: CaptureSettledUiSnapshotOptions = {},
+): Promise<UiSnapshot> {
+  const maxNodes = validateMaxNodes(options.maxNodes);
+  validateOptionalTimeout(options.timeoutMs);
+
+  const accessOptions = resolveUiAccessOptions(options.guardOptions, options.env);
+  const device = await resolveDevice(transport, serial, options.env ?? options.guardOptions?.env);
+  return transport.enqueue(device.serial, async () => {
+    try {
+      const captured = await captureSettledUiSnapshotInQueue(
+        transport,
+        device.serial,
+        options,
+      );
+      if (options.snapshotCache !== undefined) {
+        if (
+          !captured.settleAbortedByError &&
+          !captured.contextChangedDuringCapture &&
+          accessOptions.mode === "strict" &&
+          captured.windowContext !== undefined
+        ) {
+          options.snapshotCache.set(device.serial, {
+            snapshot: captured.snapshot,
+            windowContext: captured.windowContext,
+            maxNodes,
+            guardMode: accessOptions.mode,
+          });
+        } else {
+          options.snapshotCache.invalidate(device.serial);
+        }
+      }
+      return captured.snapshot;
+    } catch (error) {
+      options.snapshotCache?.invalidate(device.serial);
+      throw error;
+    }
+  });
+}
+
 export async function captureUiSnapshot(
   transport: AdbTransport,
   serial?: string,

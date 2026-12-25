@@ -9,6 +9,7 @@ import type { AdbTransport, ShellExecResult } from "../../src/core/adb/transport
 import { resolveUiDaemonCachePath } from "../../src/core/paths.js";
 import { PalmoError } from "../../src/core/types.js";
 import {
+  captureSettledUiSnapshot,
   captureUiSnapshot,
   formatCompactUiSnapshot,
   parseUiHierarchyXml,
@@ -829,5 +830,307 @@ describe("UiDaemonManager warm reuse, fallback, and strict privacy guard", () =>
     expect(session.isOpen).toBe(false);
 
     await manager.closeAll();
+  });
+});
+
+describe("UiDaemon wait_settle & captureSettledUiSnapshot (Phase 3)", () => {
+  function createMockDexFile(dir: string): { dexPath: string; sha256: string } {
+    const dexPath = path.join(dir, "palmo-ui-daemon.dex");
+    const content = Buffer.from("fake-dex-payload-v2");
+    writeFileSync(dexPath, content);
+    const sha256 = createHash("sha256").update(content).digest("hex");
+    writeFileSync(`${dexPath}.sha256`, `${sha256}  palmo-ui-daemon.dex`);
+    return { dexPath, sha256 };
+  }
+
+  it("uses v2 wait_settle with password redaction, clamped params, and preserves v1 fallback without closing warm session", async () => {
+    const dir = createTempDir();
+    const { dexPath } = createMockDexFile(dir);
+    const transport: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "MOCK-001", state: "device" }]),
+      shell: vi.fn(async (_serial, cmd) => {
+        const text = Array.isArray(cmd) ? cmd.join(" ") : cmd;
+        if (text.includes("dumpsys activity activities")) {
+          return { stdout: SAFE_ACTIVITIES, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (text.includes("dumpsys window windows")) {
+          return { stdout: SAFE_WINDOWS, stderr: "", exitCode: 0, truncated: false };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }),
+      getDeviceProps: vi.fn(async () => ({})),
+      enqueue: vi.fn(async (_serial, task) => task()),
+    };
+
+    const requests: Record<string, unknown>[] = [];
+    const managerV2 = new UiDaemonManager({
+      mode: "auto",
+      dexPath,
+      pushDex: async () => undefined,
+      sessionFactory: async () => {
+        const fake = createFakeDaemonProcess((req, emit) => {
+          requests.push(req);
+          if (req.op === "ping") {
+            emit(
+              `{"ok":true,"op":"ping","id":${String(req.id)},"protocolVersion":2,"events":true,"elapsedMs":1}\n`,
+            );
+            return;
+          }
+          if (req.op === "wait_settle") {
+            emit(
+              JSON.stringify({
+                ok: true,
+                op: "wait_settle",
+                id: req.id,
+                package: "com.example.notes",
+                activity: "",
+                rotation: 0,
+                totalNodes: 2,
+                truncated: true,
+                settled: true,
+                timedOut: false,
+                eventsEnabled: true,
+                elapsedMs: 190,
+                nodes: [
+                  {
+                    class: "android.widget.EditText",
+                    text: "SUPER_SECRET_PIN",
+                    contentDesc: "SECRET_DESC",
+                    resourceId: "com.example.notes:id/pin",
+                    bounds: [10, 20, 300, 100],
+                    clickable: true,
+                    editable: true,
+                    scrollable: false,
+                    focused: true,
+                    enabled: true,
+                    password: true,
+                    checkable: false,
+                    checked: false,
+                  },
+                  {
+                    class: "android.widget.Button",
+                    text: "Continuar",
+                    contentDesc: "",
+                    resourceId: "com.example.notes:id/btn",
+                    bounds: [10, 120, 300, 200],
+                    clickable: true,
+                    scrollable: false,
+                    focused: false,
+                    enabled: true,
+                    password: false,
+                    checkable: false,
+                    checked: false,
+                  },
+                ],
+              }) + "\n",
+            );
+          }
+        });
+        return new UiDaemonSession({ serial: "MOCK-001", process: fake.proc, defaultTimeoutMs: 500 });
+      },
+    });
+
+    const settledSnap = await captureSettledUiSnapshot(transport, "MOCK-001", {
+      expectedPackage: "com.example.notes",
+      settleTimeoutMs: 2_500,
+      quietMs: 10, // clamped to 50
+      uiDaemonManager: managerV2,
+    });
+    expect(requests.some((r) => r.op === "wait_settle")).toBe(true);
+    const settleReq = requests.find((r) => r.op === "wait_settle");
+    expect(settleReq).toMatchObject({
+      op: "wait_settle",
+      timeoutMs: 2_500,
+      quietMs: 50,
+      expectedPackage: "com.example.notes",
+    });
+    expect(settledSnap.truncated).toBe(true);
+    expect(settledSnap.elements[0]?.text).toBe("");
+    expect(settledSnap.elements[0]?.contentDesc).toBe("");
+    expect(settledSnap.elements[1]?.text).toBe("Continuar");
+    await managerV2.closeAll();
+
+    // v1 daemon: skips wait_settle without closing warm session!
+    const v1Ops: string[] = [];
+    const managerV1 = new UiDaemonManager({
+      mode: "auto",
+      dexPath,
+      pushDex: async () => undefined,
+      sessionFactory: async () => {
+        const fake = createFakeDaemonProcess((req, emit) => {
+          v1Ops.push(String(req.op));
+          if (req.op === "ping") {
+            emit(
+              `{"ok":true,"op":"ping","id":${String(req.id)},"protocolVersion":1,"elapsedMs":1}\n`,
+            );
+          } else if (req.op === "tree") {
+            emit(
+              JSON.stringify({
+                ok: true,
+                op: "tree",
+                id: req.id,
+                package: "com.example.notes",
+                activity: "",
+                rotation: 0,
+                totalNodes: 1,
+                elapsedMs: 5,
+                nodes: [
+                  {
+                    class: "android.widget.Button",
+                    text: "V1 Ready",
+                    contentDesc: "",
+                    resourceId: "",
+                    bounds: [0, 0, 100, 100],
+                    clickable: true,
+                    scrollable: false,
+                    focused: false,
+                    enabled: true,
+                    password: false,
+                    checkable: false,
+                    checked: false,
+                  },
+                ],
+              }) + "\n",
+            );
+          }
+        });
+        return new UiDaemonSession({ serial: "MOCK-001", process: fake.proc });
+      },
+    });
+
+    await expect(
+      managerV1.waitSettle(transport, "MOCK-001", { timeoutMs: 500 }),
+    ).rejects.toMatchObject({ code: "UI_DAEMON_UNSUPPORTED_OP", retryable: false });
+    expect(managerV1.hasActiveSession("MOCK-001")).toBe(true);
+    expect(v1Ops).toEqual(["ping"]);
+
+    // captureSettledUiSnapshot falls back seamlessly to polling with daemon v1 tree()!
+    const fallbackSnap = await captureSettledUiSnapshot(transport, "MOCK-001", {
+      expectedPackage: "com.example.notes",
+      settleTimeoutMs: 250,
+      sleep: async () => undefined,
+      uiDaemonManager: managerV1,
+    });
+    expect(fallbackSnap.elements[0]?.text).toBe("V1 Ready");
+    expect(v1Ops).toContain("tree");
+    expect(v1Ops).not.toContain("wait_settle");
+    await managerV1.closeAll();
+  });
+
+  it("keeps daemon session alive on UNKNOWN_OP and blocks sensitive trees returned by wait_settle (post-flight strict guard)", async () => {
+    const dir = createTempDir();
+    const { dexPath } = createMockDexFile(dir);
+
+    let activityChecks = 0;
+    const transport: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "MOCK-001", state: "device" }]),
+      shell: vi.fn(async (_serial, cmd) => {
+        const text = Array.isArray(cmd) ? cmd.join(" ") : cmd;
+        if (text.includes("dumpsys activity activities")) {
+          activityChecks += 1;
+          // 1st call (pre-flight) safe, 2nd call (post-flight) sensitive app opened!
+          return {
+            stdout: activityChecks >= 2 ? SENSITIVE_ACTIVITIES : SAFE_ACTIVITIES,
+            stderr: "",
+            exitCode: 0,
+            truncated: false,
+          };
+        }
+        if (text.includes("dumpsys window windows")) {
+          return { stdout: SAFE_WINDOWS, stderr: "", exitCode: 0, truncated: false };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      }),
+      getDeviceProps: vi.fn(async () => ({})),
+      enqueue: vi.fn(async (_serial, task) => task()),
+    };
+
+    let sawUnknownOp = false;
+    const manager = new UiDaemonManager({
+      mode: "auto",
+      dexPath,
+      pushDex: async () => undefined,
+      sessionFactory: async () => {
+        const fake = createFakeDaemonProcess((req, emit) => {
+          if (req.op === "ping") {
+            // Omit protocolVersion so client probes wait_settle once and learns via UNKNOWN_OP.
+            emit(`{"ok":true,"op":"ping","id":${String(req.id)},"elapsedMs":1}\n`);
+            return;
+          }
+          if (req.op === "wait_settle") {
+            if (!sawUnknownOp) {
+              sawUnknownOp = true;
+              emit(
+                `{"ok":false,"id":${String(req.id)},"code":"UNKNOWN_OP","error":"Unsupported op: wait_settle","elapsedMs":0}\n`,
+              );
+              return;
+            }
+          }
+        });
+        return new UiDaemonSession({ serial: "MOCK-001", process: fake.proc });
+      },
+    });
+
+    await expect(
+      manager.waitSettle(transport, "MOCK-001", { timeoutMs: 200 }),
+    ).rejects.toMatchObject({ code: "UI_DAEMON_UNSUPPORTED_OP" });
+    expect(manager.hasActiveSession("MOCK-001")).toBe(true);
+    await manager.closeAll();
+
+    // Post-flight strict guard discards wait_settle tree when sensitive app opened during wait.
+    const managerSensitive = new UiDaemonManager({
+      mode: "auto",
+      dexPath,
+      pushDex: async () => undefined,
+      sessionFactory: async () => {
+        const fake = createFakeDaemonProcess((req, emit) => {
+          if (req.op === "ping") {
+            emit(
+              `{"ok":true,"op":"ping","id":${String(req.id)},"protocolVersion":2,"elapsedMs":1}\n`,
+            );
+            return;
+          }
+          if (req.op === "wait_settle") {
+            emit(
+              JSON.stringify({
+                ok: true,
+                op: "wait_settle",
+                id: req.id,
+                package: "com.nu.production",
+                activity: "",
+                rotation: 0,
+                totalNodes: 1,
+                elapsedMs: 100,
+                nodes: [
+                  {
+                    class: "android.widget.TextView",
+                    text: "Saldo R$ 999.999",
+                    contentDesc: "",
+                    resourceId: "",
+                    bounds: [0, 0, 200, 100],
+                    clickable: false,
+                    scrollable: false,
+                    focused: false,
+                    enabled: true,
+                    password: false,
+                    checkable: false,
+                    checked: false,
+                  },
+                ],
+              }) + "\n",
+            );
+          }
+        });
+        return new UiDaemonSession({ serial: "MOCK-001", process: fake.proc });
+      },
+    });
+
+    await expect(
+      captureSettledUiSnapshot(transport, "MOCK-001", {
+        settleTimeoutMs: 500,
+        uiDaemonManager: managerSensitive,
+      }),
+    ).rejects.toMatchObject({ code: "POLICY_BLOCKED", retryable: false });
+    await managerSensitive.closeAll();
   });
 });

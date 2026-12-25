@@ -1,10 +1,13 @@
 package dev.palmo;
 
 import android.accessibilityservice.AccessibilityServiceInfo;
+import android.app.UiAutomation;
 import android.graphics.Rect;
 import android.os.Build;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 
@@ -30,7 +33,8 @@ import java.util.List;
  *   {"op":"ping","id":1}
  *   {"op":"window","id":2}
  *   {"op":"tree","id":3,"includeInvisible":false,"maxNodes":200}
- *   {"op":"quit","id":4}
+ *   {"op":"wait_settle","id":4,"timeoutMs":2500,"quietMs":180,"expectedPackage":"com.example.app"}
+ *   {"op":"quit","id":5}
  *
  * Compatible with Android 11–17 (SDK 30–37). Uses runtime reflection for
  * UiAutomation connection and clearCache() so signature differences across
@@ -39,10 +43,16 @@ import java.util.List;
  * Exits cleanly on stdin EOF or "quit" command to avoid leaving zombie processes.
  */
 public final class UiDaemon {
-    private static final int PROTOCOL_VERSION = 1;
+    private static final int PROTOCOL_VERSION = 2;
     private static final int DEFAULT_MAX_DEPTH = 64;
     private static final int DEFAULT_MAX_TRAVERSE_NODES = 4096;
+    private static final int DEFAULT_WAIT_SETTLE_TIMEOUT_MS = 2500;
+    private static final int MAX_WAIT_SETTLE_TIMEOUT_MS = 10000;
+    private static final int DEFAULT_WAIT_SETTLE_QUIET_MS = 180;
+    private static final int MIN_WAIT_SETTLE_QUIET_MS = 50;
+    private static final int MAX_WAIT_SETTLE_QUIET_MS = 1000;
     private static final int FALLBACK_FLAG_DONT_SUPPRESS_ACCESSIBILITY = 1;
+    private static final String SYSTEM_UI_PACKAGE = "com.android.systemui";
 
     private final HandlerThread handlerThread;
     private final Object uiAutomation;
@@ -51,9 +61,17 @@ public final class UiDaemon {
     private final Method getWindowsMethod;
     private final Method getServiceInfoMethod;
     private final Method setServiceInfoMethod;
+    private final Method setEventListenerMethod;
     private final Method clearCacheMethod;
     private final Object clearCacheTarget;
     private final String clearCacheMode;
+    private final Object eventLock = new Object();
+    private long lastEventElapsedMs;
+    private long lastAppEventElapsedMs;
+    private long allEventSeq;
+    private long appEventSeq;
+    private String lastEventPackage = "";
+    private boolean eventListenerRegistered;
     private boolean disconnected;
 
     private UiDaemon() throws Exception {
@@ -87,8 +105,14 @@ public final class UiDaemon {
                 "setServiceInfo",
                 AccessibilityServiceInfo.class
         );
+        this.setEventListenerMethod = findSingleArgMethod(
+                uiAutoClass,
+                "setOnAccessibilityEventListener",
+                UiAutomation.OnAccessibilityEventListener.class
+        );
 
         configureServiceInfo();
+        registerEventListener();
 
         ClearCacheHandle cacheHandle = discoverClearCache(uiAutoClass, this.uiAutomation);
         this.clearCacheMethod = cacheHandle.method;
@@ -205,9 +229,91 @@ public final class UiDaemon {
             AccessibilityServiceInfo info = (AccessibilityServiceInfo) raw;
             info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
                     | AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
+            info.eventTypes |= AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                    | AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED;
             this.setServiceInfoMethod.invoke(this.uiAutomation, info);
         } catch (Throwable ignored) {
             // Non-fatal; default UiAutomation service info remains active.
+        }
+    }
+
+    private void registerEventListener() {
+        if (this.setEventListenerMethod == null) {
+            return;
+        }
+        try {
+            UiAutomation.OnAccessibilityEventListener listener = this::onAccessibilityEvent;
+            this.setEventListenerMethod.invoke(this.uiAutomation, listener);
+            this.eventListenerRegistered = true;
+        } catch (Throwable ignored) {
+            this.eventListenerRegistered = false;
+        }
+    }
+
+    private void onAccessibilityEvent(AccessibilityEvent event) {
+        if (event == null) {
+            return;
+        }
+        int eventType = event.getEventType();
+        if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                && eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        CharSequence pkgCs = event.getPackageName();
+        String pkg = pkgCs != null ? pkgCs.toString() : "";
+        boolean isSystemUiContent = eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                && SYSTEM_UI_PACKAGE.equals(pkg);
+        synchronized (this.eventLock) {
+            this.lastEventElapsedMs = now;
+            this.allEventSeq += 1L;
+            if (!isSystemUiContent) {
+                this.lastAppEventElapsedMs = now;
+                this.appEventSeq += 1L;
+            }
+            if (!pkg.isEmpty() && eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                this.lastEventPackage = pkg;
+            } else if (!pkg.isEmpty() && this.lastEventPackage.isEmpty()) {
+                this.lastEventPackage = pkg;
+            }
+            this.eventLock.notifyAll();
+        }
+    }
+
+    private String getActiveRootPackage() {
+        AccessibilityNodeInfo root = getActiveRoot();
+        try {
+            if (root != null && root.getPackageName() != null) {
+                return root.getPackageName().toString();
+            }
+        } finally {
+            recycleNode(root);
+        }
+        return "";
+    }
+
+    private void waitForEvent(long waitMs, long observedSeq, boolean watchSystemUi) {
+        if (waitMs <= 0L) {
+            return;
+        }
+        long target = SystemClock.elapsedRealtime() + waitMs;
+        synchronized (this.eventLock) {
+            while (!this.disconnected) {
+                long currentSeq = watchSystemUi ? this.allEventSeq : this.appEventSeq;
+                if (this.eventListenerRegistered && currentSeq != observedSeq) {
+                    break;
+                }
+                long remaining = target - SystemClock.elapsedRealtime();
+                if (remaining <= 0L) {
+                    break;
+                }
+                try {
+                    this.eventLock.wait(remaining);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
         }
     }
 
@@ -311,6 +417,17 @@ public final class UiDaemon {
             return;
         }
         this.disconnected = true;
+        synchronized (this.eventLock) {
+            this.eventLock.notifyAll();
+        }
+        if (this.setEventListenerMethod != null && this.eventListenerRegistered) {
+            try {
+                this.setEventListenerMethod.invoke(this.uiAutomation, (Object) null);
+            } catch (Throwable ignored) {
+                // Best-effort teardown.
+            }
+            this.eventListenerRegistered = false;
+        }
         if (this.disconnectMethod != null) {
             try {
                 this.disconnectMethod.invoke(this.uiAutomation);
@@ -331,6 +448,9 @@ public final class UiDaemon {
         boolean includeInvisible;
         int maxNodes = DEFAULT_MAX_TRAVERSE_NODES;
         Long rawMaxNodes;
+        Long rawTimeoutMs;
+        Long rawQuietMs;
+        String expectedPackage;
     }
 
     private static final class TraverseState {
@@ -434,11 +554,12 @@ public final class UiDaemon {
     }
 
     private String handlePing(Request req, long startNs) {
-        StringBuilder sb = new StringBuilder(160);
+        StringBuilder sb = new StringBuilder(192);
         sb.append("{\"ok\":true,\"op\":\"ping\"");
         appendOptionalId(sb, req.id);
         sb.append(",\"protocolVersion\":").append(PROTOCOL_VERSION);
         sb.append(",\"sdkInt\":").append(Build.VERSION.SDK_INT);
+        sb.append(",\"events\":").append(this.eventListenerRegistered);
         sb.append(",\"clearCacheMode\":");
         appendJsonString(sb, this.clearCacheMode);
         sb.append(",\"elapsedMs\":").append(elapsedMs(startNs)).append('}');
@@ -492,6 +613,131 @@ public final class UiDaemon {
         sb.append(",\"rotation\":").append(rotation != null ? rotation.toString() : "null");
         sb.append(",\"totalNodes\":").append(state.totalNodes);
         sb.append(",\"truncated\":").append(state.truncated);
+        sb.append(",\"elapsedMs\":").append(elapsedMs(startNs));
+        sb.append(",\"nodes\":[").append(state.nodesJson).append("]}");
+        return sb.toString();
+    }
+
+    private static long clampLong(long value, long min, long max) {
+        if (value < min) {
+            return min;
+        }
+        if (value > max) {
+            return max;
+        }
+        return value;
+    }
+
+    private String handleWaitSettle(Request req, long startNs) {
+        if (req.rawTimeoutMs != null && req.rawTimeoutMs.longValue() < 0L) {
+            return buildErrorResponse(req.id, "INVALID_REQUEST", "timeoutMs must be >= 0.", startNs);
+        }
+        long timeoutMs = req.rawTimeoutMs != null
+                ? clampLong(req.rawTimeoutMs.longValue(), 0L, MAX_WAIT_SETTLE_TIMEOUT_MS)
+                : DEFAULT_WAIT_SETTLE_TIMEOUT_MS;
+        long quietMs = req.rawQuietMs != null
+                ? clampLong(req.rawQuietMs.longValue(), MIN_WAIT_SETTLE_QUIET_MS, MAX_WAIT_SETTLE_QUIET_MS)
+                : DEFAULT_WAIT_SETTLE_QUIET_MS;
+        String expectedPackage = (req.expectedPackage != null && !req.expectedPackage.trim().isEmpty())
+                ? req.expectedPackage.trim()
+                : null;
+        boolean watchSystemUi = SYSTEM_UI_PACKAGE.equals(expectedPackage);
+
+        long anchorMs = SystemClock.elapsedRealtime();
+        long deadlineMs = anchorMs + timeoutMs;
+        boolean packageMatched = expectedPackage == null;
+        boolean timedOut = false;
+
+        if (!packageMatched) {
+            clearCacheSafe();
+            String activePkg = getActiveRootPackage();
+            if (expectedPackage.equals(activePkg)) {
+                packageMatched = true;
+                anchorMs = SystemClock.elapsedRealtime();
+            }
+        }
+
+        if (timeoutMs > 0L) {
+            while (true) {
+                long now = SystemClock.elapsedRealtime();
+                long remaining = deadlineMs - now;
+                if (remaining <= 0L) {
+                    timedOut = true;
+                    break;
+                }
+
+                if (!packageMatched) {
+                    long observedSeq;
+                    synchronized (this.eventLock) {
+                        observedSeq = watchSystemUi ? this.allEventSeq : this.appEventSeq;
+                    }
+                    long waitSlice = Math.min(remaining, this.eventListenerRegistered ? 120L : 60L);
+                    waitForEvent(waitSlice, observedSeq, watchSystemUi);
+                    clearCacheSafe();
+                    String activePkg = getActiveRootPackage();
+                    if (expectedPackage.equals(activePkg)) {
+                        packageMatched = true;
+                        anchorMs = SystemClock.elapsedRealtime();
+                    }
+                    continue;
+                }
+
+                if (!this.eventListenerRegistered) {
+                    long waitSlice = Math.min(remaining, quietMs);
+                    waitForEvent(waitSlice, 0L, watchSystemUi);
+                    break;
+                }
+
+                long lastEvt;
+                long observedSeq;
+                synchronized (this.eventLock) {
+                    lastEvt = watchSystemUi ? this.lastEventElapsedMs : this.lastAppEventElapsedMs;
+                    observedSeq = watchSystemUi ? this.allEventSeq : this.appEventSeq;
+                }
+                long quietSince = Math.max(anchorMs, lastEvt);
+                long quietElapsed = now - quietSince;
+                if (quietElapsed >= quietMs) {
+                    break;
+                }
+                long waitMs = Math.min(remaining, quietMs - quietElapsed);
+                if (waitMs <= 0L) {
+                    break;
+                }
+                waitForEvent(waitMs, observedSeq, watchSystemUi);
+            }
+        }
+
+        clearCacheSafe();
+        AccessibilityNodeInfo root = getActiveRoot();
+        if (root == null) {
+            return buildErrorResponse(req.id, "UI_ROOT_UNAVAILABLE", "No active accessibility window root available.", startNs);
+        }
+
+        TraverseState state = new TraverseState(req.includeInvisible, req.maxNodes);
+        try {
+            traverseNode(root, 0, state);
+        } finally {
+            recycleNode(root);
+        }
+
+        if (expectedPackage != null) {
+            packageMatched = expectedPackage.equals(state.rootPackage);
+        }
+        boolean settled = packageMatched && !timedOut && this.eventListenerRegistered && timeoutMs > 0L;
+
+        Integer rotation = queryDisplayRotation();
+        StringBuilder sb = new StringBuilder(state.nodesJson.length() + 256);
+        sb.append("{\"ok\":true,\"op\":\"wait_settle\"");
+        appendOptionalId(sb, req.id);
+        sb.append(",\"package\":");
+        appendJsonString(sb, state.rootPackage);
+        sb.append(",\"activity\":\"\"");
+        sb.append(",\"rotation\":").append(rotation != null ? rotation.toString() : "null");
+        sb.append(",\"totalNodes\":").append(state.totalNodes);
+        sb.append(",\"truncated\":").append(state.truncated);
+        sb.append(",\"settled\":").append(settled);
+        sb.append(",\"timedOut\":").append(timedOut);
+        sb.append(",\"eventsEnabled\":").append(this.eventListenerRegistered);
         sb.append(",\"elapsedMs\":").append(elapsedMs(startNs));
         sb.append(",\"nodes\":[").append(state.nodesJson).append("]}");
         return sb.toString();
@@ -769,6 +1015,17 @@ public final class UiDaemon {
                     } else {
                         req.maxNodes = (int) rawMax;
                     }
+                } else if ("timeoutMs".equals(key)) {
+                    req.rawTimeoutMs = readLong();
+                } else if ("quietMs".equals(key)) {
+                    req.rawQuietMs = readLong();
+                } else if ("expectedPackage".equals(key)) {
+                    if (pos < input.length() && input.startsWith("null", pos)) {
+                        pos += 4;
+                        req.expectedPackage = null;
+                    } else {
+                        req.expectedPackage = readString();
+                    }
                 } else {
                     skipValue();
                 }
@@ -846,6 +1103,8 @@ public final class UiDaemon {
                         writeLine(writer, daemon.handleWindow(req, startNs));
                     } else if ("tree".equals(req.op)) {
                         writeLine(writer, daemon.handleTree(req, startNs));
+                    } else if ("wait_settle".equals(req.op)) {
+                        writeLine(writer, daemon.handleWaitSettle(req, startNs));
                     } else if ("quit".equals(req.op)) {
                         writeLine(writer, daemon.handleQuit(req, startNs));
                         break;
