@@ -7,18 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Real-Time UI Daemon (Phase 2):** minimal resident Android DEX helper (`android-helper/src/dev/palmo/UiDaemon.java`, built via `android-helper/build-dex.ps1`) launched through `app_process` with `UiAutomation` (`FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES`, runtime `clearCache()`, on-device password redaction, clean EOF shutdown) and persistent Node.js client (`src/core/ui/ui-daemon.ts`) with SHA-256 verification, 30 s idle timeout, and transparent fallback to `uiautomator dump` while preserving `strict` pre/post-flight guards.
+- **Persistent H.264 Decoder (opt-in, `open` mode):** streaming `ffmpeg` decoder (`src/core/ui/video-decoder.ts`, enabled via `PALMO_PERSISTENT_DECODER=on`) with PNG chunk framing, rotation rebuilds, and budgeted fallback to one-shot decoding (`strict` mode remains one-shot only).
+- **Adaptive UI Settle (`settleTimeoutMs`):** optional polling parameter (`0..10000 ms`) in `ui_act` that waits until consecutive snapshots share `stateHash` without context drift, preserving the last valid snapshot on transient errors while still propagating `POLICY_BLOCKED`.
+- Documented Phase 1 and Phase 2 real-time architecture and Windows CLI latency diagnosis in `docs/realtime-architecture.md`.
+
 ### Security
 - Storage `strict` protection, quarantine isolation, and overlap checks now compare Unicode-folded paths, so spellings with invisible or casefold-equivalent characters (e.g. `DCI\u200bM`) can no longer reach `DCIM`, `Android/data`, or `.palmo-trash`.
 - `palmo act` no longer echoes fragments of a malformed `--actions` payload in JSON error messages.
+- `UiDaemon` redacts both `text` and `contentDesc` on password fields on-device and in the TypeScript parser.
 - Release workflow installs dependencies without a shared cache or lifecycle scripts, and all GitHub Actions are pinned to commit SHAs.
 
 ### Fixed
+- `ui_act` with an explicit `expectedStateHash` always bypasses `UiSnapshotCache` to prevent stale content matches within the same window.
+- `TangoAdbTransport.listDevices()` enforces a local timeout via `AbortController` and closes hung sockets cleanly instead of hanging indefinitely.
+- `captureUiSnapshot` surfaces temp XML cleanup (`rm -f`) failures via `cleanupWarning` without leaking XML content or masking `POLICY_BLOCKED`.
 - `palmo apply` keeps the undo entry when a step exits non-zero after being killed or after confirming the change on `stdout`.
 - `palmo act` with `--driver auto` sends keys unknown to `scrcpy` through ADB instead of failing and closing the warm session.
-- `runStdioMcpServer` forwards injected `historyStore` and `snapshotCache` dependencies.
+- `runStdioMcpServer` forwards injected `historyStore`, `snapshotCache`, and `uiDaemonManager` dependencies.
 - Failure to create the history directory is reported as `HISTORY_IO_ERROR` instead of a generic internal error.
 
 ### Changed
+- Control-only `scrcpy` sessions cache display dimensions/rotation for 5 s (`<=1` `dumpsys window displays` per stable gesture batch) with immediate invalidation on out-of-bounds coordinates, batch start, and after `wait`.
+- `device_diag` executes its 5 ADB shell queries concurrently via `Promise.allSettled`.
+- Open-mode `scrcpy` screenshots cache unchanged idle PNGs by frame version and raise the GOP reset threshold to 60 without affecting `strict` guarantees.
 - CI no longer cancels verification of commits pushed to `main` and stops hung jobs after 10 minutes.
 
 ## [0.1.3] - 2026-12-22
