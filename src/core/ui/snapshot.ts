@@ -929,14 +929,15 @@ export async function captureUiSnapshotWithContextInQueue(
     if (daemonMode !== "off") {
       let daemonTree: Awaited<ReturnType<UiDaemonManager["captureTree"]>> | undefined;
       try {
+        // Do NOT pass the user's useful-element maxNodes limit as the daemon's
+        // raw node traversal cap; the daemon uses its internal safety ceiling
+        // and TypeScript applies maxNodes after filtering useful elements.
         const daemonOpts: {
           includeInvisible: boolean;
-          maxNodes: number;
           timeoutMs?: number;
           env?: NodeJS.ProcessEnv;
         } = {
           includeInvisible: false,
-          maxNodes,
         };
         if (options.timeoutMs !== undefined) {
           daemonOpts.timeoutMs = options.timeoutMs;

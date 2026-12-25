@@ -9,11 +9,43 @@ import { ScrcpyVideoCodecId } from "@yume-chan/scrcpy";
 import { PalmoError } from "../types.js";
 
 const PNG_MAGIC = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+export const PERSISTENT_DECODER_MAX_ATTEMPT_MS = 1_500;
 const DEFAULT_FRAME_TIMEOUT_MS = 5_000;
 const DEFAULT_FORCE_KILL_GRACE_MS = 250;
 const DEFAULT_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MAX_STDERR_BYTES = 16 * 1024;
 const DEFAULT_MAX_PENDING_FRAMES = 8;
+
+/**
+ * Resolve whether the persistent `ffmpeg` H.264 pipe decoder is enabled.
+ * Defaults to `false` (opt-in only via `PALMO_PERSISTENT_DECODER=on` or
+ * explicit option) because raw H.264 pipes in real `ffmpeg` can buffer
+ * packets before emitting PNG frames.
+ */
+export function resolvePersistentDecoderEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+  explicit?: boolean,
+): boolean {
+  if (explicit !== undefined) {
+    return explicit;
+  }
+  const raw = env.PALMO_PERSISTENT_DECODER;
+  if (raw === undefined || raw.trim().length === 0) {
+    return false;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "on" || normalized === "true" || normalized === "1") {
+    return true;
+  }
+  if (normalized === "off" || normalized === "false" || normalized === "0") {
+    return false;
+  }
+  throw new PalmoError({
+    code: "INVALID_ARGUMENTS",
+    message: `Invalid PALMO_PERSISTENT_DECODER value "${raw}". Expected "on" or "off".`,
+    retryable: false,
+  });
+}
 
 export type SpawnLike = (
   command: string,
@@ -33,6 +65,8 @@ export interface PersistentH264DecoderOptions {
 }
 
 interface FrameWaiter {
+  remainingFrames: number;
+  latestFrame: Uint8Array | null;
   readonly resolve: (png: Uint8Array) => void;
   readonly reject: (error: PalmoError) => void;
   readonly timer: ReturnType<typeof setTimeout>;
@@ -386,12 +420,18 @@ export class PersistentH264Decoder {
   }
 
   /**
-   * Decode one or more H.264 packets (SPS/PPS config + IDR/P-frame bytes) and
-   * return the latest PNG frame emitted for this write.
+   * Decode one or more H.264 video packets (plus optional SPS/PPS `config`)
+   * and resolve with the **last** PNG frame emitted for the batch so callers
+   * never receive stale intermediate frames or leak buffered PNGs into later
+   * calls.
    */
   decode(
     input: Uint8Array | readonly Uint8Array[],
-    options: { readonly timeoutMs?: number; readonly config?: Uint8Array | null } = {},
+    options: {
+      readonly timeoutMs?: number;
+      readonly config?: Uint8Array | null;
+      readonly expectedFrames?: number;
+    } = {},
   ): Promise<Uint8Array> {
     if (this.#closed || this.#failed) {
       return Promise.reject(
@@ -430,16 +470,33 @@ export class PersistentH264Decoder {
     if (hasConfig) {
       parts.push(options.config!);
     }
+    let videoPacketCount = 0;
     if (input instanceof Uint8Array) {
       if (input.byteLength > 0) {
         parts.push(input);
+        videoPacketCount = 1;
       }
     } else {
       for (const packet of input) {
         if (packet.byteLength > 0) {
           parts.push(packet);
+          videoPacketCount += 1;
         }
       }
+    }
+
+    const expectedFrames =
+      options.expectedFrames !== undefined
+        ? options.expectedFrames
+        : Math.max(1, videoPacketCount);
+    if (!Number.isInteger(expectedFrames) || expectedFrames < 1) {
+      return Promise.reject(
+        new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: `Invalid persistent decoder expectedFrames: ${String(expectedFrames)}.`,
+          retryable: false,
+        }),
+      );
     }
 
     if (parts.length === 0) {
@@ -506,6 +563,8 @@ export class PersistentH264Decoder {
       timer.unref();
 
       const waiter: FrameWaiter = {
+        remainingFrames: expectedFrames,
+        latestFrame: null,
         resolve: (png) => {
           clearTimeout(timer);
           resolvePng(png);
@@ -661,9 +720,15 @@ export class PersistentH264Decoder {
       }
 
       for (const frame of frames) {
-        const waiter = this.#waiters.shift();
-        if (waiter !== undefined) {
-          waiter.resolve(frame);
+        const waiter = this.#waiters[0];
+        if (waiter === undefined) {
+          break;
+        }
+        waiter.latestFrame = frame;
+        waiter.remainingFrames -= 1;
+        if (waiter.remainingFrames <= 0) {
+          this.#waiters.shift();
+          waiter.resolve(waiter.latestFrame);
         }
       }
     });

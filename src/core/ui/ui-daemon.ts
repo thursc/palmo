@@ -27,6 +27,7 @@ export const UI_DAEMON_REMOTE_PATH = "/data/local/tmp/palmo-ui-daemon.dex";
 export const UI_DAEMON_MAIN_CLASS = "dev.palmo.UiDaemon";
 export const DEFAULT_UI_DAEMON_TIMEOUT_MS = 3_000;
 export const DEFAULT_UI_DAEMON_PUSH_TIMEOUT_MS = 10_000;
+export const DEFAULT_UI_DAEMON_IDLE_TIMEOUT_MS = 30_000;
 export const MAX_UI_DAEMON_DEX_BYTES = 4 * 1024 * 1024;
 export const MAX_UI_DAEMON_LINE_BYTES = 4 * 1024 * 1024;
 export const UI_DAEMON_MODES = ["auto", "on", "off"] as const;
@@ -89,6 +90,7 @@ export interface UiDaemonTreeResponse {
   readonly activity: string;
   readonly rotation: number | null;
   readonly totalNodes: number;
+  readonly truncated?: boolean;
   readonly elapsedMs: number;
   readonly nodes: readonly UiDaemonNode[];
 }
@@ -144,6 +146,7 @@ export interface UiDaemonManagerOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly defaultTimeoutMs?: number;
   readonly pushTimeoutMs?: number;
+  readonly idleTimeoutMs?: number;
   readonly sessionFactory?: UiDaemonSessionFactory;
   readonly pushDex?: (
     transport: AdbTransport,
@@ -466,7 +469,7 @@ export function convertDaemonTreeToUiSnapshot(
   }
 
   const elements: UiElement[] = [];
-  let truncated = false;
+  let truncated = tree.truncated === true;
 
   for (const node of tree.nodes) {
     if (!Array.isArray(node.bounds) || node.bounds.length !== 4) {
@@ -490,10 +493,14 @@ export function convertDaemonTreeToUiSnapshot(
 
     const rawClass = typeof node.class === "string" ? node.class : "";
     const isPassword = node.password === true;
-    // Defense-in-depth: never expose text from password fields even if a daemon
-    // build accidentally populated it.
+    // Defense-in-depth: never expose text or contentDesc from password fields
+    // even if a daemon build accidentally populated them.
     const text = isPassword ? "" : typeof node.text === "string" ? node.text : "";
-    const contentDesc = typeof node.contentDesc === "string" ? node.contentDesc : "";
+    const contentDesc = isPassword
+      ? ""
+      : typeof node.contentDesc === "string"
+        ? node.contentDesc
+        : "";
     const resourceId = typeof node.resourceId === "string" ? node.resourceId : "";
     const clickable = node.clickable === true;
     const longClickable = node.longClickable === true;
@@ -621,7 +628,7 @@ function parseDaemonNode(raw: unknown): UiDaemonNode {
   } = {
     class: typeof raw.class === "string" ? raw.class : "",
     text: password ? "" : typeof raw.text === "string" ? raw.text : "",
-    contentDesc: typeof raw.contentDesc === "string" ? raw.contentDesc : "",
+    contentDesc: password ? "" : typeof raw.contentDesc === "string" ? raw.contentDesc : "",
     resourceId: typeof raw.resourceId === "string" ? raw.resourceId : "",
     bounds: [rawBounds[0], rawBounds[1], rawBounds[2], rawBounds[3]],
     clickable: raw.clickable === true,
@@ -918,6 +925,7 @@ export class UiDaemonSession {
       activity: string;
       rotation: number | null;
       totalNodes: number;
+      truncated?: boolean;
       elapsedMs: number;
       nodes: readonly UiDaemonNode[];
     } = {
@@ -936,6 +944,7 @@ export class UiDaemonSession {
       elapsedMs: typeof raw.elapsedMs === "number" ? raw.elapsedMs : 0,
       nodes,
     };
+    if (typeof raw.truncated === "boolean") resp.truncated = raw.truncated;
     if (typeof raw.id === "number") resp.id = raw.id;
     return resp;
   }
@@ -1283,12 +1292,14 @@ export class UiDaemonManager {
   readonly #env?: NodeJS.ProcessEnv;
   readonly #defaultTimeoutMs: number;
   readonly #pushTimeoutMs: number;
+  readonly #idleTimeoutMs: number;
   readonly #sessionFactory: UiDaemonSessionFactory;
   readonly #pushDex: NonNullable<UiDaemonManagerOptions["pushDex"]>;
 
   readonly #sessions = new Map<string, UiDaemonSession>();
   readonly #pendingBySerial = new Map<string, Promise<UiDaemonSession>>();
   readonly #pushedShaBySerial = new Map<string, string>();
+  readonly #idleTimers = new Map<string, ReturnType<typeof setTimeout>>();
   #closed = false;
 
   constructor(options: UiDaemonManagerOptions = {}) {
@@ -1309,6 +1320,15 @@ export class UiDaemonManager {
     }
     this.#defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_UI_DAEMON_TIMEOUT_MS;
     this.#pushTimeoutMs = options.pushTimeoutMs ?? DEFAULT_UI_DAEMON_PUSH_TIMEOUT_MS;
+    const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_UI_DAEMON_IDLE_TIMEOUT_MS;
+    if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 0) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: `Invalid UI daemon idleTimeoutMs: ${String(idleTimeoutMs)}.`,
+        retryable: false,
+      });
+    }
+    this.#idleTimeoutMs = idleTimeoutMs;
     this.#sessionFactory = options.sessionFactory ?? defaultCreateDaemonSession;
     this.#pushDex = options.pushDex ?? defaultPushDex;
   }
@@ -1372,6 +1392,7 @@ export class UiDaemonManager {
 
       const existing = this.#sessions.get(serial);
       if (existing !== undefined && existing.isOpen) {
+        this.#resetIdleTimer(serial, existing);
         return existing;
       }
 
@@ -1415,17 +1436,26 @@ export class UiDaemonManager {
           this.#pushedShaBySerial.set(serial, verified.sha256);
         }
 
-        const session = await this.#sessionFactory({
-          transport,
-          serial,
-          remotePath: UI_DAEMON_REMOTE_PATH,
-          command: buildUiDaemonCommand(UI_DAEMON_REMOTE_PATH),
-          timeoutMs,
-        });
+        let session: UiDaemonSession;
+        try {
+          session = await this.#sessionFactory({
+            transport,
+            serial,
+            remotePath: UI_DAEMON_REMOTE_PATH,
+            command: buildUiDaemonCommand(UI_DAEMON_REMOTE_PATH),
+            timeoutMs,
+          });
+        } catch (error) {
+          // If spawn fails (e.g. remote DEX was removed), force a re-push next time.
+          this.#pushedShaBySerial.delete(serial);
+          throw error;
+        }
 
         try {
           await session.ping(timeoutMs);
         } catch (error) {
+          // If handshake fails (e.g. remote DEX deleted or corrupted), force re-push.
+          this.#pushedShaBySerial.delete(serial);
           await session.close().catch(() => undefined);
           throw error;
         }
@@ -1440,6 +1470,7 @@ export class UiDaemonManager {
         }
 
         this.#sessions.set(serial, session);
+        this.#resetIdleTimer(serial, session);
         return session;
       })();
 
@@ -1484,7 +1515,11 @@ export class UiDaemonManager {
       if (options.timeoutMs !== undefined) {
         treeOpts.timeoutMs = options.timeoutMs;
       }
-      return await session.tree(treeOpts);
+      const result = await session.tree(treeOpts);
+      if (this.#sessions.get(serial) === session && session.isOpen) {
+        this.#resetIdleTimer(serial, session);
+      }
+      return result;
     } catch (error) {
       await this.invalidateSession(serial, session);
       throw error;
@@ -1497,6 +1532,7 @@ export class UiDaemonManager {
   ): Promise<void> {
     const current = this.#sessions.get(serial);
     if (current === undefined) {
+      this.#clearIdleTimer(serial);
       if (expectedSession !== undefined) {
         await expectedSession.close().catch(() => undefined);
       }
@@ -1506,12 +1542,17 @@ export class UiDaemonManager {
       await expectedSession.close().catch(() => undefined);
       return;
     }
+    this.#clearIdleTimer(serial);
     this.#sessions.delete(serial);
     await current.close().catch(() => undefined);
   }
 
   async closeAll(): Promise<void> {
     this.#closed = true;
+    for (const timer of this.#idleTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.#idleTimers.clear();
 
     const pending = [...this.#pendingBySerial.values()];
     const active = [...this.#sessions.values()];
@@ -1538,6 +1579,29 @@ export class UiDaemonManager {
     if (remaining.length > 0) {
       await Promise.allSettled(remaining.map((session) => session.close()));
     }
+  }
+
+  #clearIdleTimer(serial: string): void {
+    const timer = this.#idleTimers.get(serial);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.#idleTimers.delete(serial);
+    }
+  }
+
+  #resetIdleTimer(serial: string, session: UiDaemonSession): void {
+    this.#clearIdleTimer(serial);
+    if (this.#idleTimeoutMs <= 0 || this.#closed) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.#idleTimers.delete(serial);
+      if (this.#sessions.get(serial) === session) {
+        void this.invalidateSession(serial, session);
+      }
+    }, this.#idleTimeoutMs);
+    timer.unref();
+    this.#idleTimers.set(serial, timer);
   }
 
   async #resolveDexPath(envOverride?: NodeJS.ProcessEnv): Promise<string | null> {

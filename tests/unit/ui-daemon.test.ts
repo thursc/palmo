@@ -329,7 +329,7 @@ describe("convertDaemonTreeToUiSnapshot", () => {
         {
           class: "android.widget.EditText",
           text: "SuperSecret123!",
-          contentDesc: "Password",
+          contentDesc: "PasswordHintSecret456",
           resourceId: "com.example.notes:id/pwd",
           bounds: [10, 20, 400, 90],
           clickable: true,
@@ -345,10 +345,110 @@ describe("convertDaemonTreeToUiSnapshot", () => {
 
     const redactedSnap = convertDaemonTreeToUiSnapshot("MOCK-001", withPassword);
     expect(redactedSnap.elements[0]?.text).toBe("");
+    expect(redactedSnap.elements[0]?.contentDesc).toBe("");
     expect(JSON.stringify(redactedSnap)).not.toContain("SuperSecret123!");
+    expect(JSON.stringify(redactedSnap)).not.toContain("PasswordHintSecret456");
     expect(JSON.stringify(formatCompactUiSnapshot(redactedSnap))).not.toContain(
       "SuperSecret123!",
     );
+    expect(JSON.stringify(formatCompactUiSnapshot(redactedSnap))).not.toContain(
+      "PasswordHintSecret456",
+    );
+  });
+
+  it("does not drop useful elements from 250 raw nodes / 100 useful nodes and propagates daemon truncated flag (B-5)", async () => {
+    const rawNodes = Array.from({ length: 250 }, (_, i) => {
+      const isUseful = i >= 150;
+      return {
+        class: isUseful ? "android.widget.Button" : "android.widget.FrameLayout",
+        text: isUseful ? `Btn ${i}` : "",
+        contentDesc: "",
+        resourceId: "",
+        bounds: [0, i * 4, 100, i * 4 + 4] as readonly [number, number, number, number],
+        clickable: isUseful,
+        scrollable: false,
+        focused: false,
+        enabled: true,
+        password: false,
+        checkable: false,
+        checked: false,
+      };
+    });
+
+    const dir = createTempDir();
+    writeFakeDex(dir, "dex-b5", true);
+    const { transport } = makeMockTransport();
+    const sentRequests: Record<string, unknown>[] = [];
+    const manager = new UiDaemonManager({
+      dataDir: dir,
+      pushDex: async () => undefined,
+      sessionFactory: async () => {
+        const fake = createFakeDaemonProcess((req, emit) => {
+          sentRequests.push(req);
+          if (req.op === "ping") {
+            emit(`{"ok":true,"op":"ping","id":${String(req.id)},"elapsedMs":1}\n`);
+          } else if (req.op === "tree") {
+            emit(
+              JSON.stringify({
+                ok: true,
+                op: "tree",
+                id: req.id,
+                package: "com.example.notes",
+                activity: "",
+                rotation: 0,
+                totalNodes: 250,
+                truncated: false,
+                elapsedMs: 12,
+                nodes: rawNodes,
+              }) + "\n",
+            );
+          }
+        });
+        return new UiDaemonSession({ serial: "MOCK-001", process: fake.proc });
+      },
+    });
+
+    const snap = await captureUiSnapshot(transport, "MOCK-001", {
+      maxNodes: 200,
+      uiDaemonManager: manager,
+    });
+    const treeReq = sentRequests.find((req) => req.op === "tree");
+    expect(treeReq?.maxNodes).toBeUndefined();
+    expect(snap.totalNodes).toBe(250);
+    expect(snap.elementCount).toBe(100);
+    expect(snap.truncated).toBe(false);
+
+    // Daemon hitting its internal cap must propagate truncated: true even when useful < maxNodes.
+    const daemonTruncated = convertDaemonTreeToUiSnapshot("MOCK-001", {
+      ok: true,
+      op: "tree",
+      package: "com.example.notes",
+      activity: "",
+      rotation: 0,
+      totalNodes: 4096,
+      truncated: true,
+      elapsedMs: 25,
+      nodes: rawNodes.slice(240),
+    }, { maxNodes: 200 });
+    expect(daemonTruncated.elementCount).toBe(10);
+    expect(daemonTruncated.truncated).toBe(true);
+
+    // TypeScript post-filter cap must also set truncated: true.
+    const tsTruncated = convertDaemonTreeToUiSnapshot("MOCK-001", {
+      ok: true,
+      op: "tree",
+      package: "com.example.notes",
+      activity: "",
+      rotation: 0,
+      totalNodes: 250,
+      truncated: false,
+      elapsedMs: 12,
+      nodes: rawNodes,
+    }, { maxNodes: 50 });
+    expect(tsTruncated.elementCount).toBe(50);
+    expect(tsTruncated.truncated).toBe(true);
+
+    await manager.closeAll();
   });
 });
 
@@ -636,6 +736,97 @@ describe("UiDaemonManager warm reuse, fallback, and strict privacy guard", () =>
       }),
     ).rejects.toMatchObject({ code: "POLICY_BLOCKED" });
     expect(treeCalls).toBe(1);
+
+    await manager.closeAll();
+  });
+
+  it("redacts password contentDesc during NDJSON parsing", async () => {
+    const fake = createFakeDaemonProcess((req, emit) => {
+      if (req.op === "tree") {
+        emit(
+          JSON.stringify({
+            ok: true,
+            op: "tree",
+            id: req.id,
+            package: "com.example.notes",
+            activity: "",
+            rotation: 0,
+            totalNodes: 1,
+            truncated: false,
+            elapsedMs: 3,
+            nodes: [
+              {
+                class: "android.widget.EditText",
+                text: "secret-val",
+                contentDesc: "secret-desc",
+                resourceId: "com.example.notes:id/pin",
+                bounds: [10, 10, 100, 50],
+                clickable: true,
+                scrollable: false,
+                focused: true,
+                enabled: true,
+                password: true,
+                checkable: false,
+                checked: false,
+              },
+            ],
+          }) + "\n",
+        );
+      }
+    });
+    const session = new UiDaemonSession({ serial: "MOCK-001", process: fake.proc });
+    const tree = await session.tree();
+    expect(tree.nodes[0]?.text).toBe("");
+    expect(tree.nodes[0]?.contentDesc).toBe("");
+    await session.close();
+  });
+
+  it("invalidates cached DEX SHA on spawn/handshake failure and closes idle sessions automatically", async () => {
+    const dir = createTempDir();
+    writeFakeDex(dir, "dex-retry", true);
+    const { transport } = makeMockTransport();
+
+    const pushDex = vi.fn(async () => undefined);
+    let attempt = 0;
+    const manager = new UiDaemonManager({
+      dataDir: dir,
+      idleTimeoutMs: 40,
+      pushDex,
+      sessionFactory: async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          // Simulate missing/deleted remote DEX failing handshake.
+          const bad = createFakeDaemonProcess((req, emit) => {
+            if (req.op === "ping") {
+              emit(`{"ok":false,"id":${String(req.id)},"code":"DAEMON_ERROR","error":"missing dex","elapsedMs":0}\n`);
+            }
+          });
+          return new UiDaemonSession({ serial: "MOCK-001", process: bad.proc });
+        }
+        const ok = createFakeDaemonProcess((req, emit) => {
+          if (req.op === "ping") {
+            emit(`{"ok":true,"op":"ping","id":${String(req.id)},"elapsedMs":1}\n`);
+          }
+        });
+        return new UiDaemonSession({ serial: "MOCK-001", process: ok.proc });
+      },
+    });
+
+    await expect(manager.getSession(transport, "MOCK-001")).rejects.toMatchObject({
+      code: "DAEMON_ERROR",
+    });
+    expect(pushDex).toHaveBeenCalledTimes(1);
+
+    // Because SHA cache was invalidated on handshake failure, retry pushes again.
+    const session = await manager.getSession(transport, "MOCK-001");
+    expect(pushDex).toHaveBeenCalledTimes(2);
+    expect(session.isOpen).toBe(true);
+    expect(manager.hasActiveSession("MOCK-001")).toBe(true);
+
+    // After idleTimeoutMs of inactivity, session is closed automatically.
+    await new Promise((r) => setTimeout(r, 80));
+    expect(manager.hasActiveSession("MOCK-001")).toBe(false);
+    expect(session.isOpen).toBe(false);
 
     await manager.closeAll();
   });

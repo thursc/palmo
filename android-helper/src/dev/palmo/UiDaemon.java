@@ -327,11 +327,13 @@ public final class UiDaemon {
         Long id;
         boolean includeInvisible;
         int maxNodes = DEFAULT_MAX_TRAVERSE_NODES;
+        Long rawMaxNodes;
     }
 
     private static final class TraverseState {
         int totalNodes;
         int emittedNodes;
+        boolean truncated;
         final int maxNodes;
         final boolean includeInvisible;
         final StringBuilder nodesJson = new StringBuilder(4096);
@@ -344,7 +346,11 @@ public final class UiDaemon {
     }
 
     private void traverseNode(AccessibilityNodeInfo node, int depth, TraverseState state) {
-        if (node == null || depth > DEFAULT_MAX_DEPTH || state.totalNodes >= DEFAULT_MAX_TRAVERSE_NODES) {
+        if (node == null) {
+            return;
+        }
+        if (depth > DEFAULT_MAX_DEPTH || state.totalNodes >= DEFAULT_MAX_TRAVERSE_NODES) {
+            state.truncated = true;
             return;
         }
 
@@ -371,7 +377,7 @@ public final class UiDaemon {
             boolean isPassword = node.isPassword();
             CharSequence clsCs = node.getClassName();
             CharSequence textCs = isPassword ? "" : node.getText();
-            CharSequence descCs = node.getContentDescription();
+            CharSequence descCs = isPassword ? "" : node.getContentDescription();
             String resId = node.getViewIdResourceName();
 
             state.nodesJson.append("{\"class\":");
@@ -402,11 +408,14 @@ public final class UiDaemon {
             state.nodesJson.append(",\"visible\":").append(visible);
             state.nodesJson.append('}');
             state.emittedNodes += 1;
+        } else {
+            state.truncated = true;
         }
 
         int childCount = node.getChildCount();
         for (int i = 0; i < childCount; i += 1) {
             if (state.totalNodes >= DEFAULT_MAX_TRAVERSE_NODES) {
+                state.truncated = true;
                 break;
             }
             AccessibilityNodeInfo child = node.getChild(i);
@@ -479,6 +488,7 @@ public final class UiDaemon {
         sb.append(",\"activity\":\"\"");
         sb.append(",\"rotation\":").append(rotation != null ? rotation.toString() : "null");
         sb.append(",\"totalNodes\":").append(state.totalNodes);
+        sb.append(",\"truncated\":").append(state.truncated);
         sb.append(",\"elapsedMs\":").append(elapsedMs(startNs));
         sb.append(",\"nodes\":[").append(state.nodesJson).append("]}");
         return sb.toString();
@@ -562,6 +572,7 @@ public final class UiDaemon {
     private static final class JsonParser {
         private final String input;
         private int pos;
+        Long parsedId;
 
         JsonParser(String input) {
             this.input = input;
@@ -742,14 +753,19 @@ public final class UiDaemon {
                     req.op = readString();
                 } else if ("id".equals(key)) {
                     req.id = readLong();
+                    this.parsedId = req.id;
                 } else if ("includeInvisible".equals(key)) {
                     req.includeInvisible = readBoolean();
                 } else if ("maxNodes".equals(key)) {
-                    long rawMax = readLong();
-                    if (rawMax < 1 || rawMax > DEFAULT_MAX_TRAVERSE_NODES) {
-                        throw new IllegalArgumentException("maxNodes out of range.");
+                    req.rawMaxNodes = readLong();
+                    long rawMax = req.rawMaxNodes.longValue();
+                    if (rawMax > DEFAULT_MAX_TRAVERSE_NODES) {
+                        req.maxNodes = DEFAULT_MAX_TRAVERSE_NODES;
+                    } else if (rawMax < 1) {
+                        req.maxNodes = 0;
+                    } else {
+                        req.maxNodes = (int) rawMax;
                     }
-                    req.maxNodes = (int) rawMax;
                 } else {
                     skipValue();
                 }
@@ -803,15 +819,20 @@ public final class UiDaemon {
                 }
                 long startNs = System.nanoTime();
                 Request req;
+                JsonParser parser = new JsonParser(line);
                 try {
-                    req = new JsonParser(line).parseRequest();
+                    req = parser.parseRequest();
                 } catch (IllegalArgumentException parseErr) {
-                    writeLine(writer, buildErrorResponse(null, "INVALID_REQUEST", parseErr.getMessage(), startNs));
+                    writeLine(writer, buildErrorResponse(parser.parsedId, "INVALID_REQUEST", parseErr.getMessage(), startNs));
                     continue;
                 }
 
                 if (req.op == null || req.op.isEmpty()) {
                     writeLine(writer, buildErrorResponse(req.id, "INVALID_REQUEST", "Missing required field 'op'.", startNs));
+                    continue;
+                }
+                if (req.rawMaxNodes != null && req.rawMaxNodes.longValue() < 1) {
+                    writeLine(writer, buildErrorResponse(req.id, "INVALID_REQUEST", "maxNodes must be >= 1.", startNs));
                     continue;
                 }
 

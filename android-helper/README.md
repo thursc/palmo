@@ -13,7 +13,8 @@ CLASSPATH=/data/local/tmp/palmo-ui-daemon.dex app_process / dev.palmo.UiDaemon
 - Connects `UiAutomation` with `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES` so TalkBack and autofill services keep running
 - Probes `clearCache()` at runtime (`UiAutomation.clearCache()`, falling back to `AccessibilityInteractionClient.clearCache()` or `none`) so API differences never crash with `NoSuchMethodException`
 - Exits cleanly on `{"op":"quit"}` or `stdin` EOF (no zombie process)
-- Redacts `text` to `""` on any node with `isPassword() == true`
+- Redacts both `text` and `contentDesc` to `""` on any node with `isPassword() == true`
+- Reports `truncated: true` whenever the internal traversal ceiling (`4096` nodes / depth `64`) is hit; clamps oversized `maxNodes` requests safely and always echoes `id` when present
 
 ## Protocol (NDJSON over stdin/stdout)
 

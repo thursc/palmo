@@ -54,7 +54,12 @@ import {
   resolveScrcpyServerCachePath,
 } from "../paths.js";
 import { PalmoError } from "../types.js";
-import { PersistentH264Decoder, type SpawnLike } from "./video-decoder.js";
+import {
+  PERSISTENT_DECODER_MAX_ATTEMPT_MS,
+  PersistentH264Decoder,
+  resolvePersistentDecoderEnabled,
+  type SpawnLike,
+} from "./video-decoder.js";
 
 export { SCRCPY_SERVER_FILENAME, SCRCPY_SERVER_VERSION };
 
@@ -345,7 +350,7 @@ export interface TangoScrcpySessionInit {
   readonly ffmpegPath?: string;
   readonly execFileImpl?: ExecFileLike;
   readonly spawnImpl?: SpawnLike;
-  readonly disablePersistentDecoder?: boolean;
+  readonly persistentDecoder?: boolean;
   readonly sleep?: (ms: number) => Promise<void>;
   readonly defaultFrameTimeoutMs?: number;
   readonly defaultControlTimeoutMs?: number;
@@ -365,7 +370,7 @@ export interface TangoScrcpyConnectOptions {
   readonly controlTimeoutMs?: number;
   readonly execFileImpl?: ExecFileLike;
   readonly spawnImpl?: SpawnLike;
-  readonly disablePersistentDecoder?: boolean;
+  readonly persistentDecoder?: boolean;
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
@@ -379,7 +384,7 @@ export interface ScrcpySessionFactoryOptions {
   readonly timeoutMs?: number;
   readonly execFileImpl?: ExecFileLike;
   readonly spawnImpl?: SpawnLike;
-  readonly disablePersistentDecoder?: boolean;
+  readonly persistentDecoder?: boolean;
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
@@ -417,7 +422,7 @@ export interface ScrcpySessionManagerOptions {
   readonly sessionFactory?: FastUiSessionFactory;
   readonly execFileImpl?: ExecFileLike;
   readonly spawnImpl?: SpawnLike;
-  readonly disablePersistentDecoder?: boolean;
+  readonly persistentDecoder?: boolean;
   readonly checkFfmpeg?: (ffmpegPath: string, timeoutMs: number) => Promise<boolean>;
   readonly sleep?: (ms: number) => Promise<void>;
 }
@@ -1766,7 +1771,7 @@ export class TangoScrcpySession implements FastUiSession {
   readonly #ffmpegPath: string;
   readonly #execFileImpl: ExecFileLike;
   readonly #spawnImpl?: SpawnLike;
-  readonly #disablePersistentDecoder: boolean;
+  readonly #persistentDecoderEnabled: boolean;
   readonly #sleep: (ms: number) => Promise<void>;
   readonly #defaultFrameTimeoutMs: number;
   readonly #defaultControlTimeoutMs: number;
@@ -1934,7 +1939,7 @@ export class TangoScrcpySession implements FastUiSession {
         ffmpegPath?: string;
         execFileImpl?: ExecFileLike;
         spawnImpl?: SpawnLike;
-        disablePersistentDecoder?: boolean;
+        persistentDecoder?: boolean;
         sleep?: (ms: number) => Promise<void>;
         defaultControlTimeoutMs?: number;
         retainIdleFrames?: boolean;
@@ -1962,8 +1967,8 @@ export class TangoScrcpySession implements FastUiSession {
       if (options.spawnImpl !== undefined) {
         init.spawnImpl = options.spawnImpl;
       }
-      if (options.disablePersistentDecoder !== undefined) {
-        init.disablePersistentDecoder = options.disablePersistentDecoder;
+      if (options.persistentDecoder !== undefined) {
+        init.persistentDecoder = options.persistentDecoder;
       }
       if (options.sleep !== undefined) {
         init.sleep = options.sleep;
@@ -2009,7 +2014,7 @@ export class TangoScrcpySession implements FastUiSession {
     if (init.spawnImpl !== undefined) {
       this.#spawnImpl = init.spawnImpl;
     }
-    this.#disablePersistentDecoder = init.disablePersistentDecoder === true;
+    this.#persistentDecoderEnabled = init.persistentDecoder === true;
     this.#sleep = init.sleep ?? defaultSleep;
     this.#defaultFrameTimeoutMs =
       init.defaultFrameTimeoutMs ?? DEFAULT_FFMPEG_TIMEOUT_MS;
@@ -2498,6 +2503,7 @@ export class TangoScrcpySession implements FastUiSession {
           if (value.type === "configuration") {
             this.#latestConfig = value.data.slice();
             this.#configVersion += 1;
+            this.#persistentDecoderSentGopCount = 0;
             this.#videoFrameVersion += 1;
             this.#notifyFrameWaiters();
             continue;
@@ -2736,19 +2742,27 @@ export class TangoScrcpySession implements FastUiSession {
     }
 
     let png: Uint8Array | undefined;
-    // Persistent H.264 decoder is strictly restricted to open mode (never strict).
+    // Persistent H.264 decoder is strictly opt-in and restricted to open mode (never strict).
     const canUsePersistent =
       !requireFresh &&
       this.#retainIdleFrames &&
       options?.beforeDecode === undefined &&
-      !this.#disablePersistentDecoder &&
+      this.#persistentDecoderEnabled &&
       !this.#persistentDecoderFailed &&
       this.#videoCodec === ScrcpyVideoCodecId.H264 &&
       (this.#spawnImpl !== undefined || this.#execFileImpl === defaultExecFile);
 
     if (canUsePersistent) {
       try {
-        if (this.#persistentDecoder === null || !this.#persistentDecoder.isAlive) {
+        const configChanged =
+          this.#persistentDecoder !== null &&
+          this.#persistentDecoderConfigVersion !== null &&
+          this.#persistentDecoderConfigVersion !== this.#configVersion;
+        if (
+          this.#persistentDecoder === null ||
+          !this.#persistentDecoder.isAlive ||
+          configChanged
+        ) {
           this.#closePersistentDecoder();
           const decoderOpts: {
             ffmpegPath: string;
@@ -2777,16 +2791,45 @@ export class TangoScrcpySession implements FastUiSession {
           : this.#latestGopPackets.slice(this.#persistentDecoderSentGopCount);
         const sentCount = this.#latestGopPackets.length;
         const sentConfigVersion = this.#configVersion;
-        const decodeOpts: { timeoutMs: number; config?: Uint8Array | null } = {
-          timeoutMs: Math.max(1, deadline - Date.now()),
+        const sentKeyframeSeq = this.#keyframeSeq;
+        const remainingBeforeDecode = Math.max(1, deadline - Date.now());
+        // Cap persistent attempt budget so the one-shot fallback always keeps
+        // meaningful time (never 1 ms left) if the open pipe stalls.
+        const persistentBudgetMs = Math.max(
+          1,
+          Math.min(
+            PERSISTENT_DECODER_MAX_ATTEMPT_MS,
+            Math.floor(remainingBeforeDecode * 0.4),
+          ),
+        );
+        const decodeOpts: {
+          timeoutMs: number;
+          config?: Uint8Array | null;
+          expectedFrames: number;
+        } = {
+          timeoutMs: persistentBudgetMs,
+          expectedFrames: Math.max(
+            1,
+            packetsToSend.filter((packet) => packet.byteLength > 0).length,
+          ),
         };
         if (needsConfigAndFullGop) {
           decodeOpts.config = this.#latestConfig;
         }
         png = await this.#persistentDecoder.decode(packetsToSend, decodeOpts);
-        if (this.#persistentDecoder !== null && this.#latestGopPackets.length >= sentCount) {
+        const configUnchanged = this.#configVersion === sentConfigVersion;
+        const keyframeUnchanged = this.#keyframeSeq === sentKeyframeSeq;
+        if (
+          this.#persistentDecoder !== null &&
+          configUnchanged &&
+          keyframeUnchanged &&
+          this.#latestGopPackets.length >= sentCount
+        ) {
           this.#persistentDecoderConfigVersion = sentConfigVersion;
           this.#persistentDecoderSentGopCount = sentCount;
+        } else if (!configUnchanged) {
+          // Resolution/SPS/PPS changed mid-decode; force a fresh decoder on next frame.
+          this.#closePersistentDecoder();
         }
       } catch (error) {
         this.#closePersistentDecoder();
@@ -2830,7 +2873,7 @@ export class ScrcpySessionManager {
   readonly #sessionFactory?: FastUiSessionFactory;
   readonly #execFileImpl?: ExecFileLike;
   readonly #spawnImpl?: SpawnLike;
-  readonly #disablePersistentDecoder?: boolean;
+  readonly #persistentDecoder?: boolean;
   readonly #checkFfmpegImpl?: (ffmpegPath: string, timeoutMs: number) => Promise<boolean>;
   readonly #sleep?: (ms: number) => Promise<void>;
 
@@ -2862,8 +2905,11 @@ export class ScrcpySessionManager {
     if (options.spawnImpl !== undefined) {
       this.#spawnImpl = options.spawnImpl;
     }
-    if (options.disablePersistentDecoder !== undefined) {
-      this.#disablePersistentDecoder = options.disablePersistentDecoder;
+    if (options.persistentDecoder !== undefined) {
+      this.#persistentDecoder = resolvePersistentDecoderEnabled(
+        undefined,
+        options.persistentDecoder,
+      );
     }
     if (options.checkFfmpeg !== undefined) {
       this.#checkFfmpegImpl = options.checkFfmpeg;
@@ -3146,6 +3192,11 @@ export class ScrcpySessionManager {
       }
     }
 
+    const persistentDecoder =
+      this.#persistentDecoder !== undefined
+        ? this.#persistentDecoder
+        : resolvePersistentDecoderEnabled(this.#env);
+
     if (this.#sessionFactory !== undefined) {
       const factoryOpts: {
         transport: AdbTransport;
@@ -3157,7 +3208,7 @@ export class ScrcpySessionManager {
         timeoutMs: number;
         execFileImpl?: ExecFileLike;
         spawnImpl?: SpawnLike;
-        disablePersistentDecoder?: boolean;
+        persistentDecoder: boolean;
         sleep?: (ms: number) => Promise<void>;
       } = {
         transport,
@@ -3167,15 +3218,13 @@ export class ScrcpySessionManager {
         video: options.requireVideo,
         retainIdleFrames: options.retainIdleFrames,
         timeoutMs,
+        persistentDecoder,
       };
       if (this.#execFileImpl !== undefined) {
         factoryOpts.execFileImpl = this.#execFileImpl;
       }
       if (this.#spawnImpl !== undefined) {
         factoryOpts.spawnImpl = this.#spawnImpl;
-      }
-      if (this.#disablePersistentDecoder !== undefined) {
-        factoryOpts.disablePersistentDecoder = this.#disablePersistentDecoder;
       }
       if (this.#sleep !== undefined) {
         factoryOpts.sleep = this.#sleep;
@@ -3193,7 +3242,7 @@ export class ScrcpySessionManager {
       timeoutMs: number;
       execFileImpl?: ExecFileLike;
       spawnImpl?: SpawnLike;
-      disablePersistentDecoder?: boolean;
+      persistentDecoder: boolean;
       sleep?: (ms: number) => Promise<void>;
     } = {
       transport,
@@ -3203,15 +3252,13 @@ export class ScrcpySessionManager {
       retainIdleFrames: options.retainIdleFrames,
       ffmpegPath,
       timeoutMs,
+      persistentDecoder,
     };
     if (this.#execFileImpl !== undefined) {
       connectOpts.execFileImpl = this.#execFileImpl;
     }
     if (this.#spawnImpl !== undefined) {
       connectOpts.spawnImpl = this.#spawnImpl;
-    }
-    if (this.#disablePersistentDecoder !== undefined) {
-      connectOpts.disablePersistentDecoder = this.#disablePersistentDecoder;
     }
     if (this.#sleep !== undefined) {
       connectOpts.sleep = this.#sleep;

@@ -20,6 +20,7 @@ import {
 import {
   PersistentH264Decoder,
   PngStreamFramer,
+  resolvePersistentDecoderEnabled,
   type SpawnLike,
 } from "../../src/core/ui/video-decoder.js";
 
@@ -176,6 +177,19 @@ describe("PngStreamFramer", () => {
   });
 });
 
+describe("resolvePersistentDecoderEnabled", () => {
+  it("defaults to false (opt-in only) and parses on/off values", () => {
+    expect(resolvePersistentDecoderEnabled({})).toBe(false);
+    expect(resolvePersistentDecoderEnabled({ PALMO_PERSISTENT_DECODER: "off" })).toBe(false);
+    expect(resolvePersistentDecoderEnabled({ PALMO_PERSISTENT_DECODER: "ON" })).toBe(true);
+    expect(resolvePersistentDecoderEnabled({ PALMO_PERSISTENT_DECODER: "1" })).toBe(true);
+    expect(resolvePersistentDecoderEnabled({ PALMO_PERSISTENT_DECODER: "on" }, false)).toBe(false);
+    expect(() => resolvePersistentDecoderEnabled({ PALMO_PERSISTENT_DECODER: "maybe" })).toThrow(
+      PalmoError,
+    );
+  });
+});
+
 describe("PersistentH264Decoder", () => {
   it("keeps one ffmpeg process alive across multiple frames and shuts down cleanly", async () => {
     const png1 = makePng(2, 2, 0x11);
@@ -253,9 +267,115 @@ describe("PersistentH264Decoder", () => {
     await new Promise((r) => setTimeout(r, 40));
     expect(stalling.killSpy).toHaveBeenCalledWith("SIGKILL");
   });
+
+  it("consumes all expectedFrames PNGs for a multi-packet write and resolves only with the last PNG", async () => {
+    const png1 = makePng(2, 2, 0x10);
+    const png2 = makePng(2, 2, 0x50);
+    const png3 = makePng(2, 2, 0x90);
+    const png4 = makePng(2, 2, 0xe0);
+    let call = 0;
+
+    const fake = createFakeSpawnedFfmpeg({
+      exitOnSigterm: true,
+      onWrite: (_chunk, emitStdout) => {
+        call += 1;
+        if (call === 1) {
+          // 3 packets produce 3 PNGs; only png3 must resolve and none may leak.
+          emitStdout(Buffer.concat([png1, png2, png3]));
+        } else {
+          emitStdout(png4);
+        }
+      },
+    });
+    const decoder = new PersistentH264Decoder({ spawnImpl: () => fake.child });
+
+    const first = await decoder.decode(
+      [new Uint8Array([1]), new Uint8Array([2]), new Uint8Array([3])],
+      { config: new Uint8Array([0, 0, 0, 1, 0x67]) },
+    );
+    expect(Buffer.from(first)).toEqual(Buffer.from(png3));
+
+    const second = await decoder.decode(new Uint8Array([4]));
+    expect(Buffer.from(second)).toEqual(Buffer.from(png4));
+    await decoder.close();
+  });
 });
 
 describe("TangoScrcpySession persistent decoder integration", () => {
+  it("defaults to one-shot ffmpeg in open mode when persistentDecoder is not opted in (B-1)", async () => {
+    const oneShotPng = makePng(2, 2, 0x33);
+    const spawnSpy = vi.fn<SpawnLike>(() => createFakeSpawnedFfmpeg().child);
+    const execFileSpy = vi.fn<ExecFileLike>((_file, _args, _opts, cb) => {
+      const dummy = createFakeSpawnedFfmpeg({ exitOnSigterm: true });
+      queueMicrotask(() => {
+        cb(null, Buffer.from(oneShotPng), Buffer.alloc(0));
+      });
+      return dummy.child;
+    });
+    const { videoStream, pushPacket } = createVideoStream();
+
+    const session = TangoScrcpySession.fromClient({
+      serial: "MOCK-001",
+      controller: createControlWriter(),
+      exited: new Promise<void>(() => undefined),
+      videoStream,
+      screenSize: { width: 1080, height: 2400 },
+      closeClient: async () => undefined,
+      retainIdleFrames: true,
+      spawnImpl: spawnSpy,
+      execFileImpl: execFileSpy,
+    });
+
+    pushPacket({ type: "configuration", data: new Uint8Array([0, 0, 0, 1, 0x67]) });
+    pushPacket({ type: "data", keyframe: true, data: new Uint8Array([1, 2, 3]) });
+
+    const out = await session.captureFramePng!();
+    expect(Buffer.from(out)).toEqual(Buffer.from(oneShotPng));
+    expect(spawnSpy).not.toHaveBeenCalled();
+    expect(execFileSpy).toHaveBeenCalledTimes(1);
+    await session.close();
+  });
+
+  it("caps persistent timeout so one-shot fallback receives substantial remaining budget (B-1)", async () => {
+    const fallbackPng = makePng(2, 2, 0x77);
+    const stalling = createFakeSpawnedFfmpeg({ exitOnSigterm: true });
+    const spawnSpy = vi.fn<SpawnLike>(() => stalling.child);
+    const execFileSpy = vi.fn<ExecFileLike>((_file, _args, _opts, cb) => {
+      const dummy = createFakeSpawnedFfmpeg({ exitOnSigterm: true });
+      queueMicrotask(() => {
+        cb(null, Buffer.from(fallbackPng), Buffer.alloc(0));
+      });
+      return dummy.child;
+    });
+    const { videoStream, pushPacket } = createVideoStream();
+
+    const session = TangoScrcpySession.fromClient({
+      serial: "MOCK-001",
+      controller: createControlWriter(),
+      exited: new Promise<void>(() => undefined),
+      videoStream,
+      screenSize: { width: 1080, height: 2400 },
+      closeClient: async () => undefined,
+      retainIdleFrames: true,
+      persistentDecoder: true,
+      spawnImpl: spawnSpy,
+      execFileImpl: execFileSpy,
+    });
+
+    pushPacket({ type: "configuration", data: new Uint8Array([0, 0, 0, 1, 0x67]) });
+    pushPacket({ type: "data", keyframe: true, data: new Uint8Array([1, 2, 3]) });
+
+    const start = Date.now();
+    const out = await session.captureFramePng!({ timeoutMs: 250 });
+    const elapsed = Date.now() - start;
+    expect(Buffer.from(out)).toEqual(Buffer.from(fallbackPng));
+    expect(spawnSpy).toHaveBeenCalledTimes(1);
+    expect(execFileSpy).toHaveBeenCalledTimes(1);
+    // Persistent sub-budget is 40% of 250ms = 100ms, leaving ~150ms for fallback.
+    expect(elapsed).toBeLessThan(230);
+    await session.close();
+  });
+
   it("reuses one persistent ffmpeg in open mode across changing frames and sends incremental packets", async () => {
     const png1 = makePng(2, 2, 0x20);
     const png2 = makePng(2, 2, 0x80);
@@ -278,6 +398,7 @@ describe("TangoScrcpySession persistent decoder integration", () => {
       screenSize: { width: 1080, height: 2400 },
       closeClient: async () => undefined,
       retainIdleFrames: true,
+      persistentDecoder: true,
       spawnImpl: spawnSpy,
       execFileImpl: execFileSpy,
     });
@@ -305,6 +426,117 @@ describe("TangoScrcpySession persistent decoder integration", () => {
     expect(fake.killSpy).toHaveBeenCalledWith("SIGTERM");
   });
 
+  it("recreates persistent ffmpeg decoder when SPS/PPS config changes (rotation, B-3)", async () => {
+    const pngPortrait = makePng(2, 4, 0x22);
+    const pngLandscape = makePng(4, 2, 0x88);
+    const spawned: ReturnType<typeof createFakeSpawnedFfmpeg>[] = [];
+    const spawnSpy = vi.fn<SpawnLike>(() => {
+      const idx = spawned.length;
+      const fake = createFakeSpawnedFfmpeg({
+        exitOnSigterm: true,
+        onWrite: (_chunk, emitStdout) => {
+          emitStdout(idx === 0 ? pngPortrait : pngLandscape);
+        },
+      });
+      spawned.push(fake);
+      return fake.child;
+    });
+    const { videoStream, pushPacket } = createVideoStream();
+
+    const session = TangoScrcpySession.fromClient({
+      serial: "MOCK-001",
+      controller: createControlWriter(),
+      exited: new Promise<void>(() => undefined),
+      videoStream,
+      screenSize: { width: 540, height: 1200 },
+      closeClient: async () => undefined,
+      retainIdleFrames: true,
+      persistentDecoder: true,
+      spawnImpl: spawnSpy,
+      execFileImpl: vi.fn<ExecFileLike>(),
+    });
+
+    pushPacket({ type: "configuration", data: new Uint8Array([0, 0, 0, 1, 0x67, 0x01]) });
+    pushPacket({ type: "data", keyframe: true, data: new Uint8Array([1, 1]) });
+    const out1 = await session.captureFramePng!();
+    expect(Buffer.from(out1)).toEqual(Buffer.from(pngPortrait));
+    expect(spawnSpy).toHaveBeenCalledTimes(1);
+
+    // Rotation emits a new SPS/PPS configuration packet.
+    pushPacket({ type: "configuration", data: new Uint8Array([0, 0, 0, 1, 0x67, 0x02]) });
+    pushPacket({ type: "data", keyframe: true, data: new Uint8Array([2, 2]) });
+    await new Promise<void>((r) => setImmediate(r));
+    const out2 = await session.captureFramePng!();
+    expect(Buffer.from(out2)).toEqual(Buffer.from(pngLandscape));
+    expect(spawnSpy).toHaveBeenCalledTimes(2);
+    expect(spawned[0]?.killSpy).toHaveBeenCalledWith("SIGTERM");
+    expect(spawned[1]?.writes[0]?.subarray(0, 6)).toEqual(
+      Buffer.from([0, 0, 0, 1, 0x67, 0x02]),
+    );
+    await session.close();
+  });
+
+  it("does not skip a new IDR keyframe that arrives mid-decode (B-4)", async () => {
+    const png1 = makePng(2, 2, 0x15);
+    const png2 = makePng(2, 2, 0xa5);
+    let call = 0;
+    let releaseFirst!: () => void;
+
+    const { videoStream, pushPacket } = createVideoStream();
+    const fake = createFakeSpawnedFfmpeg({
+      exitOnSigterm: true,
+      onWrite: (_chunk, emitStdout) => {
+        call += 1;
+        if (call === 1) {
+          releaseFirst = () => emitStdout(Buffer.concat([png1, png1]));
+        } else {
+          emitStdout(Buffer.concat([png2, png2]));
+        }
+      },
+    });
+    const spawnSpy = vi.fn<SpawnLike>(() => fake.child);
+
+    const session = TangoScrcpySession.fromClient({
+      serial: "MOCK-001",
+      controller: createControlWriter(),
+      exited: new Promise<void>(() => undefined),
+      videoStream,
+      screenSize: { width: 1080, height: 2400 },
+      closeClient: async () => undefined,
+      retainIdleFrames: true,
+      persistentDecoder: true,
+      spawnImpl: spawnSpy,
+      execFileImpl: vi.fn<ExecFileLike>(),
+    });
+
+    const config = new Uint8Array([0, 0, 0, 1, 0x67]);
+    pushPacket({ type: "configuration", data: config });
+    pushPacket({ type: "data", keyframe: true, data: new Uint8Array([0x10]) });
+    pushPacket({ type: "data", keyframe: false, data: new Uint8Array([0x11]) });
+
+    // Start first decode of [IDR1, P1] (2 packets).
+    await new Promise<void>((r) => setImmediate(r));
+    const firstPromise = session.captureFramePng!();
+    await new Promise<void>((r) => setImmediate(r));
+
+    // While first decode is in flight, a brand new GOP [IDR2, P2] (length 2) arrives!
+    pushPacket({ type: "data", keyframe: true, data: new Uint8Array([0x20]) });
+    pushPacket({ type: "data", keyframe: false, data: new Uint8Array([0x21]) });
+    await new Promise<void>((r) => setImmediate(r));
+
+    releaseFirst();
+    const out1 = await firstPromise;
+    expect(Buffer.from(out1)).toEqual(Buffer.from(png1));
+
+    // Next decode MUST send the full [IDR2, P2] (not skip it because length === 2).
+    const out2 = await session.captureFramePng!();
+    expect(Buffer.from(out2)).toEqual(Buffer.from(png2));
+    expect(fake.writes[1]).toEqual(
+      Buffer.concat([Buffer.from(config), Buffer.from([0x20]), Buffer.from([0x21])]),
+    );
+    await session.close();
+  });
+
   it("falls back automatically to one-shot ffmpeg when persistent decoder fails in open mode", async () => {
     const fallbackPng = makePng(2, 2, 0xcc);
     const failing = createFakeSpawnedFfmpeg({
@@ -329,6 +561,7 @@ describe("TangoScrcpySession persistent decoder integration", () => {
       screenSize: { width: 1080, height: 2400 },
       closeClient: async () => undefined,
       retainIdleFrames: true,
+      persistentDecoder: true,
       spawnImpl: spawnSpy,
       execFileImpl: execFileSpy,
     });
@@ -364,6 +597,7 @@ describe("TangoScrcpySession persistent decoder integration", () => {
       screenSize: { width: 1080, height: 2400 },
       closeClient: async () => undefined,
       retainIdleFrames: false,
+      persistentDecoder: true,
       spawnImpl: spawnSpy,
       execFileImpl: execFileSpy,
     });
