@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Storage `strict` protection, quarantine isolation, and overlap checks now compare Unicode-folded paths, so spellings with invisible or casefold-equivalent characters (e.g. `DCI\u200bM`) can no longer reach `DCIM`, `Android/data`, or `.palmo-trash`.
+- `palmo act` no longer echoes fragments of a malformed `--actions` payload in JSON error messages.
+- Release workflow installs dependencies without a shared cache or lifecycle scripts, and all GitHub Actions are pinned to commit SHAs.
+
+### Fixed
+- `palmo apply` keeps the undo entry when a step exits non-zero after being killed or after confirming the change on `stdout`.
+- `palmo act` with `--driver auto` sends keys unknown to `scrcpy` through ADB instead of failing and closing the warm session.
+- `runStdioMcpServer` forwards injected `historyStore` and `snapshotCache` dependencies.
+- Failure to create the history directory is reported as `HISTORY_IO_ERROR` instead of a generic internal error.
+
+### Changed
+- CI no longer cancels verification of commits pushed to `main` and stops hung jobs after 10 minutes.
+
 ## [0.1.3] - 2026-12-22
 
 ### Added
