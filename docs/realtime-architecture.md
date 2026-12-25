@@ -22,35 +22,54 @@ This document records the Phase 1 latency and reliability improvements delivered
 
 ---
 
-## Phase 2 Roadmap — Resident DEX Helper (`phonedriver`-Inspired)
+## Phase 2 (Delivered in Code — Pending Live DEX/ffmpeg Verification)
 
-To move beyond the structural floor of `uiautomator dump` + `cat` + `rm` (~1–3 s per snapshot) and per-frame `ffmpeg` process spawns, Phase 2 adopts the minimal on-device daemon pattern popularized by [`hridaya423/phonedriver`](https://github.com/hridaya423/phonedriver) — with **no APK install** and **no root**:
+To move beyond the structural floor of `uiautomator dump` + `cat` + `rm` (~1–3 s per snapshot) and per-frame `ffmpeg` process spawns, Phase 2 delivers the minimal on-device daemon pattern popularized by [`hridaya423/phonedriver`](https://github.com/hridaya423/phonedriver) — with **no APK install** and **no root** — plus a persistent `open`-mode H.264 decoder:
 
 ```text
 Palmo MCP/CLI (Node.js)
   │
-  ├── ADB shell / forward socket ──► app_process (minimal pinned DEX in /data/local/tmp)
+  ├── ADB shell / sync ────────────► app_process (minimal pinned DEX in /data/local/tmp/palmo-ui-daemon.dex)
   │                                    ├── Resident UiAutomation
   │                                    │     • FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES
   │                                    │     • Runtime-probed clearCache() before reads
-  │                                    └── Structured JSON/binary tree framing (~13–40 ms)
+  │                                    │     • Password text redaction on-device & in Node.js
+  │                                    └── NDJSON over stdin/stdout (clean exit on EOF/quit)
   │
-  └── scrcpy v3 video stream ───────► Persistent H.264 decoder (open mode)
-                                       (strict mode: fresh frame + pre/post guard before decode)
+  └── scrcpy v3 video stream ───────► Persistent H.264 decoder (open mode only)
+                                       (strict mode: fresh frame + pre/post guard before one-shot decode)
 ```
 
-### Design Pillars
+### Delivered Components
 
-1. **Minimal DEX via `app_process`:**
-   - Distributed like `scrcpy-server` via explicit pinned-SHA-256 sync (`PALMO_DATA_DIR/bin/`), never downloaded implicitly during runtime calls.
-   - Launched through `app_process` over a framed local stream; torn down cleanly on session close or transport disconnect.
-2. **Resident `UiAutomation` without breaking user accessibility:**
-   - Connects with `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES` so TalkBack, password autofill, or OEM accessibility services keep running.
-3. **Explicit `clearCache()` with API-level compatibility:**
-   - Window-state listeners alone miss content-only updates within the same window. Before reading nodes, invoke `clearCache()` using runtime method discovery (handling signature differences on Android 12 / API 31+ to avoid `NoSuchMethodException`).
-   - Target UI tree latency: **~13–40 ms** per snapshot (down from ~1–3 s for `uiautomator dump`).
-4. **Persistent H.264 decoder (`open` mode):**
-   - Replace per-capture `ffmpeg` process spawns with a persistent decoder pipeline fed SPS/PPS + GOP packets from the warm `scrcpy` stream, bounded by memory and watchdog limits.
-5. **Unchanged Privacy & Guard Contract:**
-   - Every Phase 2 UI tree read or video frame must remain gated by `assertUiAllowed` (`strict` default: `FLAG_SECURE`, `KEYGUARD_ACTIVE`, `NOTIFICATION_SHADE_ACTIVE`, `policies/sensitive-apps.yaml`, and `PALMO_FORCE_STRICT`).
-   - `strict` mode continues to enforce pre- and post-flight TOCTOU validation before returning any UI nodes or decoding/saving any pixel data, tearing down continuous capture streams after each authorized operation.
+1. **Android Resident DEX Helper (`android-helper/src/dev/palmo/UiDaemon.java`, `android-helper/build-dex.ps1`, `android-helper/README.md`):**
+   - Zero external Java dependencies; Android 11–17 (SDK 30–37) compatible using runtime reflection for `UiAutomation`, `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES`, and `clearCache()`.
+   - NDJSON protocol (`ping`, `window`, `tree`, `quit`) over `stdin`/`stdout` with `elapsedMs`, `id` echo, on-device password redaction, and clean teardown on `stdin` EOF.
+   - Reproducible Windows build script generating `palmo-ui-daemon.dex` + `palmo-ui-daemon.dex.sha256` into `PALMO_DATA_DIR/bin/` (never downloaded implicitly at runtime).
+2. **Node.js Daemon Client & Manager (`src/core/ui/ui-daemon.ts`, `src/core/paths.ts`):**
+   - Resolves `PALMO_UI_DAEMON` (`auto` default, `on`, `off`), `PALMO_UI_DAEMON_PATH`, and optional/pinned SHA-256 verification (`PALMO_UI_DAEMON_SHA256` or `.sha256` sidecar).
+   - Idempotently pushes `/data/local/tmp/palmo-ui-daemon.dex` (checks remote `sha256sum` first, invalidates cached SHA on spawn/handshake failure), keeps one warm session per serial with automatic idle release (`DEFAULT_UI_DAEMON_IDLE_TIMEOUT_MS = 30_000`, `.unref()`), converts nodes into the exact `UiSnapshot` / `e1..eN` / `stateHash` schema with post-filter `maxNodes` + faithful `truncated` propagation and defense-in-depth `password` redaction (`text` and `contentDesc`), and enforces strict timeouts + EOF/kill teardown.
+   - Integrated into `captureUiSnapshot`, `runUiActions`, CLI (`snap`/`act`), and MCP (`ui_snapshot`/`ui_act`) with transparent fallback to `uiautomator dump` on missing/corrupt/failing daemon — while keeping `strict` pre-flight and post-flight `assertUiAllowed` checks inviolable (never falling back on `POLICY_BLOCKED`).
+3. **Persistent H.264 Decoder (`src/core/ui/video-decoder.ts`, `src/core/ui/scrcpy.ts`):**
+   - `PngStreamFramer` parses exact PNG chunk lengths and zero-length `IEND` boundaries with strict `maxBufferBytes` limits.
+   - `PersistentH264Decoder` is **disabled by default** (opt-in via `PALMO_PERSISTENT_DECODER=on` or `persistentDecoder: true`) until live `scrcpy` + `ffmpeg` pipe flushing is verified, because real `ffmpeg` on an open raw H.264 pipe may buffer packets instead of emitting PNGs immediately.
+   - When explicitly enabled in `open` mode, sends SPS/PPS once and incremental P-frame packets thereafter, counts `expectedFrames` so only the newest PNG resolves (no stale frame leakage), recreates the decoder on SPS/PPS `configVersion` change (rotation), guards packet-count advancement against mid-decode keyframe/config races, caps the persistent attempt sub-budget (`min(1_500 ms, 40% of remaining)`) so one-shot `decodeVideoBufferToPngWithFfmpeg` fallback always receives real time, and shuts down cleanly (`SIGTERM` → `SIGKILL`).
+   - **Strict mode lock:** never instantiated or invoked when `requireFresh`, `!retainIdleFrames`, or `beforeDecode` is active.
+
+### Windows ~5 s CLI Latency Diagnosis (Empirical)
+
+Measurements against a live Android 17 (SDK 37) device with Platform Tools `37.0.1-15733141` on Windows showed **no IPv6/handle bug in `TangoAdbTransport` or `src/cli/`**:
+
+- `TangoAdbTransport` already connects to IPv4 `127.0.0.1:5037` (`localhost` / `::1` do not appear in `src/`). When the ADB daemon is down, TCP fails with `ECONNREFUSED` in `1.6 ms`; when warm, `host:devices-l` completes in `3.4 ms` and `transport.close()` completes in `< 1 ms`.
+- Each standalone Windows shell invocation's Job Object terminates `adb.exe` on exit, forcing the next standalone CLI command to run a cold `adb start-server` (`5141.9–5188.2 ms` even with `stdio: "ignore"` and `ADB_MDNS_OPENSCREEN=0`; TCP 5037 binds at `2196 ms`, but `host:devices-l` does not answer until `5186.5 ms`).
+- Within the same shell (warm ADB server), CLI timings drop from ~5.7–6.6 s to **`499 ms` (`devices --json`)**, **`543 ms` (`diag --json`)**, and **`635 ms` (`info --json`)** (of which `354.2 ms` is Node.js ESM module loading). Keeping `adb` running or using the persistent `palmo mcp` server avoids cold starts.
+
+### Pending Live Verification
+
+Build and install the DEX helper and `ffmpeg` locally to benchmark sub-50 ms UI snapshots and persistent H.264 decoding on real hardware:
+
+1. Install **JDK 17+** (`javac`) and **Android SDK** (`platforms/android-30+` + `build-tools` containing `d8`), set `JAVA_HOME` and `ANDROID_HOME`, and run:
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File android-helper\build-dex.ps1
+   ```
+2. Install **`ffmpeg`** on `PATH` (or set `PALMO_FFMPEG_PATH`) to exercise `PersistentH264Decoder` in `open` mode.

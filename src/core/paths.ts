@@ -6,6 +6,8 @@ import { PalmoError } from "./types.js";
 
 export const SCRCPY_SERVER_VERSION = "3.3.4";
 export const SCRCPY_SERVER_FILENAME = `scrcpy-server-v${SCRCPY_SERVER_VERSION}`;
+export const UI_DAEMON_FILENAME = "palmo-ui-daemon.dex";
+export const UI_DAEMON_SHA256_FILENAME = `${UI_DAEMON_FILENAME}.sha256`;
 
 export interface ResolveDataDirOptions {
   readonly platform?: NodeJS.Platform;
@@ -98,6 +100,29 @@ export function resolveScrcpyServerCachePath(
 
   const resolvedDataDir = resolvePalmoDataDir(dataDirOrEnv, options);
   return pathApi.join(resolvedDataDir, "bin", SCRCPY_SERVER_FILENAME);
+}
+
+export function resolveUiDaemonCachePath(
+  dataDirOrEnv?: string | NodeJS.ProcessEnv,
+  options: ResolveDataDirOptions = {},
+): string {
+  const platform = options.platform ?? process.platform;
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
+
+  if (typeof dataDirOrEnv === "string") {
+    const trimmed = dataDirOrEnv.trim();
+    if (trimmed.length === 0 || dataDirOrEnv.includes("\0")) {
+      throw new PalmoError({
+        code: "INVALID_PATH",
+        message: "Data directory path must be a non-empty path without NUL bytes.",
+        retryable: false,
+      });
+    }
+    return pathApi.join(pathApi.resolve(trimmed), "bin", UI_DAEMON_FILENAME);
+  }
+
+  const resolvedDataDir = resolvePalmoDataDir(dataDirOrEnv, options);
+  return pathApi.join(resolvedDataDir, "bin", UI_DAEMON_FILENAME);
 }
 
 export function getDefaultPolicyPath(filename: string): string {

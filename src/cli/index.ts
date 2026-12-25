@@ -102,6 +102,7 @@ import {
   type UiGuardOptions,
   type UiSnapshot,
 } from "../core/ui/snapshot.js";
+import { UiDaemonManager } from "../core/ui/ui-daemon.js";
 import {
   runStdioMcpServer,
   type RunStdioMcpServerOptions,
@@ -116,6 +117,7 @@ export interface CliResult {
 export interface CliDependencies {
   readonly createTransport?: () => AdbTransport;
   readonly createScrcpyManager?: () => ScrcpySessionManager;
+  readonly createUiDaemonManager?: () => UiDaemonManager;
   readonly dataDir?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly fetchImpl?: typeof fetch;
@@ -2624,8 +2626,21 @@ export async function runCli(
       }
       return new ScrcpySessionManager(managerOpts);
     });
+  const createUiDaemonManager =
+    deps.createUiDaemonManager ??
+    (() => {
+      const daemonOpts: { dataDir?: string; env?: NodeJS.ProcessEnv } = {};
+      if (deps.dataDir !== undefined) {
+        daemonOpts.dataDir = deps.dataDir;
+      }
+      if (deps.env !== undefined) {
+        daemonOpts.env = deps.env;
+      }
+      return new UiDaemonManager(daemonOpts);
+    });
   let transport: AdbTransport | undefined;
   let scrcpyManager: ScrcpySessionManager | undefined;
+  let uiDaemonManager: UiDaemonManager | undefined;
 
   try {
     if (parsed.command === "debloat") {
@@ -2814,6 +2829,7 @@ export async function runCli(
       }
 
       scrcpyManager = createScrcpyManager();
+      uiDaemonManager = createUiDaemonManager();
       const actOpts: {
         actions: readonly UiActionInput[];
         expectedStateHash?: string;
@@ -2821,11 +2837,13 @@ export async function runCli(
         guardOptions: UiGuardOptions;
         driver?: UiDriver;
         scrcpyManager: ScrcpySessionManager;
+        uiDaemonManager: UiDaemonManager;
         env?: NodeJS.ProcessEnv;
       } = {
         actions: parsedActions as readonly UiActionInput[],
         guardOptions: buildCliUiGuardOptions(parsed, deps.env),
         scrcpyManager,
+        uiDaemonManager,
       };
       if (deps.env !== undefined) {
         actOpts.env = deps.env;
@@ -3127,8 +3145,14 @@ export async function runCli(
     }
 
     if (parsed.command === "snap") {
-      const snapOpts: { guardOptions: UiGuardOptions; env?: NodeJS.ProcessEnv } = {
+      uiDaemonManager = createUiDaemonManager();
+      const snapOpts: {
+        guardOptions: UiGuardOptions;
+        uiDaemonManager: UiDaemonManager;
+        env?: NodeJS.ProcessEnv;
+      } = {
         guardOptions: buildCliUiGuardOptions(parsed, deps.env),
+        uiDaemonManager,
       };
       if (deps.env !== undefined) {
         snapOpts.env = deps.env;
@@ -3207,6 +3231,7 @@ export async function runCli(
   } catch (error) {
     return formatErrorResult(error, parsed.json);
   } finally {
+    await uiDaemonManager?.closeAll().catch(() => undefined);
     await scrcpyManager?.closeAll().catch(() => undefined);
     await transport?.close?.().catch(() => undefined);
   }

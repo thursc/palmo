@@ -90,6 +90,7 @@ import {
   type UiGuardOptions,
   type UiSnapshotFormat,
 } from "../core/ui/snapshot.js";
+import { UiDaemonManager } from "../core/ui/ui-daemon.js";
 
 export const PALMO_MCP_SERVER_NAME = "palmo";
 
@@ -113,6 +114,8 @@ export interface PalmoMcpServerDeps {
   readonly createTransport?: () => AdbTransport;
   readonly scrcpyManager?: ScrcpySessionManager;
   readonly createScrcpyManager?: () => ScrcpySessionManager;
+  readonly uiDaemonManager?: UiDaemonManager;
+  readonly createUiDaemonManager?: () => UiDaemonManager;
   readonly historyStore?: HistoryStore;
   readonly snapshotCache?: UiSnapshotCache;
   readonly dataDir?: string;
@@ -584,6 +587,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
 
   let activeTransport: AdbTransport | undefined = deps.transport;
   let activeScrcpyManager: ScrcpySessionManager | undefined = deps.scrcpyManager;
+  let activeUiDaemonManager: UiDaemonManager | undefined = deps.uiDaemonManager;
   const snapshotCache = deps.snapshotCache ?? new UiSnapshotCache();
   let closed = false;
   const inFlightCalls = new Set<Promise<unknown>>();
@@ -644,6 +648,30 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
     return activeScrcpyManager;
   };
 
+  const getUiDaemonManager = (): UiDaemonManager => {
+    if (closed) {
+      throw new PalmoError({
+        code: "SERVER_CLOSED",
+        message: "Palmo MCP server has been closed.",
+        retryable: false,
+      });
+    }
+    if (activeUiDaemonManager === undefined) {
+      const daemonOpts: { dataDir?: string; env?: NodeJS.ProcessEnv } = {};
+      if (deps.dataDir !== undefined) {
+        daemonOpts.dataDir = deps.dataDir;
+      }
+      if (deps.env !== undefined) {
+        daemonOpts.env = deps.env;
+      }
+      activeUiDaemonManager =
+        deps.createUiDaemonManager !== undefined
+          ? deps.createUiDaemonManager()
+          : new UiDaemonManager(daemonOpts);
+    }
+    return activeUiDaemonManager;
+  };
+
   const reportTransportCloseFailure = (error: unknown): void => {
     const envelope = toPalmoErrorEnvelope(error);
     process.stderr.write(
@@ -691,6 +719,14 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
       const timedOut = await waitForInFlightCalls();
       snapshotCache.close();
 
+      const uiDaemonToClose = activeUiDaemonManager;
+      activeUiDaemonManager = undefined;
+      if (uiDaemonToClose !== undefined) {
+        await Promise.resolve()
+          .then(() => uiDaemonToClose.closeAll())
+          .catch(reportTransportCloseFailure);
+      }
+
       const scrcpyToClose = activeScrcpyManager;
       activeScrcpyManager = undefined;
       if (scrcpyToClose !== undefined) {
@@ -709,10 +745,15 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
       }
 
       // If any call timed out during drain and finishes later, close once more
-      // so any late scrcpy or ADB session opened during shutdown cannot leak.
+      // so any late scrcpy, UI daemon, or ADB session opened during shutdown cannot leak.
       if (timedOut && pendingBeforeDrain.length > 0) {
         void Promise.allSettled(pendingBeforeDrain).then(async () => {
           snapshotCache.close();
+          if (uiDaemonToClose !== undefined) {
+            await Promise.resolve()
+              .then(() => uiDaemonToClose.closeAll())
+              .catch(reportTransportCloseFailure);
+          }
           if (scrcpyToClose !== undefined) {
             await Promise.resolve()
               .then(() => scrcpyToClose.closeAll())
@@ -1443,10 +1484,12 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
         guardOptions: UiGuardOptions;
         maxNodes?: number;
         snapshotCache: UiSnapshotCache;
+        uiDaemonManager: UiDaemonManager;
         env?: NodeJS.ProcessEnv;
       } = {
         guardOptions,
         snapshotCache,
+        uiDaemonManager: getUiDaemonManager(),
       };
       if (args.maxNodes !== undefined) {
         snapshotOpts.maxNodes = args.maxNodes;
@@ -1488,12 +1531,14 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
         driver?: UiDriver;
         scrcpyManager: ScrcpySessionManager;
         snapshotCache: UiSnapshotCache;
+        uiDaemonManager: UiDaemonManager;
         env?: NodeJS.ProcessEnv;
       } = {
         actions: args.actions,
         guardOptions,
         scrcpyManager: getScrcpyManager(),
         snapshotCache,
+        uiDaemonManager: getUiDaemonManager(),
       };
       if (deps.env !== undefined) {
         actOpts.env = deps.env;
