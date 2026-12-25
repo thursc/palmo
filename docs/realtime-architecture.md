@@ -75,6 +75,15 @@ Building on Phase 2, **Phase 3 (`v0.3.0`)** eliminates multi-turn discovery over
 3. **Banner-Resilient Semantic Actions (`src/core/ui/actions.ts`):** `tapText` taps matched text bounds directly (exact match outranking clickable substrings, live tree read); `typeInto` verifies post-tap editable focus (tracking unique `class` + `resourceId` across `adjustResize` keyboard shifts so bottom inputs work while wrong pre-focused fields are never cleared or typed into); `waitForText` waits for target text within budget.
 4. **Live End-to-End Result (cold-start search flow on Android 17, same agent model):** `110 s` (`v0.1.3`) → `44 s` device ops / `69 s` total (`v0.2.0` DEX v1) → **`38 s` device ops / `57 s` total with `0` `STALE_UI_STATE` errors and `0` screenshots (`v0.3.0`)**.
 
+### Phase 4 (`v0.4.0` — Ultra-Fast Model-Agnostic Phone Use)
+
+Delivered four pure model- and harness-agnostic optimizations (zero API keys, zero LLM SDKs, 100% fail-closed `strict` invariants intact):
+
+1. **Multi-screen semantic batches (`waitSettle`):** `ui_act` adds `waitSettle` (`UiDaemon` v2 `wait_settle` + adaptive fallback) and permits same-package navigation across `tapText`/`typeInto`/`waitForText`/`waitSettle` while keeping `tap`/`swipe`/`ref` pinned to the initial window context. Live Android 17 validation executed `[tapText("Busca"), waitSettle, typeInto(..., "Big Mac", submit: true), waitSettle]` in **`6.1 s` in a single MCP call**.
+2. **Parallel launch warm-up:** `app_manage(launch, thenSnapshot: true)` warms up `UiDaemon` and control-only `scrcpy` concurrently (`1.52 s` live launch) and returns `device` so single-device agents skip `device_list`.
+3. **Coalesced `strict` guard:** `dumpsys activity activities` + `dumpsys window windows` run in one 64-bit CSPRNG nonce-framed shell call with individual exit-code validation (`367–470 ms` full `strict` snapshots on animated 61-element screens).
+4. **Tighter `compact` + optional `delta` snapshots:** omits duplicate `desc === text` and static `#id` tags, and supports `sinceStateHash` / `delta: true` diffs with `refShifts` (live Android 17 check: `3,375 B → 1,110 B`, **`-67%` payload**).
+
 To build and install `palmo-ui-daemon.dex` locally (JDK 17+ and Android SDK `platforms/android-30+` + `build-tools` `d8`):
 
 ```powershell

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
+### Added
+- **Multi-Screen Semantic Batches (`waitSettle` in `ui_act`):** added `{ type: "waitSettle", quietMs?, timeoutMs? }` backed by `UiDaemon` v2 `wait_settle` (with adaptive fallback) and same-package transition tracking across `tapText`, `typeInto`, `waitForText`, and `waitSettle`, enabling multi-screen flows (e.g. `[tapText, waitSettle, typeInto, waitSettle]`) in a single turn while keeping `tap`/`swipe`/`ref` pinned to the initial window context and aborting immediately on package drift or `POLICY_BLOCKED`.
+- **Parallel Launch Warm-Up:** `app_manage` (`action: "launch"`, `thenSnapshot: true`) warms up `UiDaemon` and control-only `scrcpy` in parallel (respecting `PALMO_UI_DAEMON=off` and without deadlocking `SerialQueue`) while the app opens, and returns `device` alongside `serial` so single-device flows can skip `device_list`.
+- **Optional Delta Snapshots (`sinceStateHash` / `delta: true`):** `ui_snapshot` and `ui_act` (`thenSnapshot: true`) can return compact delta diffs (`added`, `removed`, `changed`, `refShifts`, `unchangedCount`) validated against `serial`, `guardMode`, `maxNodes`, and `rotation`, with explicit fallback to `compact` (live Android 17 check: `-67%` payload on animated home screens).
+
+### Changed
+- **Coalesced `strict` Guard:** `checkUiAccess` coalesces `dumpsys activity activities` and `dumpsys window windows` into a single 64-bit CSPRNG nonce-framed shell command with individual exit-code validation, `4 MB` buffer cap, CRLF/`noneProtocol` handling, and unchanged fail-closed `strict` invariants.
+- **Tighter `compact` Output:** omits duplicate `desc === text` and `#id` on purely informational non-interactive nodes while keeping 1:1 `e1..eN` indexing.
+- Updated `skills/palmo/SKILL.md`, `README.md`, `README.pt-BR.md`, `docs/realtime-architecture.md`, and `llms.txt` for `v0.4.0`.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added
@@ -90,7 +102,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Android 16/17 compatibility for activity/window focus metadata parsing, Toybox `du` per-directory sizing, OEM `settings list` keys, `appops` `Default` mode, and benign `am start` warnings.
 - Automatic fallback to standard ADB when `scrcpy` startup fails under `--driver auto`.
 
-[Unreleased]: https://github.com/thursc/palmo/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/thursc/palmo/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/thursc/palmo/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/thursc/palmo/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/thursc/palmo/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/thursc/palmo/compare/v0.1.2...v0.1.3
