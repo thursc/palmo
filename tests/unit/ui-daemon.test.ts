@@ -10,6 +10,7 @@ import { TangoAdbTransport, type AdbSessionLike, type AdbTransport } from "../..
 import { resolveUiDaemonCachePath } from "../../src/core/paths.js";
 import { PalmoError } from "../../src/core/types.js";
 import {
+  assessUiReadiness,
   captureSettledUiSnapshot,
   captureUiSnapshot,
   formatCompactUiSnapshot,
@@ -317,6 +318,14 @@ describe("convertDaemonTreeToUiSnapshot", () => {
       ],
     };
 
+    for (const [resourceId, ready] of [["storage_bar", true], ["circularProgress", false]] as const) {
+      const snapshot = convertDaemonTreeToUiSnapshot("MOCK-001", {
+        ...tree,
+        nodes: [...tree.nodes, { ...tree.nodes[0]!, class: "android.widget.ProgressBar",
+          resourceId, text: "", contentDesc: "", clickable: false }],
+      });
+      expect(assessUiReadiness(snapshot).ready).toBe(ready);
+    }
     const snap = convertDaemonTreeToUiSnapshot("MOCK-001", tree, {
       capturedAt: "2026-12-25T00:00:00.000Z",
     });
@@ -928,6 +937,42 @@ describe("UiDaemon wait_settle & captureSettledUiSnapshot (Phase 3)", () => {
     return { dexPath, sha256 };
   }
 
+  it.each([1, 2, 3])("negotiates smart settle with protocol v%i", async (protocolVersion) => {
+    const requests: Record<string, unknown>[] = [];
+    const metrics = { interactiveNodes: 1, textNodes: 2, loadingIndicators: 1 };
+    const fake = createFakeDaemonProcess((req, emit) => {
+      requests.push(req);
+      emit(JSON.stringify({
+        id: req.id, ok: true, op: req.op, protocolVersion, nodes: [],
+        ...(protocolVersion >= 3 ? { ...metrics, settleReason: "loading_timeout" } : {}),
+      }) + "\n");
+    });
+    const session = new UiDaemonSession({ serial: "MOCK-001", process: fake.proc });
+    try {
+      expect(session.supportsSmartSettle).toBe(false);
+      expect((await session.ping()).supportsSmartSettle).toBe(protocolVersion >= 3);
+      expect(session.supportsSmartSettle).toBe(protocolVersion >= 3);
+      const opts = { waitLoading: true, minInteractiveNodes: 1 };
+      if (protocolVersion === 1) {
+        await expect(session.waitSettle(opts)).rejects.toMatchObject({ code: "UI_DAEMON_UNSUPPORTED_OP" });
+        expect(requests).toHaveLength(1);
+      } else {
+        const result = await session.waitSettle(opts);
+        if (protocolVersion === 3) {
+          expect(requests[1]).toMatchObject(opts);
+          expect(result).toMatchObject({ ...metrics, settleReason: "loading_timeout" });
+          expect(await session.tree()).toMatchObject(metrics);
+        } else {
+          expect(requests[1]).not.toHaveProperty("waitLoading");
+          expect(requests[1]).not.toHaveProperty("minInteractiveNodes");
+          expect(result).not.toHaveProperty("settleReason");
+        }
+      }
+    } finally {
+      await session.close();
+    }
+  });
+
   it("uses v2 wait_settle with password redaction, clamped params, and preserves v1 fallback without closing warm session", async () => {
     const dir = createTempDir();
     const { dexPath } = createMockDexFile(dir);
@@ -1022,6 +1067,8 @@ describe("UiDaemon wait_settle & captureSettledUiSnapshot (Phase 3)", () => {
     });
     expect(requests.some((r) => r.op === "wait_settle")).toBe(true);
     const settleReq = requests.find((r) => r.op === "wait_settle");
+    expect(settleReq).not.toHaveProperty("waitLoading");
+    expect(settleReq).not.toHaveProperty("minInteractiveNodes");
     expect(settleReq).toMatchObject({
       op: "wait_settle",
       timeoutMs: 2_500,

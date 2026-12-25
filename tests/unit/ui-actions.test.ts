@@ -276,7 +276,8 @@ describe("UiActionSchema validation and shell escaping", () => {
     expect(UiActionSchema.safeParse({ type: "key", key: "999" }).success).toBe(true);
     expect(UiActionSchema.safeParse({ type: "key", key: "1000" }).success).toBe(false);
     expect(UiActionSchema.safeParse({ type: "key", key: 1000 }).success).toBe(false);
-    expect(UiActionSchema.safeParse({ type: "key", key: "back" }).success).toBe(false);
+    expect(UiActionSchema.parse({ type: "key", key: "back" })).toEqual({ type: "key", key: "BACK" });
+    expect(UiActionSchema.safeParse({ type: "key", key: "volume_up" }).success).toBe(false);
     expect(UiActionSchema.safeParse({ type: "key", key: "BACK; rm -rf /" }).success).toBe(false);
 
     expect(UiActionSchema.safeParse({ type: "wait", ms: 0 }).success).toBe(true);
@@ -649,6 +650,7 @@ describe("runUiActions (expectedStateHash, ref invalidation, strict guard)", () 
         { type: "tap", ref: "e5" },
       ],
       expectedStateHash: initialSnap.stateHash,
+      settleTimeoutMs: 0,
       thenSnapshot: true,
     });
 
@@ -1469,6 +1471,7 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
         { type: "tap", ref: "e2" },
       ],
       expectedStateHash: expectedHash,
+      settleTimeoutMs: 0,
       thenSnapshot: true,
       sleep: async (ms) => {
         sleepCalls.push(ms);
@@ -3084,6 +3087,7 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
     const dumpsysBeforeAct = dumpsysActivitiesCount;
     const act1 = await runUiActions(transport, undefined, {
       actions: [{ type: "tap", ref: "e1" }],
+      settleTimeoutMs: 0,
       thenSnapshot: true,
       snapshotCache: cache,
     });
@@ -4114,7 +4118,7 @@ describe("semantic UI actions: tapText, typeInto, waitForText & daemon wait_sett
     expect(blockedSleeps).toEqual([]);
   });
 
-  it("uses UiDaemon wait_settle for thenSnapshot when available (zero sleep polling)", async () => {
+  it.each([undefined, 1_500])("uses UiDaemon wait_settle for thenSnapshot (timeout %s)", async (timeout) => {
     const sleeps: number[] = [];
     const waitSettleSpy = vi.fn(async () => ({
       ok: true as const,
@@ -4129,12 +4133,12 @@ describe("semantic UI actions: tapText, typeInto, waitForText & daemon wait_sett
       elapsedMs: 185,
       nodes: [
         {
-          class: "android.widget.TextView",
+          class: "android.widget.Button",
           text: "Carregado",
           contentDesc: "",
           resourceId: "",
           bounds: [10, 20, 200, 80] as const,
-          clickable: false,
+          clickable: true,
           scrollable: false,
           focused: false,
           enabled: true,
@@ -4166,13 +4170,15 @@ describe("semantic UI actions: tapText, typeInto, waitForText & daemon wait_sett
     const res = await runUiActions(transport, "PIX-001", {
       actions: [{ type: "tap", x: 10, y: 20 }],
       thenSnapshot: true,
-      settleTimeoutMs: 1_500,
+      ...(timeout === undefined ? {} : { settleTimeoutMs: timeout }),
       uiDaemonManager: fakeDaemonManager,
       sleep: async (ms) => {
         sleeps.push(ms);
       },
     });
-    expect(waitSettleSpy).toHaveBeenCalledTimes(1);
+    expect(waitSettleSpy).toHaveBeenCalledExactlyOnceWith(
+      transport, "PIX-001", expect.objectContaining({ timeoutMs: timeout ?? 2_500 }),
+    );
     expect(sleeps).toEqual([]);
     expect(res.snapshot?.elements[0]?.text).toBe("Carregado");
   });
@@ -4258,6 +4264,278 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
 
   const noSleep = async (): Promise<void> => undefined;
 
+  it("accepts guarded semantic navigation across packages and retires initial refs", async () => {
+    const actions = [{ type: "tapText", text: "Busca" }, { type: "waitSettle" }] as const;
+    const device = makeDevice(HOME, { onInput: () => OTHER_APP });
+    const result = await runUiActions(device.transport, "PIX-001", {
+      actions: [...actions, { type: "tapText", text: "Buscar itens" }],
+      sleep: noSleep,
+    });
+    expect(result.executedCount).toBe(3);
+    expect(device.inputs[1]).toBe("'input' 'tap' '520' '170'");
+
+    const drift = makeDevice(HOME, { onInput: () => ({ ...OTHER_APP, xml: HOME_XML }) });
+    await expect(runUiActions(drift.transport, "PIX-001", {
+      actions: [...actions, { type: "tap", ref: "e1" }], sleep: noSleep,
+    })).rejects.toMatchObject({ code: "STALE_UI_STATE", message: expect.stringContaining("step 3") });
+    expect(drift.inputs).toHaveLength(1);
+  });
+
+  it("never revives an initial ref even after returning to an identical screen", async () => {
+    let inputsSent = 0;
+    const { transport, inputs } = makeDevice(HOME, {
+      onInput: () => ++inputsSent === 1 ? OTHER_APP : HOME,
+    });
+    await expect(runUiActions(transport, "PIX-001", {
+      actions: [
+        { type: "tapText", text: "Busca" },
+        { type: "tapText", text: "Buscar itens" },
+        { type: "waitSettle" },
+        { type: "tapAndWaitChange", ref: "e1" },
+      ],
+      sleep: noSleep,
+    })).rejects.toMatchObject({ code: "STALE_UI_STATE", message: expect.stringContaining("step 4") });
+    expect(inputs).toHaveLength(2);
+  });
+
+  it.each([
+    { type: "tap", ref: "e1" },
+    { type: "tap", x: 5, y: 5 },
+    { type: "swipe", x1: 5, y1: 5, x2: 10, y2: 10 },
+  ] as const)("keeps package pinned after $type", async action => {
+    const { transport, inputs } = makeDevice(HOME, { onInput: () => OTHER_APP });
+    await expect(runUiActions(transport, "PIX-001", {
+      actions: [action, { type: "waitSettle" }], sleep: noSleep,
+    })).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+    expect(inputs).toHaveLength(1);
+  });
+
+  it("allows a guarded package transition on semantic submit", async () => {
+    const { transport, inputs } = makeDevice(SEARCH, {
+      onInput: cmd => cmd.includes("ENTER") ? OTHER_APP : undefined,
+    });
+    const result = await runUiActions(transport, "PIX-001", {
+      actions: [
+        { type: "typeInto", textMatch: "Buscar itens", text: "ABC", submit: true },
+        { type: "waitForText", text: "Buscar itens" },
+      ],
+      sleep: noSleep,
+    });
+    expect(result.executedCount).toBe(2);
+    expect(inputs.at(-1)).toContain("ENTER");
+  });
+
+  it.each([" keycode_back ", "Enter", "TAB", "SEARCH", "HOME", 66, 4, 3, 84])(
+    "settles by default after navigation key %s", async (key) => {
+      const { transport, state } = makeDevice(HOME);
+      await runUiActions(transport, "PIX-001", {
+        actions: [{ type: "key", key }], thenSnapshot: true, sleep: noSleep,
+      });
+      expect(state.reads).toBe(2);
+    },
+  );
+
+  it("skips implicit settle for typing and explicit zero for taps", async () => {
+    const { transport, state } = makeDevice(HOME);
+    await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "type", text: "abc" }], thenSnapshot: true, sleep: noSleep,
+    });
+    expect(state.reads).toBe(1);
+    await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "tap", x: 2, y: 3 }], thenSnapshot: true, settleTimeoutMs: 0, sleep: noSleep,
+    });
+    expect(state.reads).toBe(2);
+  });
+
+  it("validates compound actions, including exclusive tap selectors", () => {
+    for (const fields of [{}, { ref: "e1", text: "A" }, { text: " " }, { ref: "e0" },
+      { text: "A", waitForText: " " }, { text: "A", timeoutMs: 199 }, { text: "A", index: 101 }]) {
+      expect(UiActionSchema.safeParse({ type: "tapAndWaitChange", ...fields }).success).toBe(false);
+    }
+    for (const fields of [{ text: " " }, { maxSwipes: 16 }, { swipeDurationMs: 0 }, { direction: "x" }]) {
+      expect(UiActionSchema.safeParse({ type: "scrollToText", text: "A", ...fields }).success).toBe(false);
+    }
+    expect(UiActionSchema.parse({ type: "scrollToText", text: " A " })).toMatchObject({
+      text: "A", direction: "down", maxSwipes: 6, swipeDurationMs: 300, tapOnFound: false, exact: false,
+    });
+  });
+
+  it("finds visible text without scrolling or tapping", async () => {
+    const { transport, inputs, state } = makeDevice(HOME);
+    await runUiActions(transport, "PIX-001", { actions: [{ type: "scrollToText", text: "bus" }] });
+    expect(inputs).toEqual([]);
+    expect(state.reads).toBe(1);
+  });
+
+  it.each([
+    ["down", "'500' '800' '500' '400'"],
+    ["up", "'500' '400' '500' '800'"],
+    ["right", "'700' '600' '300' '600'"],
+    ["left", "'300' '600' '700' '600'"],
+  ] as const)("scrolls %s in the largest container and taps after two swipes", async (direction, coords) => {
+    const list = { ...HOME, xml: `<hierarchy rotation="0">
+      <node class="android.widget.ListView" scrollable="true" bounds="[100,200][900,1000]" />
+      <node class="android.widget.ListView" scrollable="true" bounds="[0,0][100,100]" />
+    </hierarchy>` };
+    let count = 0;
+    const { transport, inputs } = makeDevice(list, { onInput: () => ++count === 2 ? HOME : undefined });
+    const result = await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "scrollToText", text: "Busca", direction, tapOnFound: true, maxSwipes: 2 }],
+      sleep: noSleep,
+    });
+    const swipe = "'input' 'swipe' " + coords + " '300'";
+    expect(inputs).toEqual([swipe, swipe, "'input' 'tap' '520' '560'"]);
+    expect(result.executedCount).toBe(1);
+  });
+
+  it("stops after two unchanged swipes", async () => {
+    const { transport, inputs, state } = makeDevice(HOME);
+    await expect(runUiActions(transport, "PIX-001", {
+      actions: [{ type: "scrollToText", text: "missing" }], sleep: noSleep,
+    })).rejects.toMatchObject({ code: "ELEMENT_NOT_FOUND", retryable: false });
+    expect(inputs).toHaveLength(2);
+    expect(state.reads).toBe(5);
+  });
+
+  it("compares two post-swipe captures even when each dump takes 1000 ms", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const { transport, inputs, state } = makeDevice(RESULTS, {
+        onInput: () => HOME,
+        onCat: () => {
+          vi.setSystemTime(Date.now() + 1000);
+          return undefined;
+        },
+      });
+      const result = await runUiActions(transport, "PIX-001", {
+        actions: [{ type: "scrollToText", text: "Busca", maxSwipes: 1 }],
+      });
+      expect(result.executedCount).toBe(1);
+      expect(state.reads).toBe(3);
+      expect(inputs).toEqual([expect.stringContaining("'swipe'")]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("continues past a changing counter when the target is still absent", async () => {
+    let swipes = 0;
+    const { transport, inputs, state } = makeDevice(RESULTS, {
+      onInput: () => ++swipes === 2 ? HOME : RESULTS,
+      onCat: read => swipes === 1
+        ? { ...RESULTS, xml: RESULTS_XML.replace("Big Mac", String(read)) }
+        : undefined,
+    });
+    const result = await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "scrollToText", text: "Busca", maxSwipes: 2 }], sleep: noSleep,
+    });
+    expect(result.executedCount).toBe(1);
+    expect(state.reads).toBe(1 + 6 + 2);
+    expect(inputs).toEqual([expect.stringContaining("'swipe'"), expect.stringContaining("'swipe'")]);
+  });
+
+  it("does not attribute a later step failure to a completed tapAndWaitChange", async () => {
+    const { transport, inputs } = makeDevice(HOME, { onInput: () => RESULTS });
+    await expect(runUiActions(transport, "PIX-001", {
+      actions: [{ type: "tapAndWaitChange", text: "Busca" }, { type: "tapText", text: "missing" }],
+      sleep: noSleep,
+    })).rejects.toMatchObject({
+      code: "ELEMENT_NOT_FOUND", retryable: true, message: expect.not.stringContaining("The tap was sent"),
+    });
+    expect(inputs).toHaveLength(1);
+  });
+
+  it.each([true, false])("only taps stable scroll targets (stabilizes=%s)", async stable => {
+    const list = { ...HOME, xml: '<hierarchy rotation="0"><node class="ListView" scrollable="true" bounds="[-500,-800][900,1000]" /></hierarchy>' };
+    const { transport, inputs, state } = makeDevice(list);
+    let y = 500;
+    const sleep = async () => {
+      if (!stable || y > 300) y -= 50;
+      state.screen = { ...HOME, xml: HOME_XML.replace("500]", y + "]").replace("620]", (y + 120) + "]") };
+    };
+    const run = runUiActions(transport, "PIX-001", {
+      actions: [{ type: "scrollToText", text: "Busca", tapOnFound: true }], sleep,
+    });
+    if (stable) await run;
+    else await expect(run).rejects.toMatchObject({ code: "STALE_UI_STATE" });
+    expect(inputs).toEqual(["'input' 'swipe' '450' '750' '450' '250' '300'",
+      ...(stable ? ["'input' 'tap' '520' '360'"] : [])]);
+  });
+
+  it("rejects unauthorized package drift during post-tap capture without retry", async () => {
+    const { transport, inputs, state } = makeDevice(HOME, {
+      onCat: read => read === 2 ? OTHER_APP : undefined,
+    });
+    await expect(runUiActions(transport, "PIX-001", {
+      actions: [{ type: "tapAndWaitChange", ref: "e1" }], sleep: noSleep,
+    })).rejects.toMatchObject({
+      code: "STALE_UI_STATE", retryable: false, message: expect.stringContaining("The tap was sent"),
+    });
+    expect(inputs).toHaveLength(1);
+    expect(state.reads).toBe(2);
+  });
+
+  it.each(["activity", "dump", "settle", "timeout"])("retries post-tap %s without another tap", async scenario => {
+    const { transport, inputs, state } = makeDevice(HOME, {
+      onInput: () => RESULTS,
+      onCat: read => {
+        if (scenario === "activity" && read === 2) return { ...SEARCH, xml: RESULTS_XML };
+        if (scenario !== "activity" && read === (scenario === "settle" ? 3 : 2)) {
+          const code = scenario === "timeout" ? "ADB_TIMEOUT" : "UI_DUMP_FAILED";
+          throw new PalmoError({ code, retryable: true, message: "read failed" });
+        }
+        return undefined;
+      },
+    });
+    await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "tapAndWaitChange", text: "Busca" }], sleep: noSleep,
+    });
+    expect(inputs).toHaveLength(1);
+    expect(state.reads).toBeGreaterThanOrEqual(5);
+  });
+
+  it.each([{ ref: "e1" }, { text: "Busca" }])("taps %o and settles the changed tree", async selector => {
+    const { transport, inputs, state } = makeDevice(HOME, { onInput: () => RESULTS });
+    const result = await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "tapAndWaitChange", ...selector }], sleep: noSleep,
+    });
+    expect(inputs).toEqual(["'input' 'tap' '520' '560'"]);
+    expect(state.reads).toBeGreaterThanOrEqual(4);
+    expect(result.steps).toMatchObject([{ type: "tapAndWaitChange", ref: "e1" }]);
+  });
+
+  it("waits through intermediate changes for requested text", async () => {
+    const { transport, state } = makeDevice(HOME, { onInput: () => OTHER_APP });
+    const sleep = vi.fn(async () => { state.screen = { ...OTHER_APP, xml: RESULTS_XML }; });
+    await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "tapAndWaitChange", text: "Busca", waitForText: "Big Mac" }], sleep,
+    });
+    expect(sleep.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it.each([undefined, "missing", "Busca"])("times out without the requested change (%s)", async waitForText => {
+    const { transport, inputs } = makeDevice(HOME, { onInput: () => waitForText === "missing" ? RESULTS : HOME });
+    await expect(runUiActions(transport, "PIX-001", {
+      actions: [{ type: "wait", ms: 0 }, { type: "tapAndWaitChange", text: "Busca", timeoutMs: 200, waitForText }],
+      sleep: noSleep,
+    })).rejects.toMatchObject({ code: "UI_ACTION_FAILED", retryable: false, message: expect.stringMatching(/after 1 executed.*The tap was sent/) });
+    expect(inputs).toHaveLength(1);
+  });
+
+  it.each([
+    [{ type: "tapText", text: "Busca" }, { type: "waitSettle" }],
+    [{ type: "scrollToText", text: "missing" }],
+    [{ type: "tapAndWaitChange", text: "Busca" }],
+  ] as const)("aborts immediately on blocked screen after input %j", async (...actions) => {
+    const { transport, inputs, state } = makeDevice(HOME, {
+      onInput: () => ({ ...HOME, windows: FLAG_SECURE_WINDOWS_DUMP }),
+    });
+    await expect(runUiActions(transport, "PIX-001", { actions, sleep: noSleep }))
+      .rejects.toMatchObject({ code: "POLICY_BLOCKED", retryable: false });
+    expect(inputs).toHaveLength(1);
+    expect(state.reads).toBe(1);
+  });
+
   it("validates the waitSettle schema strictly", () => {
     const valid = [
       { type: "waitSettle" },
@@ -4340,11 +4618,12 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
     ["tapText", { type: "tapText" as const, text: "Buscar itens" }],
     ["typeInto", { type: "typeInto" as const, textMatch: "Buscar itens", text: "x" }],
     ["waitForText", { type: "waitForText" as const, text: "Buscar itens" }],
-  ])("aborts %s with STALE_UI_STATE when another package takes over", async (_name, action) => {
+  ])("pins %s across packages with expectedStateHash", async (_name, action) => {
     const { transport, inputs } = makeDevice(HOME, { onInput: () => OTHER_APP });
     await expect(
       runUiActions(transport, "PIX-001", {
         actions: [{ type: "tapText", text: "Busca" }, action],
+        expectedStateHash: parseUiHierarchyXml(HOME_XML).stateHash,
         sleep: noSleep,
       }),
     ).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });

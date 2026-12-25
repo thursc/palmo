@@ -3,7 +3,7 @@ name: palmo
 description: Local control, diagnostics, safe debloat, sandboxed storage cleanup, YAML profiles, and lightweight UI automation for any Android device via stdio MCP (10 tools) or the palmo CLI, with no root and no paid services.
 ---
 
-# Palmo — Android Control & Optimization
+# Palmo v0.5.0 — Android Control & Optimization
 
 Use **Palmo** whenever you need to diagnose, manage apps, optimize, or operate Android phones and tablets over local ADB (`palmo mcp` over `stdio` or the `palmo` CLI).
 
@@ -17,8 +17,10 @@ Use **Palmo** whenever you need to diagnose, manage apps, optimize, or operate A
    - `storage_manage`: fast read-only `analyze` (hybrid `MediaStore` + `dumpsys diskstats`, excluding `/sdcard/Android/data|obb` unless `includeAndroid: true`) and `list` under `/sdcard`, plus reversible `trash` (quarantine into `/sdcard/.palmo-trash`, never `rm -rf`) and `move` (`dryRun: true` and `guardMode: "strict"` by default).
    - `undo`: reverts changes recorded in `history/<historyId>.json` in exact reverse order.
 2. **Tier 2 — Structured UI tree (when interacting with an app):**
-   - **Launch in one turn.** With one connected device, start directly with `app_manage({ action: "launch", query: "...", thenSnapshot: true })`. Palmo warms available UI sessions during launch and returns the initial compact snapshot. Pin the returned `device` (or `serial`) as `device` on subsequent calls.
-   - **Batch screens within one package.** In `ui_act`, use `waitSettle` between transitions. In strict mode, `tapText`, `typeInto`, `waitForText` and `waitSettle` abort with `STALE_UI_STATE` on a package change. For example, send `[{ type: "tapText", text: "Busca" }, { type: "waitSettle" }, { type: "typeInto", textMatch: "Buscar", text: "Big Mac", submit: true }, { type: "waitSettle" }]` as `actions` when the search field is labeled “Buscar”.
+   - **Start from one sentence.** For “Open Maps and search for a bakery”, omit `device` and skip `device_list` with one phone. Call `app_manage({ action: "launch", query: "Maps", thenSnapshot: true })` to resolve the package, warm sessions and get a compact tree.
+   - **Batch the next turn.** If the tree shows an editable “Search” field, call `ui_act({ actions: [{ type: "typeInto", textMatch: "Search", text: "bakery", submit: true }], thenSnapshot: true })`. Use the actual labels. Use `scrollToText` to find off-screen text and `tapAndWaitChange` to check that tapping changed the screen.
+   - **Avoid fixed `wait` steps.** Smart auto-settle filters splash/loading screens within a budget of 5 s on launch and 2.5 s after navigation, taps or submit with `thenSnapshot: true`. Set `settleTimeoutMs: 0` only to opt out. Use `waitSettle` between transitions. After `tapText` or submitted `typeInto`, a package change requires a fresh strict guard check and invalidates old refs.
+   - **Keep strict mode fail-closed.** Stop on blocked or unverifiable context. Sequential shell commands reuse a channel by default. Set `PALMO_PERSISTENT_SHELL=off` to disable reuse. Inspect state before retrying an interrupted command.
    - **Request changes only.** For a follow-up `ui_snapshot`, pass `sinceStateHash` with the previous snapshot’s `stateHash`. If the cached snapshot is unavailable or incompatible, use the returned compact snapshot as the new baseline. Apply `refShifts` before reusing refs in a delta. Use `delta: true` with `ui_act` and `thenSnapshot: true`.
    - **Prefer semantic actions over blind waits:** inside `ui_act`, use `tapText` (`{ type: "tapText", text: "..." }`), `typeInto` (`{ type: "typeInto", textMatch: "...", text: "...", submit: true }`), and `waitForText` (`{ type: "waitForText", text: "...", timeoutMs: 3000 }`) instead of manual `wait` steps. These resolve against live UI nodes and stay resilient to animated banners/carousels.
    - **Reserve `expectedStateHash` for sensitive or irreversible actions:** pass `ui_snapshot`'s `stateHash` to `ui_act` when confirming purchases, deletions, or state-critical taps; omit it on dynamic feeds/carousels to avoid false `STALE_UI_STATE` retries.

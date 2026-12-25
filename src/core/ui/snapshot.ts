@@ -477,6 +477,36 @@ function isActionableUiElement(el: UiElement): boolean {
   return el.clickable || el.longClickable || el.editable || el.scrollable || el.checkable;
 }
 
+const LOADING_INDICATOR = /(?:^|[^a-z0-9])(?:progress[_-]?indicator|circular[_-]?progress|indeterminate|spinner|skeleton|shimmer|loading|loader)(?:$|[^a-z0-9])/i;
+const PROGRESS_BAR = /(?:^|[^a-z0-9])progress[_-]?bar(?:$|[^a-z0-9])/i;
+const LOADING_TEXT = /^(?:carregando|loading|aguarde|please wait|buscando|searching|conectando|connecting|inicializando|initializing)[.\u2026\s]*$/i;
+
+export function isUiLoadingIndicator(cls: string, resourceId: string, text: string, actionable = false): boolean {
+  const name = simplifyAndroidClassName(cls);
+  if (/^(?:spinner|swiperefresh(?:layout)?)$|seekbar|slider/i.test(name)) return false;
+  const identity = (name + " " + shortenResourceId(resourceId)).replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+  const bar = PROGRESS_BAR.test(identity);
+  if (bar && /^(?:\d+(?:[.,]\d+)?%?|[\d:]+)$/.test(text.trim())) return false;
+  return LOADING_INDICATOR.test(identity) || (bar && !actionable);
+}
+
+export function assessUiReadiness({ elements }: Pick<UiSnapshot, "elements">): {
+  ready: boolean;
+  reason: "ok" | "empty" | "splash_like" | "loading_indicator" | "loading_text";
+} {
+  if (elements.length === 0) return { ready: false, reason: "empty" };
+  const actionable = elements.some(isActionableUiElement);
+  if (!actionable && elements.length <= 2) return { ready: false, reason: "splash_like" };
+  if (elements.some(el => el.enabled !== false && isUiLoadingIndicator(el.class, el.resourceId, el.text, actionable))) {
+    return { ready: false, reason: "loading_indicator" };
+  }
+  const loading = (value: string) => LOADING_TEXT.test(value.trim().replace(/\s+/g, " "));
+  if ((!actionable || elements.length <= 3) && elements.some(el => loading(el.text) || loading(el.contentDesc))) {
+    return { ready: false, reason: "loading_text" };
+  }
+  return { ready: true, reason: "ok" };
+}
+
 function uiLabelKey(el: UiElement): string {
   const { left, top, right, bottom } = el.bounds;
   return JSON.stringify([left, top, right, bottom, el.text.trim(), el.contentDesc.trim(), el.enabled]);
@@ -1103,7 +1133,8 @@ export function parseUiHierarchyXml(
         scrollable ||
         checkable ||
         text.trim().length > 0 ||
-        contentDesc.trim().length > 0;
+        contentDesc.trim().length > 0 ||
+        (enabled && isUiLoadingIndicator(rawClass, resourceId, text));
 
       if (!isUseful) {
         continue;
@@ -1460,6 +1491,7 @@ export async function captureUiSnapshotWithContextInQueue(
 
 export interface CaptureSettledUiSnapshotOptions extends CaptureUiSnapshotOptions {
   readonly settleTimeoutMs?: number;
+  readonly waitForReady?: boolean;
   readonly quietMs?: number;
   readonly expectedPackage?: string;
   readonly sleep?: (ms: number) => Promise<void>;
@@ -1517,6 +1549,11 @@ export async function captureSettledUiSnapshotInQueue(
   const normalizedExpectedPackage =
     expectedPackage !== undefined && expectedPackage.length > 0 ? expectedPackage : undefined;
 
+  const waitForReady = options.waitForReady ?? settleTimeoutMs > 0;
+  const startMs = Date.now();
+  let daemonCapture: SettledUiSnapshotWithContext | undefined;
+  let daemonElapsedMs = 0;
+
   // Fast path: event-driven wait_settle on resident UiDaemon (when settleTimeoutMs > 0).
   if (settleTimeoutMs > 0 && options.uiDaemonManager !== undefined) {
     const effectiveEnv = options.env ?? options.guardOptions?.env;
@@ -1534,12 +1571,15 @@ export async function captureSettledUiSnapshotInQueue(
         const settleOpts: {
           timeoutMs: number;
           quietMs?: number;
+          waitLoading?: boolean;
+          minInteractiveNodes?: number;
           expectedPackage?: string;
           includeInvisible: boolean;
           rpcTimeoutMs?: number;
           env?: NodeJS.ProcessEnv;
         } = {
           timeoutMs: settleTimeoutMs,
+          ...(waitForReady ? { waitLoading: true, minInteractiveNodes: 1 } : {}),
           includeInvisible: false,
         };
         if (options.quietMs !== undefined) settleOpts.quietMs = options.quietMs;
@@ -1615,31 +1655,33 @@ export async function captureSettledUiSnapshotInQueue(
           }
           const after = (await assertUiAllowed(transport, serial, accessOptions)).windowContext;
           if (after && areUiWindowContextsEquivalent(before, after)) {
-            return {
-              ...result,
-              snapshot: convertDaemonTreeToUiSnapshot(serial, tree, { maxNodes }),
-              windowContext: after,
-              contextChangedDuringCapture: false,
-            };
+            result.snapshot = convertDaemonTreeToUiSnapshot(serial, tree, { maxNodes });
+            result.windowContext = after;
+            result.contextChangedDuringCapture = false;
           }
         }
-        return result;
+        if (
+          result.contextChangedDuringCapture || !waitForReady || daemonSettle.timedOut ||
+          assessUiReadiness(result.snapshot).ready
+        ) return result;
+        daemonCapture = result;
+        daemonElapsedMs = Math.max(0, daemonSettle.elapsedMs ?? 0);
       }
     }
   }
 
   const sleepImpl = options.sleep ?? defaultSleep;
-  let finalCapture = await captureUiSnapshotWithContextInQueue(transport, serial, options);
+  let finalCapture: UiSnapshotWithContext = daemonCapture ??
+    await captureUiSnapshotWithContextInQueue(transport, serial, options);
   let settleAbortedByError = false;
 
   if (settleTimeoutMs > 0) {
-    const useWallClock = options.sleep === undefined;
-    const startMs = useWallClock ? Date.now() : 0;
+    // Injected sleeps may advance virtual time faster than the wall clock.
     let accumulatedSleepMs = 0;
-    let nextDelayMs = 100;
+    let nextDelayMs = waitForReady && !assessUiReadiness(finalCapture.snapshot).ready ? 120 : 100;
 
     while (true) {
-      const elapsedMs = useWallClock ? Date.now() - startMs : accumulatedSleepMs;
+      const elapsedMs = Math.max(Date.now() - startMs, daemonElapsedMs + accumulatedSleepMs);
       const remainingMs = settleTimeoutMs - elapsedMs;
       if (remainingMs <= 0) {
         break;
@@ -1664,6 +1706,7 @@ export async function captureSettledUiSnapshotInQueue(
         doesWindowContextMatchPackage(nextCapture.windowContext, normalizedExpectedPackage);
       const settled =
         packageReady &&
+        (!waitForReady || assessUiReadiness(nextCapture.snapshot).ready) &&
         !nextCapture.contextChangedDuringCapture &&
         !finalCapture.contextChangedDuringCapture &&
         nextCapture.snapshot.stateHash === finalCapture.snapshot.stateHash;
@@ -1677,7 +1720,7 @@ export async function captureSettledUiSnapshotInQueue(
   return {
     ...finalCapture,
     settleAbortedByError,
-    usedDaemonWaitSettle: false,
+    usedDaemonWaitSettle: daemonCapture !== undefined,
   };
 }
 

@@ -1,5 +1,5 @@
 import { createServer, type AddressInfo, type Socket } from "node:net";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AdbNoneProtocolProcess,
   AdbServerClient,
@@ -441,6 +441,189 @@ describe("SerialQueue", () => {
   });
 });
 
+type ShellReply = {
+  out: ReadableStreamDefaultController<Uint8Array>;
+  err: ReadableStreamDefaultController<Uint8Array>;
+  end: string;
+  sync: string;
+};
+
+function fakePersistent(first?: (reply: ShellReply) => void | Promise<void>) {
+  const scripts: string[] = [];
+  const kill = vi.fn();
+  const disconnected = Promise.withResolvers<void>();
+  const spawn = vi.fn(async (command: string | readonly string[]) => {
+    if (command[0] !== "sh") return makeShellProcess({ stdout: makeChunkStream(["isolated"]) });
+    let out!: ShellReply["out"];
+    let err!: ShellReply["err"];
+    const stdout = new ReadableStream<Uint8Array>({ start(c) { out = c; } });
+    const stderr = new ReadableStream<Uint8Array>({ start(c) { err = c; } });
+    const stdin = new WritableStream<Uint8Array>({
+      write(bytes) {
+        const script = new TextDecoder().decode(bytes);
+        scripts.push(script);
+        const nonce = /__PALMO_END_([a-f0-9]{32})=%d__/.exec(script)?.[1];
+        if (!nonce || !script.includes("__PALMO_ERR_" + nonce + "__")) throw new Error("bad frame");
+        const end = "\n__PALMO_END_" + nonce + "=17__\n";
+        const sync = "\n__PALMO_ERR_" + nonce + "__\n";
+        if (first && scripts.length === 1) return first({ out, err, end, sync });
+        for (const byte of encoder.encode("ol\u00e1\n" + end)) out.enqueue(Uint8Array.of(byte));
+        for (const byte of encoder.encode("warn" + sync)) err.enqueue(Uint8Array.of(byte));
+      },
+    });
+    return {
+      stdin, stdout, stderr, exited: new Promise<number>(() => undefined), kill,
+    } as unknown as AdbShellProtocolProcess;
+  });
+  const session: AdbSessionLike = {
+    disconnected: disconnected.promise,
+    subprocess: { shellProtocol: { isSupported: true, spawn }, noneProtocol: { spawn: vi.fn() } },
+    close: vi.fn(async () => undefined),
+  };
+  const transport = new TangoAdbTransport({
+    client: { createAdb: async () => session, getDevices: vi.fn() },
+  });
+  return { transport, spawn, scripts, kill, disconnected };
+}
+
+describe("persistent shell", () => {
+  beforeEach(() => { vi.stubEnv("PALMO_PERSISTENT_SHELL", undefined); });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it("serializes, quotes and frames multiline commands with distinct nonces and a shared byte cap", async () => {
+    const { transport, spawn, scripts } = fakePersistent();
+    const results = await Promise.all([
+      transport.shell("S", "printf 'a'\nexit 17 # comment", { maxOutputBytes: 9 }),
+      transport.shell("S", ["echo", "second"]),
+    ]);
+    for (const result of results) {
+      expect(result).toEqual({ stdout: "ol\u00e1\n", stderr: "warn", exitCode: 17, truncated: false });
+    }
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(spawn.mock.calls[0]?.[0]).toEqual(["sh"]);
+    expect(scripts[0]).toContain("( eval 'printf '\\''a'\\''\nexit 17 # comment' ) </dev/null\n");
+    expect(scripts[0]).toContain("=%d__\\n' \"$?\"\n");
+    expect(scripts[0]).toContain("__\\n' >&2\n");
+    expect(new Set(scripts.map((s) => /__PALMO_END_(\w+)=/.exec(s)?.[1])).size).toBe(2);
+    await transport.close();
+  });
+
+  it("isolates concurrent and binary calls without disturbing an idle shell", async () => {
+    const { transport, spawn, scripts } = fakePersistent();
+    await transport.shell("S", "first");
+    expect((await transport.shell("S", "parallel", { allowConcurrent: true })).stdout).toBe("isolated");
+    expect((await transport.shellBinary("S", "binary")).stdout).toEqual(encoder.encode("isolated"));
+    await transport.shell("S", "last");
+    expect(spawn.mock.calls.map(([cmd]) => cmd)).toEqual([["sh"], ["parallel"], ["binary"]]);
+    expect(scripts).toHaveLength(2);
+    await transport.close();
+  });
+
+  it.each(["off", "0", "FaLsE"])("respects PALMO_PERSISTENT_SHELL=%s", async (value) => {
+    vi.stubEnv("PALMO_PERSISTENT_SHELL", value);
+    try {
+      const { transport, spawn } = fakePersistent();
+      await transport.shell("S", "once");
+      expect(spawn.mock.calls.map(([cmd]) => cmd)).toEqual([["once"]]);
+      await transport.close();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(["spawn", "missing stdin", "closed stdin"])("falls back before delivery on %s", async (mode) => {
+    const { transport, spawn } = fakePersistent();
+    spawn.mockImplementationOnce(async () => {
+      if (mode === "spawn") throw new Error("unsupported");
+      const proc = makeShellProcess({ exited: new Promise(() => undefined) });
+      if (mode === "closed stdin") await proc.stdin.close();
+      else Reflect.deleteProperty(proc, "stdin");
+      return proc;
+    });
+    expect((await transport.shell("S", "once")).stdout).toBe("isolated");
+    expect(spawn.mock.calls.map(([cmd]) => cmd)).toEqual([["sh"], ["once"]]);
+    await transport.close();
+  });
+
+  it.each(["EOF", "write", "duplicate out", "duplicate err", "split duplicate", "trailing", "invalid", "missing",
+    "timeout", "blocked write", "truncated"])("discards on %s without replay", async (mode) => {
+    vi.useFakeTimers();
+    try {
+      const { transport, spawn, scripts, kill } = fakePersistent(({ out, err, end, sync }) => {
+        switch (mode) {
+          case "EOF": return out.close();
+          case "write": throw makeConnectionRefusedError();
+          case "timeout": return;
+          case "missing": return out.enqueue(encoder.encode(end));
+          case "truncated": return out.enqueue(encoder.encode("123456"));
+          case "blocked write":
+            out.enqueue(encoder.encode(end));
+            err.enqueue(encoder.encode(sync));
+            return new Promise<void>(() => undefined);
+          case "split duplicate":
+            out.enqueue(encoder.encode(end));
+            err.enqueue(encoder.encode(sync));
+            return out.enqueue(encoder.encode(end));
+          case "duplicate out": return out.enqueue(encoder.encode(end + end));
+          case "duplicate err": return err.enqueue(encoder.encode(sync + sync));
+          case "trailing": return err.enqueue(encoder.encode(sync + "extra"));
+          case "invalid": return out.enqueue(encoder.encode(end.replace("=17", "=999")));
+        }
+      });
+      const call = transport.shell("S", "input tap 1 2", { timeoutMs: 50, maxOutputBytes: 5 });
+      const timeout = ["timeout", "missing", "blocked write"].includes(mode);
+      const check = mode === "truncated"
+        ? expect(call).resolves.toEqual({ stdout: "12345", stderr: "", truncated: true, exitCode: null })
+        : expect(call).rejects.toMatchObject({ code: timeout ? "SHELL_TIMEOUT" : "ADB_COMMAND_FAILED" });
+      await vi.advanceTimersByTimeAsync(timeout ? 50 : 0);
+      await check;
+      expect(kill).toHaveBeenCalledTimes(1);
+      expect((await transport.shell("S", "next")).stdout).toBe("ol\u00e1\n");
+      expect(spawn.mock.calls.map(([cmd]) => cmd)).toEqual([["sh"], ["sh"]]);
+      expect(scripts).toHaveLength(2);
+      expect(scripts[1]).toContain("next");
+      await transport.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects an in-flight command immediately on close", async () => {
+    const started = Promise.withResolvers<void>();
+    const { transport, kill, spawn } = fakePersistent(() => started.resolve());
+    const check = expect(transport.shell("S", "wait")).rejects.toMatchObject({
+      code: "ADB_COMMAND_FAILED", retryable: false,
+    });
+    await started.promise;
+    await transport.close();
+    await check;
+    expect(kill).toHaveBeenCalledTimes(1);
+    expect(spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears idle timers on expiry, session disconnect and close", async () => {
+    vi.useFakeTimers();
+    try {
+      const { transport, kill, disconnected } = fakePersistent();
+      await transport.shell("S", "one");
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(kill).toHaveBeenCalledTimes(1);
+      await transport.shell("S", "two");
+      disconnected.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(kill).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+      const another = fakePersistent();
+      await another.transport.shell("S", "three");
+      await another.transport.close();
+      expect(another.kill).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("TangoAdbTransport", () => {
   it("requests all device states including offline and maps transportId safely to string", async () => {
     const getDevices = vi.fn(async () => [
@@ -582,6 +765,7 @@ describe("TangoAdbTransport", () => {
     };
 
     const transport = new TangoAdbTransport({
+      persistentShell: false, // Exercise the one-shot process contract.
       client: {
         getDevices: vi.fn(async () => [makeServerDevice("S1")]),
         createAdb: vi.fn(async () => session),
@@ -666,6 +850,7 @@ describe("TangoAdbTransport", () => {
     };
 
     const transport = new TangoAdbTransport({
+      persistentShell: false, // Exercise the one-shot process contract.
       client: {
         getDevices: vi.fn(async () => [makeServerDevice("HANG")]),
         createAdb: vi.fn(async () => session),
@@ -713,6 +898,7 @@ describe("TangoAdbTransport", () => {
     };
 
     const transport = new TangoAdbTransport({
+      persistentShell: false, // Exercise the one-shot process contract.
       client: {
         getDevices: vi.fn(async () => [makeServerDevice("CAP")]),
         createAdb: vi.fn(async () => session),
@@ -824,6 +1010,7 @@ describe("TangoAdbTransport", () => {
       };
 
       const transport = new TangoAdbTransport({
+        persistentShell: false, // Exercise the one-shot process contract.
         client: {
           getDevices: vi.fn(async () => [makeServerDevice("MANY_CHUNKS")]),
           createAdb: vi.fn(async () => session),

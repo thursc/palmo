@@ -18,6 +18,7 @@ import {
 } from "../../src/core/ui/scrcpy.js";
 import { UiDaemonManager } from "../../src/core/ui/ui-daemon.js";
 import { UiSnapshotCache } from "../../src/core/ui/snapshot.js";
+import * as snapshots from "../../src/core/ui/snapshot.js";
 import { runStdioMcpServer } from "../../src/mcp/index.js";
 import {
   createPalmoMcpServer,
@@ -119,6 +120,7 @@ interface MockDeviceState {
 
 function createMockTransport(options?: {
   devices?: readonly AdbDeviceSummary[];
+  uiXmlAfterTap?: string;
 }): {
   readonly transport: AdbTransport;
   readonly state: MockDeviceState;
@@ -264,6 +266,9 @@ function createMockTransport(options?: {
         return { stdout: "", stderr: "", exitCode: 0, truncated: false };
       }
       if (cmd.startsWith("input ")) {
+        if (cmd.startsWith("input tap ") && options?.uiXmlAfterTap !== undefined) {
+          state.uiXml = options.uiXmlAfterTap;
+        }
         return { stdout: "", stderr: "", exitCode: 0, truncated: false };
       }
       if (cmd.startsWith("pm list packages")) {
@@ -594,6 +599,21 @@ describe("Palmo MCP server (stdio tools contract)", () => {
 
       expect(listed.tools).toHaveLength(10);
       expect(names).toEqual([...EXPECTED_SPEC_TOOL_NAMES]);
+      const launch = listed.tools.find(tool => tool.name === "app_manage");
+      const act = listed.tools.find(tool => tool.name === "ui_act");
+      const inspect = listed.tools.find(tool => tool.name === "ui_snapshot");
+      expect(launch?.description).toContain('action="launch", query="<app>", thenSnapshot=true');
+      expect(launch?.inputSchema.properties).toMatchObject({
+        settleTimeoutMs: { description: expect.stringContaining("5000") },
+      });
+      expect(act?.description).toMatch(/avoid fixed wait/i);
+      expect(act?.description).toContain("auto-settle");
+      expect(act?.inputSchema.properties).toMatchObject({
+        actions: { description: expect.stringMatching(/scrollToText.*tapAndWaitChange/) },
+        settleTimeoutMs: { description: expect.stringMatching(/auto-settle.*0 to skip/) },
+      });
+      expect(inspect?.description).toContain("thenSnapshot=true");
+      expect(inspect?.description).toContain('mode="screenshot" only');
 
       for (const tool of listed.tools) {
         expect(tool.description?.trim().length).toBeGreaterThan(10);
@@ -1032,6 +1052,49 @@ describe("Palmo MCP server (stdio tools contract)", () => {
     }
   });
 
+  it("executes scrollToText and tapAndWaitChange in a single ui_act call", async () => {
+    const { transport, state } = createMockTransport({ uiXmlAfterTap: SAMPLE_UI_XML_AFTER });
+    const { client, close } = await connectTestClient({ transport });
+    try {
+      const result = await client.callTool({
+        name: "ui_act",
+        arguments: {
+          driver: "adb",
+          actions: [
+            { type: "scrollToText", text: "Continue", maxSwipes: 1 },
+            { type: "tapAndWaitChange", text: "Continue", waitForText: "Done" },
+          ],
+        },
+      });
+      expect(result.isError).not.toBe(true);
+      expect(getSingleTextJson(result)).toMatchObject({
+        executedCount: 2,
+        steps: [{ type: "scrollToText", ref: "e1" }, { type: "tapAndWaitChange" }],
+      });
+      expect(state.shellCommands.filter((cmd) => cmd.startsWith("input "))).toEqual([
+        "input tap 200 240",
+      ]);
+    } finally {
+      await close();
+    }
+  });
+
+  it.each([
+    { type: "scrollToText", text: "Continue", maxSwipes: 0 },
+    { type: "tapAndWaitChange", text: "Continue", ref: "e1" },
+  ])("rejects invalid $type arguments before ui_act sends commands", async (action) => {
+    const { transport, state } = createMockTransport();
+    const { client, close } = await connectTestClient({ transport });
+    try {
+      const result = await client.callTool({ name: "ui_act", arguments: { actions: [action] } });
+      expect(result.isError).toBe(true);
+      expect(getSingleTextJson(result)).toMatchObject({ error: { code: "INVALID_ARGUMENTS" } });
+      expect(state.shellCommands).toEqual([]);
+    } finally {
+      await close();
+    }
+  });
+
   it("executes ui_snapshot (snapshot + native image screenshot) and ui_act with strict guard and staleness checks", async () => {
     const { transport, state } = createMockTransport();
     const { client, close } = await connectTestClient({ transport });
@@ -1140,6 +1203,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
           actions: [{ type: "tap", ref: "e1" }],
           expectedStateHash: snapPayload.stateHash,
           thenSnapshot: true,
+          settleTimeoutMs: 0,
           format: "full",
         },
       });
@@ -1164,6 +1228,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
         arguments: {
           actions: [{ type: "tap", ref: "e1" }],
           thenSnapshot: true,
+          settleTimeoutMs: 0,
           format: "full",
         },
       });
@@ -2247,6 +2312,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
         } else {
           expect(deviceDesc).toContain("device_list");
           expect(deviceDesc).toContain("PALMO_DEVICE");
+          expect(deviceDesc).toContain("skip device_list");
         }
       }
 
@@ -2578,6 +2644,27 @@ describe("MCP Phase 3 turbo launch & semantic actions", () => {
 });
 
 describe("Phase 4 launch and snapshot deltas", () => {
+  it("budgets 5 seconds for launch snapshots and preserves explicit zero", async () => {
+    const { transport } = createMockTransport();
+    const { client, close } = await connectTestClient({ transport, dataDir: createTempDir() });
+    // Check the adapter's budget without running the settle timer.
+    const capture = vi.spyOn(snapshots, "captureSettledUiSnapshot")
+      .mockImplementation(snapshots.captureUiSnapshot);
+    try {
+      for (const options of [{}, { settleTimeoutMs: 0 }]) {
+        const result = await client.callTool({
+          name: "app_manage",
+          arguments: { action: "launch", packageName: "com.example.user", thenSnapshot: true, ...options },
+        });
+        expect(getSingleTextJson(result)).toMatchObject({ launched: true, snapshot: expect.any(Object) });
+      }
+      expect(capture.mock.calls.map(call => call[2]?.settleTimeoutMs)).toEqual([5_000, 0]);
+    } finally {
+      capture.mockRestore();
+      await close();
+    }
+  });
+
   it("warms both managers only for thenSnapshot, without waiting for scrcpy or requiring a daemon", async () => {
     const { transport, state } = createMockTransport();
     const dataDir = createTempDir();

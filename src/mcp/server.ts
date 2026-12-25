@@ -96,6 +96,7 @@ import {
   type UiSnapshotFormat,
 } from "../core/ui/snapshot.js";
 import {
+  DEFAULT_LAUNCH_SETTLE_TIMEOUT_MS,
   DEFAULT_UI_SETTLE_TIMEOUT_MS,
   UiDaemonManager,
 } from "../core/ui/ui-daemon.js";
@@ -152,7 +153,7 @@ const UiDriverSchema = z.enum(UI_DRIVERS);
 const UiSnapshotFormatSchema = z.enum(["compact", "full"]);
 
 const TARGET_DEVICE_DESCRIPTION =
-  "Target device serial from device_list (recommended to pin on every call; falls back to PALMO_DEVICE or the sole connected device when omitted).";
+  "With one device, omit device and skip device_list. PALMO_DEVICE also selects the target automatically. Use device_list only for multiple devices or after AMBIGUOUS_DEVICE, then pass the intended serial.";
 
 const DeviceListInputSchema = z
   .object({
@@ -212,7 +213,7 @@ const AppManageInputSchema = z
       .max(10_000, "settleTimeoutMs must be at most 10000.")
       .optional()
       .describe(
-        `For action="launch" with thenSnapshot=true: UI settle wait budget in ms (default: ${DEFAULT_UI_SETTLE_TIMEOUT_MS}).`,
+        `Launch with thenSnapshot=true waits up to ${DEFAULT_LAUNCH_SETTLE_TIMEOUT_MS} ms by default for interactive content. Set 0 to skip auto-settle.`,
       ),
     guardMode: GuardModeSchema.optional().describe(
       'Privacy guard mode when action="launch" and thenSnapshot=true: "strict" (default) or "open" (blocked when PALMO_FORCE_STRICT=1).',
@@ -229,7 +230,7 @@ const DebloatInputSchema = z
         'Debloat action: "sync" updates local UAD-ng catalog, "dry-run" (default) previews safe removals, "apply" executes with undo history.',
       ),
     device: OptionalNonEmptyStringSchema.describe(
-      'Target device serial from device_list (recommended to pin on every call; falls back to PALMO_DEVICE or the sole connected device; not applicable to action="sync").',
+      `${TARGET_DEVICE_DESCRIPTION} Not applicable to action="sync".`,
     ),
     includeAdvanced: z
       .boolean()
@@ -335,7 +336,7 @@ const UndoInputSchema = z
       "History record ID returned by debloat, profile_apply, or storage_manage.",
     ),
     device: OptionalNonEmptyStringSchema.describe(
-      "Target device serial from device_list (recommended to pin; falls back to PALMO_DEVICE or the sole connected device and must match the recorded serial).",
+      `${TARGET_DEVICE_DESCRIPTION} The target must match the recorded serial.`,
     ),
   })
   .strict();
@@ -396,7 +397,7 @@ const UiActInputSchema = z
       "For compact thenSnapshot, compare with expectedStateHash or the latest compatible pre-action snapshot.",
     ),
     actions: UiActionBatchSchema.describe(
-      "Ordered batch of UI actions (tap, tapText, type, typeInto, waitForText, waitSettle, swipe, key, wait), between 1 and 50 items. Use waitSettle between semantic actions across screens in the same package.",
+      "Batch 1–50 actions in one turn. Prefer tapText, typeInto, scrollToText for off-screen text and tapAndWaitChange to verify a screen change. Use waitForText or waitSettle between steps. Avoid fixed wait delays.",
     ),
     expectedStateHash: OptionalNonEmptyStringSchema.describe(
       "Optional stateHash from ui_snapshot; aborts with STALE_UI_STATE if the screen changed. Reserve for sensitive or irreversible actions.",
@@ -412,7 +413,7 @@ const UiActInputSchema = z
       .max(10_000, "settleTimeoutMs must be at most 10000.")
       .optional()
       .describe(
-        "Optional adaptive UI settle budget in ms when thenSnapshot=true; polls briefly until two consecutive snapshots share the same stateHash.",
+        `With thenSnapshot=true, smart auto-settle skips splash/loading screens after navigation, taps or submit (default budget ${DEFAULT_UI_SETTLE_TIMEOUT_MS} ms). Set 0 to skip. Avoid fixed wait delays.`,
       ),
     device: OptionalNonEmptyStringSchema.describe(TARGET_DEVICE_DESCRIPTION),
     guardMode: GuardModeSchema.default("strict").describe(
@@ -891,7 +892,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   registerPalmoTool({
     name: "app_manage",
     description:
-      "Manage apps directly via ADB: list installed packages, install a local APK, launch by packageName or fuzzy query (optionally with thenSnapshot=true), force-stop a package, or open a safe http(s) URL.",
+      'Open an app in one call: action="launch", query="<app>", thenSnapshot=true. Skip device_list on a single device. Resolves the package by name, warms UI daemons and waits past splash/loading for interactive content within budget. Also supports launch by packageName, list, local APK install, force-stop and HTTP(S) URLs.',
     schema: AppManageInputSchema,
     annotations: {
       readOnlyHint: false,
@@ -1031,7 +1032,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
               );
               const settleOpts: CaptureSettledUiSnapshotOptions = {
                 expectedPackage: launchResult.packageName,
-                settleTimeoutMs: args.settleTimeoutMs ?? DEFAULT_UI_SETTLE_TIMEOUT_MS,
+                settleTimeoutMs: args.settleTimeoutMs ?? DEFAULT_LAUNCH_SETTLE_TIMEOUT_MS,
                 guardOptions,
                 snapshotCache,
                 uiDaemonManager: getUiDaemonManager(),
@@ -1492,7 +1493,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   registerPalmoTool({
     name: "ui_snapshot",
     description:
-      'Capture a compact clickable UI element tree (e1..eN + stateHash) in "snapshot" mode (default) or an on-demand resized PNG in "screenshot" mode, enforcing strict privacy guard by default.',
+      'Inspect the current screen without acting. app_manage launch and ui_act with thenSnapshot=true already return a compact tree (e1..eN + stateHash). Use mode="screenshot" only when text and tree are insufficient. Strict privacy guard by default.',
     schema: UiSnapshotInputSchema,
     annotations: {
       readOnlyHint: true,
@@ -1618,7 +1619,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   registerPalmoTool({
     name: "ui_act",
     description:
-      "Execute a batch of UI actions (tap, tapText, type, typeInto, waitForText, waitSettle, swipe, key, wait) with waitSettle between same-package screens, semantic targeting, optional expectedStateHash check, strict privacy guard by default, and optional event-settled post-action snapshot.",
+      "Avoid fixed wait delays. Batch tapText, typeInto, scrollToText (find off-screen text without repeated swipes), tapAndWaitChange (verify a screen change), waitForText and waitSettle in one turn. thenSnapshot=true uses smart auto-settle after navigation, taps or submit to skip splash/loading screens. Set settleTimeoutMs=0 only to opt out. Strict guard by default.",
     schema: UiActInputSchema,
     annotations: {
       readOnlyHint: false,

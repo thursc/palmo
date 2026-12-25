@@ -17,6 +17,7 @@ import { PalmoError } from "../types.js";
 import {
   DEFAULT_MAX_UI_NODES,
   computeUiStateHash,
+  isUiLoadingIndicator,
   simplifyAndroidClassName,
   type UiBounds,
   type UiElement,
@@ -30,6 +31,7 @@ export const DEFAULT_UI_DAEMON_TIMEOUT_MS = 3_000;
 export const DEFAULT_UI_DAEMON_PUSH_TIMEOUT_MS = 10_000;
 export const DEFAULT_UI_DAEMON_IDLE_TIMEOUT_MS = 30_000;
 export const DEFAULT_UI_SETTLE_TIMEOUT_MS = 2_500;
+export const DEFAULT_LAUNCH_SETTLE_TIMEOUT_MS = 5_000;
 export const DEFAULT_UI_SETTLE_QUIET_MS = 180;
 export const MIN_UI_SETTLE_QUIET_MS = 50;
 export const MAX_UI_SETTLE_QUIET_MS = 1_000;
@@ -73,6 +75,7 @@ export interface UiDaemonPingResponse {
   readonly op: "ping";
   readonly id?: number;
   readonly protocolVersion?: number;
+  readonly supportsSmartSettle?: boolean;
   readonly sdkInt?: number;
   readonly events?: boolean;
   readonly clearCacheMode?: string;
@@ -89,7 +92,26 @@ export interface UiDaemonWindowResponse {
   readonly elapsedMs: number;
 }
 
-export interface UiDaemonTreeResponse {
+interface UiDaemonMetrics {
+  readonly interactiveNodes?: number;
+  readonly textNodes?: number;
+  readonly loadingIndicators?: number;
+}
+
+function parseMetrics(raw: Record<string, unknown>): UiDaemonMetrics {
+  const metrics: Partial<Record<keyof UiDaemonMetrics, number>> = {};
+  for (const key of ["interactiveNodes", "textNodes", "loadingIndicators"] as const) {
+    const value = raw[key];
+    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) metrics[key] = value;
+  }
+  return metrics;
+}
+
+const SETTLE_REASONS = [
+  "settled", "package_mismatch", "loading_timeout", "empty_timeout", "events_disabled", "timeout",
+] as const;
+
+export interface UiDaemonTreeResponse extends UiDaemonMetrics {
   readonly ok: true;
   readonly op: "tree";
   readonly id?: number;
@@ -102,7 +124,8 @@ export interface UiDaemonTreeResponse {
   readonly nodes: readonly UiDaemonNode[];
 }
 
-export interface UiDaemonWaitSettleResponse {
+export interface UiDaemonWaitSettleResponse extends UiDaemonMetrics {
+  readonly settleReason?: (typeof SETTLE_REASONS)[number];
   readonly ok: true;
   readonly op: "wait_settle";
   readonly id?: number;
@@ -545,7 +568,8 @@ export function convertDaemonTreeToUiSnapshot(
       scrollable ||
       checkable ||
       text.trim().length > 0 ||
-      contentDesc.trim().length > 0;
+      contentDesc.trim().length > 0 ||
+      (enabled && isUiLoadingIndicator(rawClass, resourceId, text));
 
     if (!isUseful) {
       continue;
@@ -858,6 +882,10 @@ export class UiDaemonSession {
     return this.#protocolVersion;
   }
 
+  get supportsSmartSettle(): boolean {
+    return (this.#protocolVersion ?? 0) >= 3;
+  }
+
   get supportsWaitSettle(): boolean {
     if (this.#waitSettleSupported !== null) {
       return this.#waitSettleSupported;
@@ -879,6 +907,7 @@ export class UiDaemonSession {
       op: "ping";
       id?: number;
       protocolVersion?: number;
+      supportsSmartSettle: boolean;
       sdkInt?: number;
       events?: boolean;
       clearCacheMode?: string;
@@ -886,6 +915,7 @@ export class UiDaemonSession {
     } = {
       ok: true,
       op: "ping",
+      supportsSmartSettle: typeof raw.protocolVersion === "number" && raw.protocolVersion >= 3,
       elapsedMs: typeof raw.elapsedMs === "number" ? raw.elapsedMs : 0,
     };
     if (typeof raw.id === "number") resp.id = raw.id;
@@ -975,6 +1005,7 @@ export class UiDaemonSession {
     } = {
       ok: true,
       op: "tree",
+      ...parseMetrics(raw),
       package: typeof raw.package === "string" ? raw.package : "",
       activity: typeof raw.activity === "string" ? raw.activity : "",
       rotation:
@@ -997,6 +1028,8 @@ export class UiDaemonSession {
     options: {
       readonly timeoutMs?: number;
       readonly quietMs?: number;
+      readonly waitLoading?: boolean;
+      readonly minInteractiveNodes?: number;
       readonly expectedPackage?: string;
       readonly includeInvisible?: boolean;
       readonly maxNodes?: number;
@@ -1040,6 +1073,17 @@ export class UiDaemonSession {
       quietMs,
       includeInvisible: options.includeInvisible === true,
     };
+    if (this.supportsSmartSettle) {
+      if (options.waitLoading !== undefined) payload.waitLoading = options.waitLoading;
+      if (options.minInteractiveNodes !== undefined) {
+        if (!Number.isSafeInteger(options.minInteractiveNodes) || options.minInteractiveNodes < 0) {
+          throw new PalmoError({
+            code: "INVALID_ARGUMENTS", message: "Invalid wait_settle minInteractiveNodes.", retryable: false,
+          });
+        }
+        payload.minInteractiveNodes = options.minInteractiveNodes;
+      }
+    }
     const expectedPackage = options.expectedPackage?.trim();
     if (expectedPackage !== undefined && expectedPackage.length > 0) {
       payload.expectedPackage = expectedPackage;
@@ -1066,6 +1110,7 @@ export class UiDaemonSession {
       ok: true;
       op: "wait_settle";
       id?: number;
+      settleReason?: (typeof SETTLE_REASONS)[number];
       package: string;
       activity: string;
       rotation: number | null;
@@ -1079,6 +1124,7 @@ export class UiDaemonSession {
     } = {
       ok: true,
       op: "wait_settle",
+      ...parseMetrics(raw),
       package: typeof raw.package === "string" ? raw.package : "",
       activity: typeof raw.activity === "string" ? raw.activity : "",
       rotation:
@@ -1093,6 +1139,8 @@ export class UiDaemonSession {
       nodes,
     };
     if (typeof raw.truncated === "boolean") resp.truncated = raw.truncated;
+    const reason = SETTLE_REASONS.find((value) => value === raw.settleReason);
+    if (reason !== undefined) resp.settleReason = reason;
     if (typeof raw.settled === "boolean") resp.settled = raw.settled;
     if (typeof raw.timedOut === "boolean") resp.timedOut = raw.timedOut;
     if (typeof raw.eventsEnabled === "boolean") resp.eventsEnabled = raw.eventsEnabled;
@@ -1715,6 +1763,8 @@ export class UiDaemonManager {
     options: {
       readonly timeoutMs?: number;
       readonly quietMs?: number;
+      readonly waitLoading?: boolean;
+      readonly minInteractiveNodes?: number;
       readonly expectedPackage?: string;
       readonly includeInvisible?: boolean;
       readonly maxNodes?: number;
@@ -1739,25 +1789,7 @@ export class UiDaemonManager {
     }
 
     try {
-      const settleOpts: {
-        timeoutMs?: number;
-        quietMs?: number;
-        expectedPackage?: string;
-        includeInvisible?: boolean;
-        maxNodes?: number;
-        rpcTimeoutMs?: number;
-      } = {};
-      if (options.timeoutMs !== undefined) settleOpts.timeoutMs = options.timeoutMs;
-      if (options.quietMs !== undefined) settleOpts.quietMs = options.quietMs;
-      if (options.expectedPackage !== undefined) {
-        settleOpts.expectedPackage = options.expectedPackage;
-      }
-      if (options.includeInvisible !== undefined) {
-        settleOpts.includeInvisible = options.includeInvisible;
-      }
-      if (options.maxNodes !== undefined) settleOpts.maxNodes = options.maxNodes;
-      if (options.rpcTimeoutMs !== undefined) settleOpts.rpcTimeoutMs = options.rpcTimeoutMs;
-
+      const { env: _env, ...settleOpts } = options;
       const result = await session.waitSettle(settleOpts);
       if (this.#sessions.get(serial) === session && session.isOpen) {
         this.#resetIdleTimer(serial, session);

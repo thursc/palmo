@@ -16,6 +16,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as uiActions from "../../src/core/ui/actions.js";
 
 import {
   MAX_ACT_ACTIONS_BYTES,
@@ -1139,6 +1140,10 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
     expect(helpRes.stdout).toContain("--allow-ui");
     expect(helpRes.stdout).toContain("--expected-hash");
     expect(helpRes.stdout).toContain("--then-snapshot");
+    expect(helpRes.stdout).toContain("--settle-timeout-ms <ms>");
+    expect(helpRes.stdout).toContain("auto-settle");
+    expect(helpRes.stdout).toContain("scrollToText");
+    expect(helpRes.stdout).toContain("tapAndWaitChange");
     expect(helpRes.stdout).toContain("waitSettle");
     expect(helpRes.stdout).toContain("--compact");
     expect(helpRes.stdout).toContain("--actions <json|->");
@@ -1334,6 +1339,20 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
     });
     expect(closeSpy).toHaveBeenCalledTimes(9);
 
+    const runActions = vi.spyOn(uiActions, "runUiActions");
+    try {
+      for (const flags of [["--settle-timeout-ms", "0"], ["--settle-timeout-ms=10000"]]) {
+        const res = await runCli(
+          ["act", "--actions", '[{"type":"waitSettle","timeoutMs":0}]', "--then-snapshot", ...flags],
+          { createTransport: () => transport, dataDir: dir, env: {} },
+        );
+        expect(res.exitCode).toBe(0);
+      }
+      expect(runActions.mock.calls.map(call => call[2].settleTimeoutMs)).toEqual([0, 10_000]);
+    } finally {
+      runActions.mockRestore();
+    }
+
     // 5. PALMO_FORCE_STRICT=1 blocks --mode open on snap, screenshot, and act while allowing strict mode
     const forceEnv = { PALMO_FORCE_STRICT: "1" };
     const forcedSnap = await runCli(["snap", "--mode", "open", "--json"], {
@@ -1432,6 +1451,9 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
       ["info", "--mode", "open", "--json"],
       ["info", "--lock-ui", "--json"],
       ["screenshot", "--then-snapshot", "--json"],
+      ["snap", "--settle-timeout-ms", "0", "--json"],
+      ...["", "-1", "1.5", "10001", "abc"].map(value =>
+        ["act", "--actions", '[{"type":"waitSettle"}]', "--settle-timeout-ms=" + value, "--json"]),
     ];
 
     for (const args of invalidUiArgs) {

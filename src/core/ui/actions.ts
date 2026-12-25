@@ -105,12 +105,16 @@ function hasDisallowedTypeChars(value: string): boolean {
   return false;
 }
 
+const NAVIGATION_KEY = /^(?:(?:KEYCODE_)?(?:ENTER|BACK|HOME|SEARCH|TAB)|66|4|3|84)$/;
+
 const AndroidKeySchema = z
   .union([z.string(), z.number().int().min(0).max(999)])
   .transform((value, ctx): string => {
     if (typeof value === "number") {
       return String(value);
     }
+    const navigationKey = value.trim().toUpperCase();
+    if (NAVIGATION_KEY.test(navigationKey)) return navigationKey;
     const normalizedNotification = normalizeNotificationKeyVariant(value);
     if (normalizedNotification !== null) {
       return normalizedNotification;
@@ -303,9 +307,37 @@ const WaitActionSchema = z
   })
   .strict();
 
+const MatchTextSchema = z.string().trim().min(1).max(MAX_TEXT_MATCH_LENGTH);
+
+const ScrollToTextActionSchema = z.strictObject({
+  type: z.literal("scrollToText"),
+  text: MatchTextSchema,
+  exact: z.boolean().default(false),
+  direction: z.enum(["down", "up", "left", "right"]).default("down"),
+  maxSwipes: z.number().int().min(1).max(15).default(6),
+  tapOnFound: z.boolean().default(false),
+  swipeDurationMs: z.number().int().min(1).max(MAX_SWIPE_DURATION_MS).default(300),
+});
+
+const TapAndWaitChangeActionSchema = z.strictObject({
+  type: z.literal("tapAndWaitChange"),
+  ref: z.string().regex(UI_REF_RE).optional(),
+  text: MatchTextSchema.optional(),
+  exact: z.boolean().optional(),
+  index: z.number().int().min(0).max(MAX_TEXT_MATCH_INDEX).optional(),
+  timeoutMs: z.number().int().min(MIN_WAIT_FOR_TEXT_MS).max(MAX_WAIT_MS).default(DEFAULT_WAIT_FOR_TEXT_MS),
+  waitForText: MatchTextSchema.optional(),
+}).superRefine(({ ref, text }, ctx) => {
+  if ((ref === undefined) === (text === undefined)) {
+    ctx.addIssue({ code: "custom", message: "tapAndWaitChange requires exactly one of ref or text." });
+  }
+});
+
 export const UiActionSchema = z.discriminatedUnion("type", [
   TapActionSchema,
   TapTextActionSchema,
+  ScrollToTextActionSchema,
+  TapAndWaitChangeActionSchema,
   TypeActionSchema,
   TypeIntoActionSchema,
   WaitForTextActionSchema,
@@ -425,7 +457,15 @@ function assertInputCommandSucceeded(
   }
 }
 
-type SemanticActionType = "tapText" | "typeInto" | "waitForText" | "waitSettle";
+type SemanticActionType = "tapText" | "typeInto" | "waitForText" | "waitSettle"
+  | "scrollToText" | "tapAndWaitChange";
+
+function shouldAutoSettle(action: UiAction): boolean {
+  return action.type === "tap" || action.type === "tapText" ||
+    action.type === "scrollToText" || action.type === "tapAndWaitChange" ||
+    (action.type === "typeInto" && action.submit === true) ||
+    (action.type === "key" && NAVIGATION_KEY.test(action.key));
+}
 
 const MAX_REF_CENTER_DRIFT_PX = 24;
 const MAX_REF_SIZE_DRIFT_RATIO = 0.25;
@@ -471,6 +511,32 @@ function boundsContainWithTolerance(outer: UiBounds, inner: UiBounds): boolean {
 
 function boundsArea(bounds: UiBounds): number {
   return Math.max(0, bounds.right - bounds.left) * Math.max(0, bounds.bottom - bounds.top);
+}
+
+function scrollGesture(
+  elements: readonly UiElement[],
+  direction: z.output<typeof ScrollToTextActionSchema>["direction"],
+): [number, number, number, number] {
+  let container: UiBounds | undefined;
+  let width = 0;
+  let height = 0;
+  for (const { bounds, scrollable } of elements) {
+    width = Math.max(width, bounds.right);
+    height = Math.max(height, bounds.bottom);
+    if (scrollable && boundsArea(bounds) > (container ? boundsArea(container) : 0)) {
+      container = bounds;
+    }
+  }
+  const left = Math.max(0, container?.left ?? 0);
+  const top = Math.max(0, container?.top ?? 0);
+  const right = container?.right ?? (width || 1080);
+  const bottom = container?.bottom ?? (height || 2400);
+  const x = (fraction: number) => Math.round(left + (right - left) * fraction);
+  const y = (fraction: number) => Math.round(top + (bottom - top) * fraction);
+  const start = direction === "down" || direction === "right" ? 0.75 : 0.25;
+  return direction === "down" || direction === "up"
+    ? [x(0.5), y(start), x(0.5), y(1 - start)]
+    : [x(start), y(0.5), x(1 - start), y(0.5)];
 }
 
 function findNearestClickableAncestor(
@@ -868,17 +934,16 @@ export async function runUiActions(
 
   const device = await resolveDevice(transport, serial, options.env ?? options.guardOptions?.env);
 
+  let tapChangeSent = false;
   return transport.enqueue(device.serial, async () => {
-    const anyActionUsesRef = actions.some(
-      (action) =>
-        (action.type === "tap" || action.type === "type" || action.type === "typeInto") &&
-        action.ref !== undefined,
-    );
+    const anyActionUsesRef = actions.some(action => "ref" in action && action.ref !== undefined);
     const needsInitialSnapshot = expectedStateHash !== undefined || anyActionUsesRef;
 
     let initialSnapshot: UiSnapshot | null = null;
     let baseStateHash: string | null = null;
     let baseWindowContext: UiWindowContext | null = null;
+    let refsInvalidated = false;
+    let navigationStep = -1;
     let hasMutated = false;
     let stateDirty = false;
     let guardFresh = false;
@@ -895,7 +960,8 @@ export async function runUiActions(
       ref?: string,
       allowSamePackageTransition = false,
     ): void => {
-      const baseline = allowSamePackageTransition ? baseWindowContext : initialWindowContext;
+      const useSemanticContext = allowSamePackageTransition && actionType !== "type" && actionType !== "key";
+      const baseline = useSemanticContext ? baseWindowContext : initialWindowContext;
       if (
         accessOptions.mode !== "strict" ||
         baseline === null ||
@@ -992,8 +1058,15 @@ export async function runUiActions(
     const resolveRefElement = async (
       ref: string,
       stepIndex: number,
-      actionType: "tap" | "type" | "typeInto",
-    ): Promise<UiElement> => {
+      actionType: "tap" | "type" | "typeInto" | "tapAndWaitChange",
+    ): Promise<{ element: UiElement; hash: string }> => {
+      if (refsInvalidated) {
+        throw new PalmoError({
+          code: "STALE_UI_STATE",
+          message: `Batch refs expired after package change before step ${stepIndex + 1} (${actionType} ref=${ref}) after ${executedSteps.length} executed step(s). Re-capture snapshot and retry.`,
+          retryable: true,
+        });
+      }
       const original = initialSnapshot?.elements.find((element) => element.ref === ref);
       if (original === undefined) {
         throw new PalmoError({
@@ -1003,8 +1076,8 @@ export async function runUiActions(
         });
       }
 
-      if (!stateDirty) {
-        return original;
+      if (!stateDirty && initialSnapshot !== null) {
+        return { element: original, hash: initialSnapshot.stateHash };
       }
 
       const refreshed = await captureUiSnapshotWithContextInQueue(
@@ -1066,7 +1139,7 @@ export async function runUiActions(
         lastKnownWindowContext = refreshed.windowContext;
       }
       stateDirty = false;
-      return resolved;
+      return { element: resolved, hash: refreshed.snapshot.stateHash };
     };
 
     const acquireScrcpySession = async (
@@ -1181,8 +1254,8 @@ export async function runUiActions(
 
     const resolvedMaxNodes = options.maxNodes ?? DEFAULT_MAX_UI_NODES;
 
+    let usedCache = false;
     if (needsInitialSnapshot) {
-      let usedCache = false;
       const cached = options.snapshotCache?.get(device.serial);
       if (
         cached !== undefined &&
@@ -1194,7 +1267,7 @@ export async function runUiActions(
       ) {
         const allRefsPresent = actions.every(
           (action) =>
-            (action.type !== "tap" && action.type !== "type" && action.type !== "typeInto") ||
+            !("ref" in action) ||
             action.ref === undefined ||
             cached.snapshot.elements.some((element) => element.ref === action.ref),
         );
@@ -1287,16 +1360,33 @@ export async function runUiActions(
       captured: UiSnapshotWithContext,
       stepIndex: number,
       actionType: SemanticActionType,
+      postTap = false,
     ): void => {
-      if (captured.contextChangedDuringCapture) {
+      if (captured.contextChangedDuringCapture && !postTap) {
         throw new PalmoError({
           code: "STALE_UI_STATE",
           message: `UI window/activity context changed during live snapshot capture in step ${stepIndex + 1} (${actionType}) after ${executedSteps.length} executed step(s). Re-capture snapshot and retry.`,
           retryable: true,
         });
       }
-      // Until this batch mutates the UI, an explicit expectedStateHash pins the exact window
-      // context; otherwise semantic steps may follow navigation inside the same package only.
+      // Only an immediately preceding semantic navigation can authorize one package change.
+      // Both contexts must independently have unambiguous focus, ownership and rotation.
+      const current = captured.windowContext;
+      if (
+        navigationStep === stepIndex && expectedStateHash === undefined &&
+        accessOptions.mode === "strict" && baseWindowContext && current &&
+        baseWindowContext.resumedPackages[0] !== current.resumedPackages[0] &&
+        isSamePackageUiTransitionAllowed(baseWindowContext, baseWindowContext) &&
+        isSamePackageUiTransitionAllowed(current, current) &&
+        current.displayRotations.length === baseWindowContext.displayRotations.length &&
+        current.displayRotations.every((rotation, i) => rotation === baseWindowContext?.displayRotations[i]) &&
+        current.visibleWindowDetails.every(win =>
+          win.isSystemBar || win.explicitPackageName === current.resumedPackages[0])
+      ) {
+        refsInvalidated = true;
+        navigationStep = -1;
+        return;
+      }
       const requiresExactContext = !hasMutated && expectedStateHash !== undefined;
       assertWindowContextUnchanged(
         captured.windowContext,
@@ -1328,7 +1418,7 @@ export async function runUiActions(
 
     const captureLiveSemanticSnapshot = async (
       stepIndex: number,
-      actionType: "tapText" | "typeInto",
+      actionType: "tapText" | "typeInto" | "scrollToText" | "tapAndWaitChange",
     ): Promise<UiSnapshotWithContext> => {
       // The preceding waitSettle capture already passed the post-flight guard and transition check
       // inside this queue barrier, with no input or wait since: same freshness as a new capture.
@@ -1541,6 +1631,121 @@ export async function runUiActions(
       assertInputCommandSucceeded(delRes, stepIndex, "typeInto", executedSteps.length, true);
     };
 
+    const sendTap = async (
+      i: number, type: UiAction["type"], session: FastUiSession | null, x: number, y: number,
+    ): Promise<string> => {
+      if (session !== null) {
+        await runOnScrcpySession(session, i, type, active => active.tap(x, y));
+        return `scrcpy:tap(${x},${y})`;
+      }
+      const cmd = buildShellCommand(["input", "tap", String(x), String(y)]);
+      const res = await transport.shell(device.serial, cmd, shellOpts);
+      assertInputCommandSucceeded(res, i, type, executedSteps.length);
+      return cmd;
+    };
+
+    const sendSwipe = async (
+      i: number, type: "swipe" | "scrollToText", session: FastUiSession | null,
+      coords: [number, number, number, number], durationMs?: number,
+    ): Promise<string> => {
+      if (session !== null) {
+        await runOnScrcpySession(session, i, type, active => active.swipe(...coords, durationMs));
+        const [x1, y1, x2, y2] = coords;
+        return `scrcpy:swipe(${x1},${y1}->${x2},${y2},${durationMs ?? DEFAULT_SWIPE_DURATION_MS}ms)`;
+      }
+      const argv = ["input", "swipe", ...coords.map(String)];
+      if (durationMs !== undefined) argv.push(String(durationMs));
+      const cmd = buildShellCommand(argv);
+      const res = await transport.shell(device.serial, cmd, shellOpts);
+      assertInputCommandSucceeded(res, i, type, executedSteps.length);
+      return cmd;
+    };
+
+    const waitForTapChange = async (
+      i: number, action: z.output<typeof TapAndWaitChangeActionSchema>, beforeHash: string,
+    ): Promise<void> => {
+      tapChangeSent = true;
+      const start = Date.now();
+      let slept = 0;
+      const remaining = () => action.timeoutMs - (options.sleep ? slept : Date.now() - start);
+      const pause = async (ms: number) => {
+        await sleepImpl(ms);
+        slept += ms;
+      };
+      const changed = (capture: UiSnapshotWithContext) => {
+        // Check the post-flight window even when the tree raced an activity change.
+        if (capture.contextChangedDuringCapture) {
+          assertSemanticWindowTransition(capture, i, action.type, true);
+          if (capture.windowContext) baseWindowContext = capture.windowContext;
+          return false;
+        }
+        acceptSemanticCapture(capture, i, action.type);
+        return capture.snapshot.stateHash !== beforeHash &&
+          (action.waitForText === undefined ||
+            findUiTextMatches(capture.snapshot.elements, action.waitForText).length > 0);
+      };
+      while (true) {
+        try {
+          const live = await captureUiSnapshotWithContextInQueue(
+            transport, device.serial, snapshotOpts as CaptureUiSnapshotOptions,
+          );
+          if (changed(live)) {
+            const budget = remaining();
+            if (budget <= 0) break;
+            const settled = await captureSettledUiSnapshotInQueue(transport, device.serial, {
+              ...(snapshotOpts as CaptureSettledUiSnapshotOptions),
+              settleTimeoutMs: budget,
+              ...(options.sleep ? { sleep: pause } : {}),
+            });
+            if (changed(settled) && !settled.settleAbortedByError) {
+              settledCapture = { forStepIndex: i + 1, captured: settled };
+              break;
+            }
+          }
+        } catch (error) {
+          if (!(error instanceof PalmoError) || !error.retryable ||
+              (error.code !== "UI_DUMP_FAILED" && error.code !== "ADB_TIMEOUT")) throw error;
+        }
+        const delay = Math.min(100, remaining());
+        if (delay <= 0) {
+          throw new PalmoError({
+            code: "UI_ACTION_FAILED",
+            message: `Timed out after ${action.timeoutMs}ms in step ${i + 1} (tapAndWaitChange) after ${executedSteps.length} executed step(s).`,
+            retryable: false,
+          });
+        }
+        await pause(delay);
+      }
+      tapChangeSent = false;
+    };
+
+    const captureStableScroll = async (
+      i: number, action: z.output<typeof ScrollToTextActionSchema>,
+    ): Promise<UiSnapshotWithContext> => {
+      let previous: UiSnapshotWithContext | undefined;
+      let previousBounds: UiBounds | undefined;
+      // Budget only the pauses so even slow XML dumps get a second sample.
+      for (let slept = 0; slept < 720; slept += 120) {
+        await sleepImpl(120);
+        const current = await captureLiveSemanticSnapshot(i, action.type);
+        const bounds = findUiTextMatches(current.snapshot.elements, action.text, { exact: action.exact })[0]?.bounds;
+        if (previous?.snapshot.stateHash === current.snapshot.stateHash ||
+            (bounds && previousBounds && bounds.left === previousBounds.left && bounds.top === previousBounds.top &&
+             bounds.right === previousBounds.right && bounds.bottom === previousBounds.bottom)) {
+          return current;
+        }
+        previous = current;
+        previousBounds = bounds;
+      }
+      // Unrelated animations must not prevent another swipe toward an absent target.
+      if (previous && !previousBounds) return previous;
+      throw new PalmoError({
+        code: "STALE_UI_STATE",
+        message: `List did not stabilize after scrolling in step ${i + 1}. No tap was sent.`,
+        retryable: true,
+      });
+    };
+
     // Invalidate pre-action cached snapshot and any warm scrcpy display cache before executing steps.
     options.snapshotCache?.invalidate(device.serial);
     options.scrcpyManager?.getActiveSession(device.serial)?.invalidateDisplayCache?.();
@@ -1568,125 +1773,120 @@ export async function runUiActions(
         continue;
       }
 
-      if (action.type === "tap") {
-        let targetX: number;
-        let targetY: number;
-        let scrcpySession: FastUiSession | null;
-
-        if (action.ref !== undefined) {
-          let element = await resolveRefElement(action.ref, i, "tap");
-          await ensureGuardFresh(i, "tap", action.ref);
-          const tapSessionResult = await acquireScrcpySession(i, "tap", { ref: action.ref });
-          if (tapSessionResult.reconnected) {
-            element = await resolveRefElement(action.ref, i, "tap");
-            await ensureGuardFresh(i, "tap", action.ref);
-          }
-          targetX = element.center.x;
-          targetY = element.center.y;
-          scrcpySession = tapSessionResult.session;
-        } else {
+      if (action.type === "tap" || (action.type === "tapAndWaitChange" && action.ref !== undefined)) {
+        let command: string;
+        if (action.type === "tap" && action.ref === undefined) {
           await ensurePreMutationHashUnchanged(i, "tap");
           await ensureGuardFresh(i, "tap");
-          const tapSessionResult = await acquireScrcpySession(i, "tap");
-          targetX = action.x as number;
-          targetY = action.y as number;
-          scrcpySession = tapSessionResult.session;
-        }
-
-        let stepCommand: string;
-        if (scrcpySession !== null) {
-          await runOnScrcpySession(scrcpySession, i, "tap", (session) =>
-            session.tap(targetX, targetY),
-          );
-          stepCommand = `scrcpy:tap(${targetX},${targetY})`;
+          const { session } = await acquireScrcpySession(i, "tap");
+          command = await sendTap(i, "tap", session, action.x!, action.y!);
         } else {
-          const cmd = buildShellCommand(["input", "tap", String(targetX), String(targetY)]);
-          const res = await transport.shell(device.serial, cmd, shellOpts);
-          assertInputCommandSucceeded(res, i, "tap", executedSteps.length);
-          stepCommand = cmd;
-        }
-
-        hasMutated = true;
-        stateDirty = true;
-        guardFresh = false;
-
-        const step: {
-          index: number;
-          type: "tap";
-          ref?: string;
-          command: string;
-        } = {
-          index: i,
-          type: "tap",
-          command: stepCommand,
-        };
-        if (action.ref !== undefined) {
-          step.ref = action.ref;
-        }
-        executedSteps.push(step);
-        continue;
-      }
-
-      if (action.type === "tapText") {
-        await ensurePreMutationHashUnchanged(i, "tapText");
-        let liveCapture = await captureLiveSemanticSnapshot(i, "tapText");
-        const targetIndex = action.index ?? 0;
-        let matches = findUiTextMatches(liveCapture.snapshot.elements, action.text, {
-          exact: action.exact === true,
-        });
-        let target = matches[targetIndex];
-        if (target === undefined) {
-          throw new PalmoError({
-            code: "ELEMENT_NOT_FOUND",
-            message: `No UI element matching text "${action.text}" (index ${targetIndex}) was found on screen (step ${i + 1}, after ${executedSteps.length} executed step(s)).`,
-            retryable: true,
-          });
-        }
-
-        const tapSessionResult = await acquireScrcpySession(i, "tapText", {
-          allowSamePackageTransition: hasMutated,
-        });
-        if (tapSessionResult.reconnected) {
-          stateDirty = true;
-          liveCapture = await captureLiveSemanticSnapshot(i, "tapText");
-          matches = findUiTextMatches(liveCapture.snapshot.elements, action.text, {
-            exact: action.exact === true,
-          });
-          target = matches[targetIndex];
-          if (target === undefined) {
-            throw new PalmoError({
-              code: "ELEMENT_NOT_FOUND",
-              message: `UI element matching text "${action.text}" (index ${targetIndex}) disappeared after scrcpy reconnect (step ${i + 1}, after ${executedSteps.length} executed step(s)).`,
-              retryable: true,
-            });
+          const ref = action.ref!;
+          // A cached ref can identify the target, but cannot provide the live pre-tap hash.
+          if (action.type === "tapAndWaitChange" && (i > 0 || usedCache)) stateDirty = true;
+          let target = await resolveRefElement(ref, i, action.type);
+          await ensureGuardFresh(i, action.type, ref);
+          const acquired = await acquireScrcpySession(i, action.type, { ref });
+          if (acquired.reconnected) {
+            target = await resolveRefElement(ref, i, action.type);
+            await ensureGuardFresh(i, action.type, ref);
           }
-          await ensureGuardFresh(i, "tapText", target.ref, hasMutated);
+          const { x, y } = target.element.center;
+          command = await sendTap(i, action.type, acquired.session, x, y);
+          if (action.type === "tapAndWaitChange") {
+            hasMutated = true;
+            await waitForTapChange(i, action, target.hash);
+          }
         }
-
-        const targetX = target.center.x;
-        const targetY = target.center.y;
-        let stepCommand: string;
-        if (tapSessionResult.session !== null) {
-          await runOnScrcpySession(tapSessionResult.session, i, "tapText", (session) =>
-            session.tap(targetX, targetY),
-          );
-          stepCommand = `scrcpy:tap(${targetX},${targetY})`;
-        } else {
-          const cmd = buildShellCommand(["input", "tap", String(targetX), String(targetY)]);
-          const res = await transport.shell(device.serial, cmd, shellOpts);
-          assertInputCommandSucceeded(res, i, "tapText", executedSteps.length);
-          stepCommand = cmd;
-        }
-
         hasMutated = true;
         stateDirty = true;
         guardFresh = false;
         executedSteps.push({
-          index: i,
-          type: "tapText",
-          ref: target.ref,
-          command: stepCommand,
+          index: i, type: action.type, command, ...(action.ref !== undefined ? { ref: action.ref } : {}),
         });
+        continue;
+      }
+
+      if (action.type === "tapText" || action.type === "tapAndWaitChange" || action.type === "scrollToText") {
+        await ensurePreMutationHashUnchanged(i, action.type);
+        const targetIndex = action.type === "scrollToText" ? 0 : action.index ?? 0;
+        let swipes = 0;
+        let unchanged = 0;
+        let live = await captureLiveSemanticSnapshot(i, action.type);
+        while (true) {
+          const target = findUiTextMatches(live.snapshot.elements, action.text!, {
+            exact: action.exact === true,
+          })[targetIndex];
+          if (action.type === "scrollToText") {
+            if (target && !action.tapOnFound) {
+              stateDirty = true;
+              guardFresh = false;
+              executedSteps.push({ index: i, type: action.type, ref: target.ref });
+              break;
+            }
+            if (!target && (swipes >= action.maxSwipes || unchanged >= 2)) {
+              throw new PalmoError({
+                code: "ELEMENT_NOT_FOUND",
+                message: `Text not found after ${swipes} swipes (step ${i + 1}, after ${executedSteps.length} executed step(s)).`,
+                retryable: false,
+              });
+            }
+          } else if (!target) {
+            throw new PalmoError({
+              code: "ELEMENT_NOT_FOUND",
+              message: `No UI element matching text "${action.text}" (index ${targetIndex}) was found on screen (step ${i + 1}, after ${executedSteps.length} executed step(s)).`,
+              retryable: true,
+            });
+          }
+
+          const acquired = await acquireScrcpySession(i, action.type, {
+            allowSamePackageTransition: hasMutated,
+          });
+          if (acquired.reconnected) {
+            live = action.type === "scrollToText" && swipes > 0
+              ? await captureStableScroll(i, action)
+              : await captureLiveSemanticSnapshot(i, action.type);
+            continue;
+          }
+          if (action.type === "scrollToText" && accessOptions.mode === "strict") {
+            const access = await assertUiAllowed(transport, device.serial, accessOptions);
+            if (!access.windowContext || !live.windowContext ||
+                !areUiWindowContextsEquivalent(live.windowContext, access.windowContext)) {
+              throw new PalmoError({
+                code: "STALE_UI_STATE",
+                message: `Window changed during scrollToText in step ${i + 1} after ${executedSteps.length} executed step(s).`,
+                retryable: true,
+              });
+            }
+          }
+          if (action.type === "scrollToText" && !target) {
+            const previousHash = live.snapshot.stateHash;
+            await sendSwipe(i, action.type, acquired.session,
+              scrollGesture(live.snapshot.elements, action.direction), action.swipeDurationMs);
+            hasMutated = true;
+            stateDirty = true;
+            guardFresh = false;
+            swipes += 1;
+            acquired.session?.invalidateDisplayCache?.();
+            live = await captureStableScroll(i, action);
+            unchanged = live.snapshot.stateHash === previousHash ? unchanged + 1 : 0;
+            continue;
+          }
+
+          const { x, y } = target!.center;
+          const command = await sendTap(i, action.type, acquired.session, x, y);
+          hasMutated = true;
+          stateDirty = true;
+          guardFresh = false;
+          if (expectedStateHash === undefined && action.type !== "scrollToText") {
+            navigationStep = action.type === "tapAndWaitChange" ? i : i + 1;
+          }
+          if (action.type === "tapAndWaitChange") {
+            await waitForTapChange(i, action, live.snapshot.stateHash);
+          }
+          executedSteps.push({ index: i, type: action.type, ref: target!.ref, command });
+          break;
+        }
         continue;
       }
 
@@ -1761,7 +1961,7 @@ export async function runUiActions(
 
       if (action.type === "waitSettle") {
         const expectedPackage =
-          baseWindowContext?.resumedPackages.length === 1
+          navigationStep !== i && baseWindowContext?.resumedPackages.length === 1
             ? baseWindowContext.resumedPackages[0]
             : undefined;
         const startMs = Date.now();
@@ -1808,7 +2008,7 @@ export async function runUiActions(
         let preTapWindowContext: UiWindowContext | null = baseWindowContext;
 
         if (action.ref !== undefined) {
-          target = await resolveRefElement(action.ref, i, "typeInto");
+          target = (await resolveRefElement(action.ref, i, "typeInto")).element;
           await ensureGuardFresh(i, "typeInto", action.ref);
           preTapElements =
             lastKnownElements.length > 0 ? lastKnownElements : initialSnapshot?.elements ?? [];
@@ -1844,7 +2044,7 @@ export async function runUiActions(
         );
         if (focusSessionResult.reconnected) {
           if (action.ref !== undefined) {
-            target = await resolveRefElement(action.ref, i, "typeInto");
+            target = (await resolveRefElement(action.ref, i, "typeInto")).element;
             preTapElements =
               lastKnownElements.length > 0 ? lastKnownElements : initialSnapshot?.elements ?? [];
             preTapFocusedEditables = preTapElements.filter((el) => el.editable && el.focused);
@@ -1948,6 +2148,7 @@ export async function runUiActions(
         }
 
         if (action.submit === true) {
+          if (action.ref === undefined && expectedStateHash === undefined) navigationStep = i + 1;
           guardFresh = false;
           await ensureGuardFresh(i, "typeInto", action.ref, true);
           const forceAdbEnter =
@@ -1987,12 +2188,12 @@ export async function runUiActions(
 
       if (action.type === "type") {
         if (action.ref !== undefined) {
-          let element = await resolveRefElement(action.ref, i, "type");
+          let element = (await resolveRefElement(action.ref, i, "type")).element;
           await ensureGuardFresh(i, "type", action.ref);
 
           const focusResult = await acquireScrcpySession(i, "type", { ref: action.ref });
           if (focusResult.reconnected) {
-            element = await resolveRefElement(action.ref, i, "type");
+            element = (await resolveRefElement(action.ref, i, "type")).element;
             await ensureGuardFresh(i, "type", action.ref);
           }
 
@@ -2030,7 +2231,7 @@ export async function runUiActions(
             : { allowSamePackageTransition: allowSamePackage },
         );
         if (action.ref !== undefined && textResult.reconnected) {
-          const revalidatedTarget = await resolveRefElement(action.ref, i, "type");
+          const revalidatedTarget = (await resolveRefElement(action.ref, i, "type")).element;
           if (!revalidatedTarget.focused) {
             throw new PalmoError({
               code: "STALE_UI_STATE",
@@ -2091,39 +2292,9 @@ export async function runUiActions(
       if (action.type === "swipe") {
         await ensurePreMutationHashUnchanged(i, "swipe");
         await ensureGuardFresh(i, "swipe");
-        let stepCommand: string;
         const swipeResult = await acquireScrcpySession(i, "swipe");
-        if (swipeResult.session !== null) {
-          const swipeDuration = action.durationMs ?? DEFAULT_SWIPE_DURATION_MS;
-          await runOnScrcpySession(swipeResult.session, i, "swipe", (session) =>
-            session.swipe(action.x1, action.y1, action.x2, action.y2, action.durationMs),
-          );
-          stepCommand = `scrcpy:swipe(${action.x1},${action.y1}->${action.x2},${action.y2},${swipeDuration}ms)`;
-        } else {
-          const argv =
-            action.durationMs !== undefined
-              ? [
-                  "input",
-                  "swipe",
-                  String(action.x1),
-                  String(action.y1),
-                  String(action.x2),
-                  String(action.y2),
-                  String(action.durationMs),
-                ]
-              : [
-                  "input",
-                  "swipe",
-                  String(action.x1),
-                  String(action.y1),
-                  String(action.x2),
-                  String(action.y2),
-                ];
-          const cmd = buildShellCommand(argv);
-          const res = await transport.shell(device.serial, cmd, shellOpts);
-          assertInputCommandSucceeded(res, i, "swipe", executedSteps.length);
-          stepCommand = cmd;
-        }
+        const stepCommand = await sendSwipe(i, "swipe", swipeResult.session,
+          [action.x1, action.y1, action.x2, action.y2], action.durationMs);
 
         hasMutated = true;
         stateDirty = true;
@@ -2178,11 +2349,12 @@ export async function runUiActions(
 
     let finalSnapshot: UiSnapshot | undefined;
     if (options.thenSnapshot === true) {
-      const settleTimeoutMs = options.settleTimeoutMs ?? 0;
+      const settleTimeoutMs = options.settleTimeoutMs ??
+        (actions.some(shouldAutoSettle) ? DEFAULT_UI_SETTLE_TIMEOUT_MS : 0);
       const settled = await captureSettledUiSnapshotInQueue(transport, device.serial, {
         ...(snapshotOpts as CaptureSettledUiSnapshotOptions),
         settleTimeoutMs,
-        sleep: sleepImpl,
+        ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
       });
 
       finalSnapshot = settled.snapshot;
@@ -2222,5 +2394,15 @@ export async function runUiActions(
     }
 
     return result;
+  }).catch((error: unknown) => {
+    if (!tapChangeSent) throw error;
+    const detail = error instanceof PalmoError ? error.message.replace(" Re-capture snapshot and retry.", "") : "UI action failed.";
+    const failure = new PalmoError({
+      code: error instanceof PalmoError ? error.code : "UI_ACTION_FAILED",
+      message: detail + " The tap was sent. Check the screen before repeating it.",
+      retryable: false,
+    });
+    failure.cause = error;
+    throw failure;
   });
 }

@@ -11,21 +11,23 @@ CLASSPATH=/data/local/tmp/palmo-ui-daemon.dex app_process / dev.palmo.UiDaemon
 - Android 11–17 (SDK 30–37), calling `Looper.prepareMainLooper()` before initializing `UiAutomation` on Android 17 / SDK 37
 - Zero external Java dependencies
 - Connects `UiAutomation` with `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES` so TalkBack and autofill services keep running
-- Registers an `AccessibilityEvent` listener (protocol v2) to support event-driven `wait_settle` without blind polling
+- Registers an `AccessibilityEvent` listener (since protocol v2) to support event-driven `wait_settle` without blind polling
 - Probes `clearCache()` at runtime (`UiAutomation.clearCache()`, falling back to `AccessibilityInteractionClient.clearCache()` or `none`) so API differences never crash with `NoSuchMethodException`
 - Exits cleanly on `{"op":"quit"}` or `stdin` EOF (no zombie process)
 - Redacts both `text` and `contentDesc` to `""` on any node with `isPassword() == true`
 - Reports `truncated: true` whenever the internal traversal ceiling (`4096` nodes / depth `64`) is hit; clamps oversized `maxNodes` requests safely and always echoes `id` when present
 
-## Protocol (NDJSON over stdin/stdout)
+## Protocol v3 (NDJSON over stdin/stdout)
 
 Requests:
 
-- `{"op":"ping","id":1}` *(returns `protocolVersion: 2`)*
+- `{"op":"ping","id":1}` *(returns `protocolVersion: 3`)*
 - `{"op":"window","id":2}`
 - `{"op":"tree","id":3,"includeInvisible":false,"maxNodes":200}`
-- `{"op":"wait_settle","id":4,"quietMs":250,"timeoutMs":2500}`
+- `{"op":"wait_settle","id":4,"quietMs":250,"timeoutMs":2500,"waitLoading":true,"minInteractiveNodes":1}`
 - `{"op":"quit","id":5}`
+
+Protocol v3 adds optional loading checks to the event-driven quiet period. Set `waitLoading` to wait for loading indicators to disappear and `minInteractiveNodes` to require interactive content on sparse screens. The `wait_settle` response reports `settleReason` and the counts `interactiveNodes`, `textNodes`, and `loadingIndicators`.
 
 Responses always include `ok` (`true`/`false`), echoed `id` (when provided), and `elapsedMs`.
 

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
+### Added
+- `UiDaemon` v3 and `assessUiReadiness` check for empty, splash and loading screens before returning settled snapshots.
+- `scrollToText` searches beyond the visible screen. `tapAndWaitChange` checks for a change after a tap. Both keep strict guard checks at each step.
+- Sequential ADB shell commands can reuse a persistent channel. Set `PALMO_PERSISTENT_SHELL=off` to disable it. Sent commands are never replayed automatically.
+
+### Changed
+- MCP guidance now starts single-device flows with one launch call. With `thenSnapshot: true`, launch waits up to 5 seconds and `ui_act` automatically settles after navigation, taps or submit for up to 2.5 seconds. Set `settleTimeoutMs: 0` or use `palmo act --settle-timeout-ms 0` to opt out.
+- `waitSettle` can follow a guarded package transition after `tapText` or a submitted `typeInto`. Previous references expire.
+
 ## [0.4.0] - 2026-12-25
 
 ### Added
@@ -102,7 +113,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Android 16/17 compatibility for activity/window focus metadata parsing, Toybox `du` per-directory sizing, OEM `settings list` keys, `appops` `Default` mode, and benign `am start` warnings.
 - Automatic fallback to standard ADB when `scrcpy` startup fails under `--driver auto`.
 
-[Unreleased]: https://github.com/thursc/palmo/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/thursc/palmo/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/thursc/palmo/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/thursc/palmo/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/thursc/palmo/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/thursc/palmo/compare/v0.1.3...v0.2.0

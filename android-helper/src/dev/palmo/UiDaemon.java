@@ -21,6 +21,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
  * Minimal resident UiAutomation daemon for Palmo.
@@ -43,7 +44,13 @@ import java.util.List;
  * Exits cleanly on stdin EOF or "quit" command to avoid leaving zombie processes.
  */
 public final class UiDaemon {
-    private static final int PROTOCOL_VERSION = 2;
+    private static final int PROTOCOL_VERSION = 3;
+    private static final Pattern CAMEL_BOUNDARY = Pattern.compile("([a-z0-9])([A-Z])");
+    private static final Pattern LOADING = Pattern.compile(
+            "(?:^|[^a-z0-9])(?:progress[_-]?indicator|circular[_-]?progress|indeterminate|spinner|skeleton|shimmer|loading|loader)(?:$|[^a-z0-9])", Pattern.CASE_INSENSITIVE);
+    private static final Pattern EXCLUDED = Pattern.compile("^(?:spinner|swiperefresh(?:layout)?)$|seekbar|slider", Pattern.CASE_INSENSITIVE);
+    private static final Pattern PROGRESS_BAR = Pattern.compile("(?:^|[^a-z0-9])progress[_-]?bar(?:$|[^a-z0-9])", Pattern.CASE_INSENSITIVE);
+    private static final Pattern NUMERIC_PROGRESS = Pattern.compile("[0-9]+(?:[.,][0-9]+)?%?|[0-9:]+");
     private static final int DEFAULT_MAX_DEPTH = 64;
     private static final int DEFAULT_MAX_TRAVERSE_NODES = 4096;
     private static final int DEFAULT_WAIT_SETTLE_TIMEOUT_MS = 2500;
@@ -72,7 +79,7 @@ public final class UiDaemon {
     private long appEventSeq;
     private String lastEventPackage = "";
     private boolean eventListenerRegistered;
-    private boolean disconnected;
+    private volatile boolean disconnected;
 
     private UiDaemon() throws Exception {
         if (Looper.getMainLooper() == null) {
@@ -451,11 +458,23 @@ public final class UiDaemon {
         Long rawTimeoutMs;
         Long rawQuietMs;
         String expectedPackage;
+        boolean waitLoading;
+        int minInteractiveNodes;
     }
 
     private static final class TraverseState {
         int totalNodes;
         int emittedNodes;
+        int interactiveNodes;
+        int textNodes;
+        int loadingIndicators;
+
+        void appendMetrics(StringBuilder sb) {
+            sb.append(",\"interactiveNodes\":").append(interactiveNodes);
+            sb.append(",\"textNodes\":").append(textNodes);
+            sb.append(",\"loadingIndicators\":").append(loadingIndicators);
+        }
+
         boolean truncated;
         final int maxNodes;
         final boolean includeInvisible;
@@ -493,22 +512,37 @@ public final class UiDaemon {
         Rect bounds = new Rect();
         node.getBoundsInScreen(bounds);
 
+        boolean isPassword = node.isPassword();
+        CharSequence clsCs = node.getClassName();
+        CharSequence textCs = isPassword ? null : node.getText();
+        CharSequence descCs = isPassword ? null : node.getContentDescription();
+        String cls = clsCs != null ? clsCs.toString() : "";
+        String text = textCs != null ? textCs.toString() : "";
+        String desc = descCs != null ? descCs.toString() : "";
+        String resId = node.getViewIdResourceName();
+        if (visible && !bounds.isEmpty()) {
+            if (node.isClickable() || node.isLongClickable() || node.isEditable()
+                    || node.isScrollable() || node.isCheckable()) {
+                state.interactiveNodes++;
+            }
+            if (!text.trim().isEmpty() || !desc.trim().isEmpty()) {
+                state.textNodes++;
+            }
+            if (node.isEnabled() && isLoadingIndicator(node, cls, resId, text)) {
+                state.loadingIndicators++;
+            }
+        }
+
         if (state.emittedNodes < state.maxNodes) {
             if (state.emittedNodes > 0) {
                 state.nodesJson.append(',');
             }
-            boolean isPassword = node.isPassword();
-            CharSequence clsCs = node.getClassName();
-            CharSequence textCs = isPassword ? "" : node.getText();
-            CharSequence descCs = isPassword ? "" : node.getContentDescription();
-            String resId = node.getViewIdResourceName();
-
             state.nodesJson.append("{\"class\":");
-            appendJsonString(state.nodesJson, clsCs != null ? clsCs.toString() : "");
+            appendJsonString(state.nodesJson, cls);
             state.nodesJson.append(",\"text\":");
-            appendJsonString(state.nodesJson, textCs != null ? textCs.toString() : "");
+            appendJsonString(state.nodesJson, text);
             state.nodesJson.append(",\"contentDesc\":");
-            appendJsonString(state.nodesJson, descCs != null ? descCs.toString() : "");
+            appendJsonString(state.nodesJson, desc);
             state.nodesJson.append(",\"resourceId\":");
             appendJsonString(state.nodesJson, resId != null ? resId : "");
             state.nodesJson.append(",\"package\":");
@@ -589,18 +623,36 @@ public final class UiDaemon {
         return sb.toString();
     }
 
-    private String handleTree(Request req, long startNs) {
+    private static boolean isLoadingIndicator(AccessibilityNodeInfo node, String cls, String resId, String text) {
+        String name = cls.substring(cls.lastIndexOf('.') + 1);
+        if (EXCLUDED.matcher(name).find()) return false;
+        String id = resId == null ? "" : resId;
+        int marker = id.indexOf(":id/");
+        if (marker >= 0) id = id.substring(marker + 4);
+        String identity = CAMEL_BOUNDARY.matcher(name + " " + id).replaceAll("$1_$2");
+        if (PROGRESS_BAR.matcher(identity).find()) {
+            return node.getRangeInfo() == null && !NUMERIC_PROGRESS.matcher(text.trim()).matches();
+        }
+        return LOADING.matcher(identity).find();
+    }
+
+    private TraverseState readTree(Request req) {
         clearCacheSafe();
         AccessibilityNodeInfo root = getActiveRoot();
-        if (root == null) {
-            return buildErrorResponse(req.id, "UI_ROOT_UNAVAILABLE", "No active accessibility window root available.", startNs);
-        }
-
+        if (root == null) return null;
         TraverseState state = new TraverseState(req.includeInvisible, req.maxNodes);
         try {
             traverseNode(root, 0, state);
+            return state;
         } finally {
             recycleNode(root);
+        }
+    }
+
+    private String handleTree(Request req, long startNs) {
+        TraverseState state = readTree(req);
+        if (state == null) {
+            return buildErrorResponse(req.id, "UI_ROOT_UNAVAILABLE", "No active accessibility window root available.", startNs);
         }
 
         Integer rotation = queryDisplayRotation();
@@ -612,6 +664,7 @@ public final class UiDaemon {
         sb.append(",\"activity\":\"\"");
         sb.append(",\"rotation\":").append(rotation != null ? rotation.toString() : "null");
         sb.append(",\"totalNodes\":").append(state.totalNodes);
+        state.appendMetrics(sb);
         sb.append(",\"truncated\":").append(state.truncated);
         sb.append(",\"elapsedMs\":").append(elapsedMs(startNs));
         sb.append(",\"nodes\":[").append(state.nodesJson).append("]}");
@@ -645,85 +698,64 @@ public final class UiDaemon {
 
         long anchorMs = SystemClock.elapsedRealtime();
         long deadlineMs = anchorMs + timeoutMs;
+        boolean smart = req.waitLoading || req.minInteractiveNodes > 0;
         boolean packageMatched = expectedPackage == null;
+        TraverseState state = null;
         boolean timedOut = false;
-
-        if (!packageMatched) {
-            clearCacheSafe();
-            String activePkg = getActiveRootPackage();
-            if (expectedPackage.equals(activePkg)) {
-                packageMatched = true;
-                anchorMs = SystemClock.elapsedRealtime();
+        boolean loading = false;
+        boolean empty = false;
+        while (true) {
+            if (this.disconnected) break;
+            long observedSeq;
+            long lastEvt;
+            synchronized (this.eventLock) {
+                observedSeq = watchSystemUi ? this.allEventSeq : this.appEventSeq;
+                lastEvt = watchSystemUi ? this.lastEventElapsedMs : this.lastAppEventElapsedMs;
             }
-        }
+            if (!packageMatched && SystemClock.elapsedRealtime() < deadlineMs) {
+                clearCacheSafe();
+                packageMatched = expectedPackage.equals(getActiveRootPackage());
+                if (packageMatched) anchorMs = SystemClock.elapsedRealtime();
+            }
+            long now = SystemClock.elapsedRealtime();
+            long remaining = deadlineMs - now;
+            long quietRemaining = quietMs - (now - Math.max(anchorMs, lastEvt));
+            if (remaining > 0 && (!packageMatched || quietRemaining > 0)) {
+                long slice = packageMatched ? quietRemaining : (this.eventListenerRegistered ? 120L : 60L);
+                waitForEvent(Math.min(remaining, slice), observedSeq, watchSystemUi);
+                continue;
+            }
 
-        if (timeoutMs > 0L) {
-            while (true) {
-                long now = SystemClock.elapsedRealtime();
-                long remaining = deadlineMs - now;
-                if (remaining <= 0L) {
-                    timedOut = true;
-                    break;
-                }
-
-                if (!packageMatched) {
-                    long observedSeq;
-                    synchronized (this.eventLock) {
-                        observedSeq = watchSystemUi ? this.allEventSeq : this.appEventSeq;
-                    }
-                    long waitSlice = Math.min(remaining, this.eventListenerRegistered ? 120L : 60L);
-                    waitForEvent(waitSlice, observedSeq, watchSystemUi);
-                    clearCacheSafe();
-                    String activePkg = getActiveRootPackage();
-                    if (expectedPackage.equals(activePkg)) {
-                        packageMatched = true;
-                        anchorMs = SystemClock.elapsedRealtime();
-                    }
+            state = readTree(req);
+            remaining = deadlineMs - SystemClock.elapsedRealtime();
+            if (state == null) {
+                if (smart && remaining > 0) {
+                    waitForEvent(Math.min(remaining, 120L), observedSeq, watchSystemUi);
                     continue;
                 }
-
-                if (!this.eventListenerRegistered) {
-                    long waitSlice = Math.min(remaining, quietMs);
-                    waitForEvent(waitSlice, 0L, watchSystemUi);
-                    break;
-                }
-
-                long lastEvt;
-                long observedSeq;
-                synchronized (this.eventLock) {
-                    lastEvt = watchSystemUi ? this.lastEventElapsedMs : this.lastAppEventElapsedMs;
-                    observedSeq = watchSystemUi ? this.allEventSeq : this.appEventSeq;
-                }
-                long quietSince = Math.max(anchorMs, lastEvt);
-                long quietElapsed = now - quietSince;
-                if (quietElapsed >= quietMs) {
-                    break;
-                }
-                long waitMs = Math.min(remaining, quietMs - quietElapsed);
-                if (waitMs <= 0L) {
-                    break;
-                }
-                waitForEvent(waitMs, observedSeq, watchSystemUi);
+                return buildErrorResponse(req.id, "UI_ROOT_UNAVAILABLE", "No active accessibility window root available.", startNs);
             }
+            packageMatched = expectedPackage == null || expectedPackage.equals(state.rootPackage);
+            loading = smart && state.loadingIndicators > 0;
+            empty = smart && (state.totalNodes == 0 ||
+                    (state.totalNodes <= 2 && state.interactiveNodes < req.minInteractiveNodes));
+            timedOut = timeoutMs > 0 && remaining <= 0;
+            if (!smart || remaining <= 0) break;
+            synchronized (this.eventLock) {
+                if (observedSeq != (watchSystemUi ? this.allEventSeq : this.appEventSeq)) continue;
+            }
+            if (packageMatched && !loading && !empty) break;
+            waitForEvent(Math.min(remaining, 120L), observedSeq, watchSystemUi);
         }
-
-        clearCacheSafe();
-        AccessibilityNodeInfo root = getActiveRoot();
-        if (root == null) {
-            return buildErrorResponse(req.id, "UI_ROOT_UNAVAILABLE", "No active accessibility window root available.", startNs);
-        }
-
-        TraverseState state = new TraverseState(req.includeInvisible, req.maxNodes);
-        try {
-            traverseNode(root, 0, state);
-        } finally {
-            recycleNode(root);
-        }
-
-        if (expectedPackage != null) {
-            packageMatched = expectedPackage.equals(state.rootPackage);
+        if (this.disconnected || state == null) {
+            return buildErrorResponse(req.id, "UI_ROOT_UNAVAILABLE", "Daemon disconnected during settle.", startNs);
         }
         boolean settled = packageMatched && !timedOut && this.eventListenerRegistered && timeoutMs > 0L;
+        String reason = !packageMatched ? "package_mismatch"
+                : settled ? "settled"
+                : loading ? "loading_timeout"
+                : empty ? "empty_timeout"
+                : !this.eventListenerRegistered ? "events_disabled" : "timeout";
 
         Integer rotation = queryDisplayRotation();
         StringBuilder sb = new StringBuilder(state.nodesJson.length() + 256);
@@ -735,6 +767,9 @@ public final class UiDaemon {
         sb.append(",\"rotation\":").append(rotation != null ? rotation.toString() : "null");
         sb.append(",\"totalNodes\":").append(state.totalNodes);
         sb.append(",\"truncated\":").append(state.truncated);
+        state.appendMetrics(sb);
+        sb.append(",\"settleReason\":");
+        appendJsonString(sb, reason);
         sb.append(",\"settled\":").append(settled);
         sb.append(",\"timedOut\":").append(timedOut);
         sb.append(",\"eventsEnabled\":").append(this.eventListenerRegistered);
@@ -1019,6 +1054,10 @@ public final class UiDaemon {
                     req.rawTimeoutMs = readLong();
                 } else if ("quietMs".equals(key)) {
                     req.rawQuietMs = readLong();
+                } else if ("waitLoading".equals(key)) {
+                    req.waitLoading = readBoolean();
+                } else if ("minInteractiveNodes".equals(key)) {
+                    req.minInteractiveNodes = (int) clampLong(readLong(), 0L, Integer.MAX_VALUE);
                 } else if ("expectedPackage".equals(key)) {
                     if (pos < input.length() && input.startsWith("null", pos)) {
                         pos += 4;

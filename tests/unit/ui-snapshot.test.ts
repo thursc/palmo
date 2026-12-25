@@ -26,6 +26,7 @@ import {
 } from "../../src/core/ui/screenshot.js";
 import {
   UiSnapshotCache,
+  assessUiReadiness,
   captureUiSnapshot,
   captureSettledUiSnapshotInQueue,
   computeUiStateHash,
@@ -1624,6 +1625,140 @@ describe("UiSnapshotCache history and formatUiSnapshotWithDelta", () => {
   });
 });
 
+describe("smart settle", () => {
+  const button = makeElement({ clickable: true, text: "Go" });
+  const assess = (...elements: UiElement[]) => assessUiReadiness({ elements });
+
+  it("distinguishes empty, splash and actionable screens", () => {
+    expect(assess()).toEqual({ ready: false, reason: "empty" });
+    expect(assess(makeElement(), makeElement()).reason).toBe("splash_like");
+    for (const key of ["clickable", "longClickable", "editable", "scrollable", "checkable"]) {
+      expect(assess(makeElement({ [key]: true }))).toEqual({ ready: true, reason: "ok" });
+    }
+  });
+
+  it("retains unlabeled XML indicators alongside actionable content", () => {
+    const snapshot = parseUiHierarchyXml(`<hierarchy rotation="0">
+      <node class="Button" clickable="true" bounds="[0,0][100,50]" />
+      <node class="ProgressBar" resource-id="app:id/circular_progress" bounds="[0,50][100,70]" />
+    </hierarchy>`);
+    expect(assessUiReadiness(snapshot).reason).toBe("loading_indicator");
+  });
+
+  it.each(["ProgressIndicator", "Skeleton", "Shimmer", "Loading", "Loader", "Indeterminate"])(
+    "recognizes %s by class or id", (name) => {
+      expect(assess(button, makeElement({ class: name })).reason).toBe("loading_indicator");
+      expect(assess(button, makeElement({ resourceId: name.toLowerCase() })).reason).toBe("loading_indicator");
+    },
+  );
+
+  it.each([
+    { class: "android.widget.Spinner", text: "Brasil" },
+    { class: "androidx.swiperefreshlayout.widget.SwipeRefreshLayout", resourceId: "swipeRefresh" },
+    { class: "com.loader.Button", resourceId: "com.acme.downloader:id/ok" },
+    { resourceId: "btn_uploader" }, { resourceId: "downloading" }, { resourceId: "in_progress_tab" },
+    { class: "ProgressBar", resourceId: "storage_bar" }, { class: "ProgressBar" },
+  ])("allows interactive content with %o", fields => {
+    expect(assess(button, makeElement(fields)).ready).toBe(true);
+  });
+
+  it("detects passive progress and explicit loading overlays", () => {
+    expect(assess(makeElement(), makeElement(), makeElement({ class: "ProgressBar" })).reason)
+      .toBe("loading_indicator");
+    for (const resourceId of ["loadingOverlay", "card_skeleton", "shimmer-row", "circular_progress", "indeterminate"]) {
+      expect(assess(button, makeElement({ class: "ProgressBar", resourceId })).reason).toBe("loading_indicator");
+    }
+  });
+
+  it("ignores disabled indicators, sliders and numeric progress", () => {
+    for (const el of [
+      makeElement({ class: "Spinner", enabled: false }),
+      ...["SeekBar", "Slider"].map((name) => makeElement({ class: name, resourceId: "progress" })),
+      ...["33%", "12,5", "2.5%", "1:20"].map((text) => makeElement({ class: "ProgressBar", text })),
+    ]) expect(assess(button, el).ready).toBe(true);
+  });
+
+  it("matches standalone loading messages on sparse or passive screens", () => {
+    for (const text of ["Carregando...", " loading ", "Aguarde", "Please  wait", "buscando", "Searching",
+      "Conectando", "connecting", "Inicializando", "Initializing"]) {
+      expect(assess(button, makeElement({ contentDesc: text })).reason).toBe("loading_text");
+    }
+    const loading = makeElement({ text: "Loading..." });
+    expect(assess(loading, loading, loading, loading).reason).toBe("loading_text");
+    expect(assess(button, button, button, loading).ready).toBe(true);
+    expect(assess(button, makeElement({ text: "Loading settings" })).ready).toBe(true);
+  });
+
+  const node = { class: "TextView", bounds: [0, 0, 100, 50], text: "Welcome" };
+  const ready = { ...node, class: "Button", clickable: true };
+  const spinner = { ...node, class: "LoadingSpinner", text: "" };
+  function setup(frames: (typeof node)[][], polling = false, blockAt = 0) {
+    let reads = 0;
+    const { transport } = makeUiMockTransport({
+      shellHandler(cmd) {
+        const activity = cmd.includes("activities");
+        if (activity) reads++;
+        const stdout = activity ? (reads === blockAt ? SENSITIVE_ACTIVITIES_DUMP : SAFE_ACTIVITIES_DUMP) : SAFE_WINDOWS_DUMP;
+        return { stdout, stderr: "", exitCode: 0, truncated: false };
+      },
+    });
+    let index = 0;
+    const frame = () => {
+      const nodes = frames[Math.min(index++, frames.length - 1)]!;
+      return { ok: true, nodes, totalNodes: nodes.length, rotation: 0, elapsedMs: 0 };
+    };
+    const waitSettle = vi.fn(async () => ({ ...frame(), op: "wait_settle" }));
+    const captureTree = vi.fn(async () => ({ ...frame(), op: "tree" }));
+    const sleep = vi.fn(async (_ms: number) => undefined);
+    const run = (settleTimeoutMs = 1500, waitForReady?: boolean) =>
+      captureSettledUiSnapshotInQueue(transport, "PIX-001", {
+        settleTimeoutMs, ...(waitForReady === undefined ? {} : { waitForReady }), sleep, guardOptions: { mode: "strict" },
+        uiDaemonManager: { waitSettle, captureTree, isAvailable: async () => !polling } as unknown as
+          import("../../src/core/ui/ui-daemon.js").UiDaemonManager,
+      });
+    return { run, sleep, waitSettle, captureTree };
+  }
+
+  it.each([true, false])("waits through stable splash and spinner, polling=%s", async (polling) => {
+    const { run, sleep, captureTree } = setup([[node], [node], [ready, spinner], [ready, spinner], [ready]], polling);
+    const result = await run();
+    expect(result.snapshot.elements.map(el => el.class)).toEqual(["Button"]);
+    expect(sleep).toHaveBeenCalledTimes(5);
+    expect(captureTree).toHaveBeenCalledTimes(polling ? 6 : 5);
+  });
+
+  it("returns immediately for a ready daemon tree and supports opting out", async () => {
+    const fast = setup([[ready]]);
+    await fast.run();
+    expect(fast.waitSettle).toHaveBeenCalledWith(expect.anything(), "PIX-001",
+      expect.objectContaining({ waitLoading: true, minInteractiveNodes: 1 }));
+    expect(fast.sleep).not.toHaveBeenCalled();
+    const optOut = setup([[]]);
+    await optOut.run(500, false);
+    expect(optOut.sleep).not.toHaveBeenCalled();
+  });
+
+  it("subtracts time spent inside the daemon before polling", async () => {
+    const { run, sleep, waitSettle } = setup([[node]]);
+    waitSettle.mockResolvedValueOnce({ op: "wait_settle", ok: true, nodes: [node], totalNodes: 1, rotation: 0, elapsedMs: 450 });
+    await run(500);
+    expect(sleep.mock.calls).toEqual([[50]]);
+  });
+
+  it("caps the final delay and returns the last valid tree", async () => {
+    const { run, sleep } = setup([[], [node]]);
+    expect((await run(175)).snapshot.elements[0]?.text).toBe("Welcome");
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([120, 55]);
+  });
+
+  it("propagates a blocked retry post-flight without another capture", async () => {
+    const { run, captureTree, sleep } = setup([[node], [ready]], false, 4);
+    await expect(run()).rejects.toMatchObject({ code: "POLICY_BLOCKED" });
+    expect(captureTree).toHaveBeenCalledTimes(1);
+    expect(sleep).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("daemon wait_settle confirmation", () => {
   it.each(["stable", "cross", "blocked", "drift", "offline"])("handles %s after Activity change", async (scenario) => {
     let read = 0;
@@ -1639,7 +1774,9 @@ describe("daemon wait_settle confirmation", () => {
         return { stdout, stderr: "", exitCode: 0, truncated: false };
       },
     });
-    const tree = { ok: true, package: "com.example.notes", rotation: 0, nodes: [], totalNodes: 0 };
+    const tree = { ok: true, package: "com.example.notes", rotation: 0, nodes: [
+      { class: "Button", clickable: true, bounds: [0, 0, 50, 50] },
+    ], totalNodes: 1 };
     const captureTree = vi.fn(async () => {
       if (scenario === "offline") throw new Error("daemon offline");
       return { ...tree, op: "tree" };

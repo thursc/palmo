@@ -89,3 +89,21 @@ To build and install `palmo-ui-daemon.dex` locally (JDK 17+ and Android SDK `pla
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File android-helper\build-dex.ps1
 ```
+
+## Phase 5 (v0.5.0 — Real-Time Feel)
+
+### Smart settle
+
+A quiet accessibility stream can still describe a splash screen. `UiDaemon` v3 reports interactive nodes, text nodes, loading indicators and a settle reason. The host uses `assessUiReadiness(snapshot)` to recognize empty or loading trees without app-specific rules. A positive settle budget lets the capture wait for usable content. Reaching the budget does not prove that the requested content appeared.
+
+### MCP and CLI defaults
+
+The ten MCP tools guide single-device clients directly to `app_manage({ action: "launch", query: "<app>", thenSnapshot: true })`. Package resolution and parallel warm-up precede the compact snapshot. The launch settle budget is 5,000 ms. With `thenSnapshot: true`, `ui_act` defaults to 2,500 ms after navigation, taps or submit. Both budgets allow early completion. Explicit `settleTimeoutMs: 0` disables settling. The CLI equivalent for action batches is `palmo act --then-snapshot --settle-timeout-ms 0`.
+
+### Persistent shell
+
+`TangoAdbTransport` reuses a `shell,v2,raw` channel for sequential commands. Each command runs in a subshell with unique markers on stdout and stderr. Timeout, truncation or loss of synchronization closes the channel and fails the command. The transport never retries automatically after sending. Concurrent guard reads and `shellBinary` retain isolated sessions. Set `PALMO_PERSISTENT_SHELL=off` to disable reuse.
+
+### Guarded compound actions
+
+`scrollToText` searches beyond the current viewport in one batch. `tapAndWaitChange` checks for a screen change after tapping. Use `waitForText` when the destination must contain specific text. Strict checks apply at each step. After `tapText` or a submitted `typeInto`, `waitSettle` can accept a package transition only if the new context passes the guard. Old references expire and policy blocks stop the batch.

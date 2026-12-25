@@ -180,6 +180,7 @@ interface ParsedCliArgs {
   readonly actActionsFile?: string;
   readonly actExpectedHash?: string;
   readonly actThenSnapshot?: boolean;
+  readonly actSettleTimeoutMs?: number;
   readonly json: boolean;
 }
 
@@ -303,10 +304,11 @@ export function formatHelpText(version = getPackageVersion()): string {
     "  --lock-ui                Block UI access in strict mode unless --allow-ui is also set",
     "  --allow-ui               Explicitly unlock UI access when --lock-ui is enabled",
     "  --out <file.png>         Save screenshot PNG to file (screenshot only)",
-    "  --actions <json|->       JSON array of UI actions: tap|tapText|type|typeInto|swipe|key|wait|waitForText|waitSettle, or '-' for stdin (act only)",
+    "  --actions <json|->       JSON array of UI actions: tap|tapText|type|typeInto|swipe|key|wait|waitForText|waitSettle|scrollToText|tapAndWaitChange, or '-' for stdin (act only)",
     "  --actions-file <path>    Read UI actions JSON array from a UTF-8 file (max 64 KiB, act only)",
     "  --expected-hash <hash>   Abort act with STALE_UI_STATE if current hash differs (act only)",
-    "  --then-snapshot          Capture and return a UI snapshot after act completes (act only)",
+    "  --then-snapshot          Snapshot with default auto-settle after navigation, taps or submit (act only)",
+    "  --settle-timeout-ms <ms> Set auto-settle budget (0..10000, 0 disables, act only)",
     "  --compact                Emit compact snapshot JSON when used with --json (snap, act)",
     "",
     "Profile Options (apply):",
@@ -444,6 +446,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let actActionsFile: string | undefined;
   let actExpectedHash: string | undefined;
   let actThenSnapshot = false;
+  let actSettleTimeoutMs: number | undefined;
   let json = false;
   let helpRequested = false;
 
@@ -886,6 +889,19 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       continue;
     }
 
+    if (arg === "--settle-timeout-ms" || arg.startsWith("--settle-timeout-ms=")) {
+      const raw = arg === "--settle-timeout-ms" ? argv[++i] : arg.slice("--settle-timeout-ms=".length);
+      if (raw === undefined || !/^\d+$/.test(raw) || Number(raw) > 10_000) {
+        throw new PalmoError({
+          code: "INVALID_ARGUMENTS",
+          message: 'Option "--settle-timeout-ms" requires an integer between 0 and 10000.',
+          retryable: false,
+        });
+      }
+      actSettleTimeoutMs = Number(raw);
+      continue;
+    }
+
     if (arg === "--then-snapshot") {
       actThenSnapshot = true;
       continue;
@@ -1251,12 +1267,13 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     actActionsJson !== undefined ||
     actActionsFile !== undefined ||
     actExpectedHash !== undefined ||
+    actSettleTimeoutMs !== undefined ||
     actThenSnapshot;
   if (hasActOnlyFlags && command !== "act") {
     throw new PalmoError({
       code: "INVALID_ARGUMENTS",
       message:
-        'Action options (--actions, --actions-file, --expected-hash, --then-snapshot) are only valid for "palmo act".',
+        'Action options (--actions, --actions-file, --expected-hash, --then-snapshot, --settle-timeout-ms) are only valid for "palmo act".',
       retryable: false,
     });
   }
@@ -1419,6 +1436,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     actActionsFile?: string;
     actExpectedHash?: string;
     actThenSnapshot?: boolean;
+    actSettleTimeoutMs?: number;
     json: boolean;
   } = { kind: "command", command, json };
 
@@ -1497,6 +1515,9 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       parsedResult.actExpectedHash = actExpectedHash;
     }
     parsedResult.actThenSnapshot = actThenSnapshot;
+    if (actSettleTimeoutMs !== undefined) {
+      parsedResult.actSettleTimeoutMs = actSettleTimeoutMs;
+    }
   }
   return parsedResult;
 }
@@ -2815,6 +2836,7 @@ export async function runCli(
         actions: readonly UiActionInput[];
         expectedStateHash?: string;
         thenSnapshot?: boolean;
+        settleTimeoutMs?: number;
         guardOptions: UiGuardOptions;
         driver?: UiDriver;
         scrcpyManager: ScrcpySessionManager;
@@ -2834,6 +2856,9 @@ export async function runCli(
       }
       if (parsed.actThenSnapshot === true) {
         actOpts.thenSnapshot = true;
+      }
+      if (parsed.actSettleTimeoutMs !== undefined) {
+        actOpts.settleTimeoutMs = parsed.actSettleTimeoutMs;
       }
       if (parsed.uiDriver !== undefined) {
         actOpts.driver = parsed.uiDriver;

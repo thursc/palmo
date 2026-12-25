@@ -13,7 +13,7 @@ import type {
 import { AdbServerNodeTcpConnector } from "@yume-chan/adb-server-node-tcp";
 
 import { PalmoError } from "../types.js";
-import { buildShellCommand } from "./escape.js";
+import { buildShellCommand, escapePosixArg } from "./escape.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -142,6 +142,7 @@ export interface TangoAdbTransportOptions {
   readonly bootstrapTimeoutMs?: number;
   readonly listDevicesTimeoutMs?: number;
   readonly defaultShellTimeoutMs?: number;
+  readonly persistentShell?: boolean;
   readonly defaultMaxOutputBytes?: number;
   readonly connector?: AdbServerClient.ServerConnector;
   readonly client?: AdbServerClientLike;
@@ -850,6 +851,161 @@ function toDeviceSummary(device: AdbServerClient.Device): AdbDeviceSummary {
   return summary;
 }
 
+// Keep only a possible partial delimiter out of the shared byte budget.
+class ShellFrame {
+  readonly #prefix: Buffer;
+  readonly #stdout: boolean;
+  readonly #decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  #pending = Buffer.alloc(0);
+  #text = "";
+  status: number | undefined;
+
+  constructor(nonce: string, stdout: boolean) {
+    this.#stdout = stdout;
+    this.#prefix = Buffer.from(stdout ? "\n__PALMO_END_" + nonce + "=" : "\n__PALMO_ERR_" + nonce + "__\n");
+  }
+
+  push(chunk: Uint8Array, budget: OutputBudget): void {
+    if (this.status !== undefined) throw new Error("Trailing shell output");
+    const data = Buffer.concat([this.#pending, chunk]);
+    const start = data.indexOf(this.#prefix);
+    let end = start;
+    if (start < 0) {
+      const newline = data.lastIndexOf(10);
+      const partial = newline >= 0 && this.#prefix
+        .subarray(0, data.length - newline)
+        .equals(data.subarray(newline));
+      end = partial ? newline : data.length;
+    } else {
+      if (start !== data.lastIndexOf(this.#prefix)) throw new Error("Duplicate shell marker");
+      const tail = data.subarray(start + this.#prefix.length).toString("latin1");
+      if (!this.#stdout) {
+        if (tail !== "") throw new Error("Trailing stderr");
+        this.status = 0;
+      } else if (/^(0|[1-9][0-9]{0,2})__\n$/.test(tail) && Number(tail.slice(0, -3)) <= 255) {
+        this.status = Number(tail.slice(0, -3));
+      } else if (!/^(?:[0-9]{1,3}_{0,2})?$/.test(tail)) {
+        throw new Error("Invalid shell status");
+      }
+    }
+    this.#pending = Buffer.from(data.subarray(end));
+    const count = Math.min(end, budget.remaining);
+    this.#text += this.#decoder.decode(data.subarray(0, count), { stream: true });
+    budget.remaining -= count;
+    if (count < end) {
+      budget.truncated = true;
+      budget.onLimitReached();
+    }
+  }
+
+  finish(): string {
+    return this.#text + this.#decoder.decode();
+  }
+}
+
+class PersistentShell {
+  readonly #proc: AdbShellProtocolProcess;
+  readonly #writer;
+  readonly #remove: () => void;
+  #idle: NodeJS.Timeout | undefined;
+  #closed = false;
+  #receive: ((stdout: boolean, data: Uint8Array) => void) | undefined;
+  #fail: (() => void) | undefined;
+
+  constructor(proc: AdbShellProtocolProcess, remove: () => void) {
+    this.#proc = proc;
+    this.#remove = remove;
+    this.#writer = proc.stdin.getWriter();
+    void this.#writer.closed.then(this.close, this.close);
+    void proc.exited.then(this.close, this.close);
+    void this.#pump(proc.stdout, true).then(this.close, this.close);
+    void this.#pump(proc.stderr, false).then(this.close, this.close);
+  }
+
+  // Keep draining both pipes even between calls. Unsolicited bytes poison the channel.
+  async #pump(stream: ByteReadableStreamLike, stdout: boolean): Promise<void> {
+    const reader = stream.getReader();
+    try {
+      while (!this.#closed) {
+        const chunk = await reader.read();
+        if (chunk.done || !this.#receive) return;
+        this.#receive(stdout, chunk.value);
+      }
+    } finally {
+      this.close();
+      reader.releaseLock();
+    }
+  }
+
+  readonly close = (): void => {
+    if (this.#closed) return;
+    this.#closed = true;
+    clearTimeout(this.#idle);
+    this.#remove();
+    this.#fail?.();
+    this.#writer.releaseLock();
+    void Promise.allSettled([this.#proc.kill()]);
+  };
+
+  async run(command: string, budget: OutputBudget, signal: AbortSignal): Promise<ShellExecResult | undefined> {
+    clearTimeout(this.#idle);
+    // Let already-closed writer/exited notifications run before committing to a write.
+    await Promise.resolve();
+    if (this.#closed || signal.aborted) return undefined;
+    const nonce = randomBytes(16).toString("hex");
+    const out = new ShellFrame(nonce, true);
+    const err = new ShellFrame(nonce, false);
+    // Parse user syntax only inside the child, with no access to protocol stdin.
+    const script = "( eval " + escapePosixArg(command) + " ) </dev/null\n" +
+      "printf '\\n__PALMO_END_" + nonce + "=%d__\\n' \"$?\"\n" +
+      "printf '\\n__PALMO_ERR_" + nonce + "__\\n' >&2\n";
+    const frames = Promise.withResolvers<void>();
+    let written = false;
+    const complete = (): void => {
+      if (written && out.status !== undefined && err.status !== undefined) frames.resolve();
+    };
+    this.#fail = () => frames.reject(new Error("Shell closed"));
+    this.#receive = (stdout, data) => {
+      (stdout ? out : err).push(data, budget);
+      complete();
+    };
+    signal.addEventListener("abort", this.close, { once: true });
+    try {
+      // Even a failed write may have delivered the command. Never surface a
+      // network cause to the bootstrap retry path beyond this point.
+      void this.#writer.write(Buffer.from(script)).then(() => {
+        written = true;
+        complete();
+      }, frames.reject);
+      await frames.promise;
+      // Give both pumps a turn to reject bytes already queued behind either marker.
+      await Promise.resolve();
+      if (this.#closed) throw new Error("Shell exited");
+      this.#idle = setTimeout(this.close, 30_000);
+      this.#idle.unref();
+    } catch {
+      this.close();
+      if (!budget.truncated) {
+        throw new PalmoError({
+          code: "ADB_COMMAND_FAILED",
+          message: "Persistent shell lost synchronization. Command outcome unknown.",
+          retryable: false,
+        });
+      }
+    } finally {
+      signal.removeEventListener("abort", this.close);
+      this.#receive = undefined;
+      this.#fail = undefined;
+    }
+    return {
+      stdout: out.finish(),
+      stderr: err.finish(),
+      exitCode: budget.truncated ? null : (out.status ?? null),
+      truncated: budget.truncated,
+    };
+  }
+}
+
 interface PendingAdbSession {
   readonly promise: Promise<AdbSessionLike>;
   readonly closedController: AbortController;
@@ -868,12 +1024,16 @@ export class TangoAdbTransport implements AdbTransport {
   readonly #client: AdbServerClientLike;
   readonly #adbServerClient?: AdbServerClient;
   readonly #startServer: (adbBin: string, timeoutMs: number) => Promise<void>;
+  readonly #persistentShell: boolean;
+  readonly #shells = new Map<AdbSessionLike, PersistentShell>();
   readonly #queue = new SerialQueue();
   readonly #adbSessions = new Map<string, AdbSessionLike>();
   readonly #pendingSessions = new Map<string, PendingAdbSession>();
   #bootstrapPromise: Promise<void> | null = null;
 
   constructor(options: TangoAdbTransportOptions = {}) {
+    this.#persistentShell = options.persistentShell !== false &&
+      !/^(off|0|false)$/i.test(process.env.PALMO_PERSISTENT_SHELL?.trim() ?? "");
     this.#host = options.host ?? DEFAULT_ADB_HOST;
     this.#port = options.port ?? DEFAULT_ADB_PORT;
     const envAdbPath = process.env.PALMO_ADB_PATH?.trim();
@@ -1003,6 +1163,15 @@ export class TangoAdbTransport implements AdbTransport {
     command: string | readonly string[],
     options: ShellExecOptions = {},
   ): Promise<ShellExecResult> {
+    return this.#shell(serial, command, options, this.#persistentShell && !options.allowConcurrent);
+  }
+
+  async #shell(
+    serial: string,
+    command: string | readonly string[],
+    options: ShellExecOptions,
+    persistent: boolean,
+  ): Promise<ShellExecResult> {
     if (serial.trim().length === 0 || serial.includes("\0")) {
       throw new PalmoError({
         code: "INVALID_ARGUMENTS",
@@ -1035,7 +1204,7 @@ export class TangoAdbTransport implements AdbTransport {
       serial,
       () =>
         this.#withBootstrap(
-          () => this.#execShellAttempt(serial, commandString, timeoutMs, maxOutputBytes),
+          () => this.#execShellAttempt(serial, commandString, timeoutMs, maxOutputBytes, persistent),
           serial,
           async () => {
             const cached = this.#adbSessions.get(serial);
@@ -1249,15 +1418,16 @@ export class TangoAdbTransport implements AdbTransport {
           });
         }
 
-        return await this.shell(serial, ["pm", "install", "-r", remotePath], {
+        // Keep APK installation and its independent cleanup on isolated processes.
+        return await this.#shell(serial, ["pm", "install", "-r", remotePath], {
           timeoutMs: installRemainingMs,
           maxOutputBytes,
-        });
+        }, false);
       } finally {
         if (needsCleanup) {
-          await this.shell(serial, ["rm", "-f", remotePath], {
+          await this.#shell(serial, ["rm", "-f", remotePath], {
             timeoutMs: DEFAULT_CLEANUP_TIMEOUT_MS,
-          }).catch(() => undefined);
+          }, false).catch(() => undefined);
         }
       }
     });
@@ -1323,6 +1493,7 @@ export class TangoAdbTransport implements AdbTransport {
     this.#pendingSessions.clear();
     const sessions = [...this.#adbSessions.values()];
     this.#adbSessions.clear();
+    for (const shell of this.#shells.values()) shell.close();
     await Promise.allSettled(sessions.map((session) => session.close()));
   }
 
@@ -1378,18 +1549,11 @@ export class TangoAdbTransport implements AdbTransport {
             return;
           }
           this.#adbSessions.set(serial, session);
-          void session.disconnected.then(
-            () => {
-              if (this.#adbSessions.get(serial) === session) {
-                this.#adbSessions.delete(serial);
-              }
-            },
-            () => {
-              if (this.#adbSessions.get(serial) === session) {
-                this.#adbSessions.delete(serial);
-              }
-            },
-          );
+          const disconnected = (): void => {
+            this.#shells.get(session)?.close();
+            if (this.#adbSessions.get(serial) === session) this.#adbSessions.delete(serial);
+          };
+          void session.disconnected.then(disconnected, disconnected);
         },
         () => {
           if (this.#pendingSessions.get(serial) === createdPending) {
@@ -1456,6 +1620,7 @@ export class TangoAdbTransport implements AdbTransport {
     if (this.#adbSessions.get(serial) === session) {
       this.#adbSessions.delete(serial);
     }
+    this.#shells.get(session)?.close();
     await session.close().catch(() => undefined);
   }
 
@@ -1513,11 +1678,41 @@ export class TangoAdbTransport implements AdbTransport {
     }
   }
 
+  async #openShell(
+    serial: string,
+    adb: AdbSessionLike,
+    protocol: NonNullable<AdbSessionLike["subprocess"]["shellProtocol"]>,
+    signal: AbortSignal,
+  ): Promise<PersistentShell | undefined> {
+    const cached = this.#shells.get(adb);
+    if (cached) return cached;
+
+    let proc: AdbShellProtocolProcess | undefined;
+    try {
+      const pending = protocol.spawn(["sh"], signal);
+      const spawned = await waitOrAbort(pending, signal);
+      if (!spawned.settled) {
+        void pending.then((late) => late.kill()).catch(() => undefined);
+        return undefined;
+      }
+      proc = spawned.value;
+      this.#assertActiveSession(serial, adb);
+      const shell = new PersistentShell(proc, () => this.#shells.delete(adb));
+      this.#shells.set(adb, shell);
+      return shell;
+    } catch {
+      // No user bytes written: a spawn failure or missing stdin permits one-shot.
+      if (proc) void Promise.allSettled([proc.exited, proc.kill()]);
+      return undefined;
+    }
+  }
+
   async #execShellAttempt(
     serial: string,
     commandString: string,
     timeoutMs: number,
     maxOutputBytes: number,
+    persistent: boolean,
   ): Promise<ShellExecResult> {
     const abortController = new AbortController();
     let timedOut = false;
@@ -1546,6 +1741,13 @@ export class TangoAdbTransport implements AdbTransport {
 
       const shellProtocol = adb.subprocess.shellProtocol;
       if (shellProtocol?.isSupported) {
+        if (persistent) {
+          const channel = await this.#openShell(serial, adb, shellProtocol, abortController.signal);
+          const result = await channel?.run(commandString, budget, abortController.signal);
+          if (result) return result;
+          this.#assertActiveSession(serial, adb);
+          abortController.signal.throwIfAborted();
+        }
         const spawnPromise = shellProtocol.spawn([commandString], abortController.signal);
         void spawnPromise.then(
           (lateProc) => {
@@ -2037,6 +2239,7 @@ export class TangoAdbTransport implements AdbTransport {
           if (this.#adbSessions.get(serial) === adb) {
             this.#adbSessions.delete(serial);
           }
+          this.#shells.get(adb)?.close();
           void adb.close().catch(() => undefined);
         }
       }
