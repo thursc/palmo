@@ -22,7 +22,7 @@ This document records the Phase 1 latency and reliability improvements delivered
 
 ---
 
-## Phase 2 (Delivered in Code — Pending Live DEX/ffmpeg Verification)
+## Phase 2 (Delivered & Verified on Android 17 / SDK 37)
 
 To move beyond the structural floor of `uiautomator dump` + `cat` + `rm` (~1–3 s per snapshot) and per-frame `ffmpeg` process spawns, Phase 2 delivers the minimal on-device daemon pattern popularized by [`hridaya423/phonedriver`](https://github.com/hridaya423/phonedriver) — with **no APK install** and **no root** — plus a persistent `open`-mode H.264 decoder:
 
@@ -64,12 +64,19 @@ Measurements against a live Android 17 (SDK 37) device with Platform Tools `37.0
 - Each standalone Windows shell invocation's Job Object terminates `adb.exe` on exit, forcing the next standalone CLI command to run a cold `adb start-server` (`5141.9–5188.2 ms` even with `stdio: "ignore"` and `ADB_MDNS_OPENSCREEN=0`; TCP 5037 binds at `2196 ms`, but `host:devices-l` does not answer until `5186.5 ms`).
 - Within the same shell (warm ADB server), CLI timings drop from ~5.7–6.6 s to **`499 ms` (`devices --json`)**, **`543 ms` (`diag --json`)**, and **`635 ms` (`info --json`)** (of which `354.2 ms` is Node.js ESM module loading). Keeping `adb` running or using the persistent `palmo mcp` server avoids cold starts.
 
-### Pending Live Verification
+### Live Android 17 Verification & Phase 3 (Zero-Friction Phone Use)
 
-Build and install the DEX helper and `ffmpeg` locally to benchmark sub-50 ms UI snapshots and persistent H.264 decoding on real hardware:
+Live verification on a Xiaomi POCO X7 Pro (Android 17, SDK 37) confirmed `Looper.prepareMainLooper()` is required before initializing `UiAutomation` on SDK 37 and reduced UI tree reads from **`11.4 s` (failing `uiautomator dump`)** to **`~0.43 s`** via the resident `UiDaemon` DEX.
 
-1. Install **JDK 17+** (`javac`) and **Android SDK** (`platforms/android-30+` + `build-tools` containing `d8`), set `JAVA_HOME` and `ANDROID_HOME`, and run:
-   ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File android-helper\build-dex.ps1
-   ```
-2. Install **`ffmpeg`** on `PATH` (or set `PALMO_FFMPEG_PATH`) to exercise `PersistentH264Decoder` in `open` mode.
+Building on Phase 2, **Phase 3 (`v0.3.0`)** eliminates multi-turn discovery overhead, blind waits, and banner-triggered `STALE_UI_STATE` aborts:
+
+1. **Protocol v2 `wait_settle` (`UiDaemon.java`, `src/core/ui/ui-daemon.ts`):** registers an `AccessibilityEvent` listener on-device and waits until window/content change events stay quiet for `quietMs` (capped by `timeoutMs`), falling back cleanly to adaptive snapshot polling on v1 daemons.
+2. **Fuzzy `app_manage` Launch + `thenSnapshot` (`src/core/apps/apps.ts`, `src/mcp/server.ts`):** `action: "launch"` accepts `query` (strict package/segment/token matching, 5-minute per-transport cache, fail-closed on ambiguity) plus `thenSnapshot: true` (`settleTimeoutMs` default `2500 ms`), turning 3-turn package lookup + launch + snapshot flows into 1 round-trip.
+3. **Banner-Resilient Semantic Actions (`src/core/ui/actions.ts`):** `tapText` taps matched text bounds directly (exact match outranking clickable substrings, live tree read); `typeInto` verifies post-tap editable focus (tracking unique `class` + `resourceId` across `adjustResize` keyboard shifts so bottom inputs work while wrong pre-focused fields are never cleared or typed into); `waitForText` waits for target text within budget.
+4. **Live End-to-End Result (cold-start search flow on Android 17, same agent model):** `110 s` (`v0.1.3`) → `44 s` device ops / `69 s` total (`v0.2.0` DEX v1) → **`38 s` device ops / `57 s` total with `0` `STALE_UI_STATE` errors and `0` screenshots (`v0.3.0`)**.
+
+To build and install `palmo-ui-daemon.dex` locally (JDK 17+ and Android SDK `platforms/android-30+` + `build-tools` `d8`):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File android-helper\build-dex.ps1
+```

@@ -8,9 +8,10 @@ CLASSPATH=/data/local/tmp/palmo-ui-daemon.dex app_process / dev.palmo.UiDaemon
 
 ## Compatibility
 
-- Android 11–17 (SDK 30–37)
+- Android 11–17 (SDK 30–37), calling `Looper.prepareMainLooper()` before initializing `UiAutomation` on Android 17 / SDK 37
 - Zero external Java dependencies
 - Connects `UiAutomation` with `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES` so TalkBack and autofill services keep running
+- Registers an `AccessibilityEvent` listener (protocol v2) to support event-driven `wait_settle` without blind polling
 - Probes `clearCache()` at runtime (`UiAutomation.clearCache()`, falling back to `AccessibilityInteractionClient.clearCache()` or `none`) so API differences never crash with `NoSuchMethodException`
 - Exits cleanly on `{"op":"quit"}` or `stdin` EOF (no zombie process)
 - Redacts both `text` and `contentDesc` to `""` on any node with `isPassword() == true`
@@ -20,10 +21,11 @@ CLASSPATH=/data/local/tmp/palmo-ui-daemon.dex app_process / dev.palmo.UiDaemon
 
 Requests:
 
-- `{"op":"ping","id":1}`
+- `{"op":"ping","id":1}` *(returns `protocolVersion: 2`)*
 - `{"op":"window","id":2}`
 - `{"op":"tree","id":3,"includeInvisible":false,"maxNodes":200}`
-- `{"op":"quit","id":4}`
+- `{"op":"wait_settle","id":4,"quietMs":250,"timeoutMs":2500}`
+- `{"op":"quit","id":5}`
 
 Responses always include `ok` (`true`/`false`), echoed `id` (when provided), and `elapsedMs`.
 

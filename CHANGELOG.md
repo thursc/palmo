@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
+### Added
+- **Zero-Friction App Launch (`app_manage`):** `action: "launch"` now accepts a fuzzy `query` (accent/case-normalized, strict package/segment/token matching, fail-closed on ambiguity, 5-minute per-transport cache invalidated on install or launch failure) and `thenSnapshot: true` (`settleTimeoutMs` default `2500 ms`), combining app discovery, launch, UI settle, and snapshot into a single round-trip.
+- **Banner-Resilient Semantic UI Actions (`ui_act`):** added `tapText`, `typeInto`, and `waitForText` actions that read the live tree and survive dynamic banners/carousels without false `STALE_UI_STATE` aborts. `tapText` taps the matched text bounds directly (exact match outranking clickable substrings); `typeInto` verifies post-tap editable focus (tracking unique `class` + `resourceId` across Android soft-keyboard layout shifts so bottom inputs succeed while wrong pre-focused fields are never cleared or typed into).
+- **Event-Driven UI Settle (`UiDaemon` protocol v2):** `android-helper/src/dev/palmo/UiDaemon.java` registers an `AccessibilityEvent` listener and exposes the `wait_settle` op (`quietMs`, `timeoutMs`), integrated into `src/core/ui/ui-daemon.ts` and `src/core/ui/actions.ts` with transparent fallback to adaptive polling on v1 daemons.
+
+### Changed
+- Updated `skills/palmo/SKILL.md`, `README.md`, `README.pt-BR.md`, `docs/realtime-architecture.md`, `android-helper/README.md`, and `llms.txt` for `v0.3.0` fast launch, semantic UI actions, and `UiDaemon` protocol v2.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added
@@ -80,7 +90,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Android 16/17 compatibility for activity/window focus metadata parsing, Toybox `du` per-directory sizing, OEM `settings list` keys, `appops` `Default` mode, and benign `am start` warnings.
 - Automatic fallback to standard ADB when `scrcpy` startup fails under `--driver auto`.
 
-[Unreleased]: https://github.com/thursc/palmo/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/thursc/palmo/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/thursc/palmo/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/thursc/palmo/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/thursc/palmo/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/thursc/palmo/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/thursc/palmo/compare/v0.1.0...v0.1.1
