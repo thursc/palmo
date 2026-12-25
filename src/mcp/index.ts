@@ -19,54 +19,17 @@ export interface RunStdioMcpServerOptions extends PalmoMcpServerDeps {
   readonly registerSignals?: boolean;
 }
 
-function extractServerDeps(options: RunStdioMcpServerOptions): PalmoMcpServerDeps {
-  const deps: {
-    transport?: PalmoMcpServerDeps["transport"];
-    createTransport?: PalmoMcpServerDeps["createTransport"];
-    scrcpyManager?: PalmoMcpServerDeps["scrcpyManager"];
-    createScrcpyManager?: PalmoMcpServerDeps["createScrcpyManager"];
-    dataDir?: string;
-    env?: NodeJS.ProcessEnv;
-    fetchImpl?: typeof fetch;
-    version?: string;
-  } = {};
-
-  if (options.transport !== undefined) {
-    deps.transport = options.transport;
-  }
-  if (options.createTransport !== undefined) {
-    deps.createTransport = options.createTransport;
-  }
-  if (options.scrcpyManager !== undefined) {
-    deps.scrcpyManager = options.scrcpyManager;
-  }
-  if (options.createScrcpyManager !== undefined) {
-    deps.createScrcpyManager = options.createScrcpyManager;
-  }
-  if (options.dataDir !== undefined) {
-    deps.dataDir = options.dataDir;
-  }
-  if (options.env !== undefined) {
-    deps.env = options.env;
-  }
-  if (options.fetchImpl !== undefined) {
-    deps.fetchImpl = options.fetchImpl;
-  }
-  if (options.version !== undefined) {
-    deps.version = options.version;
-  }
-
-  return deps as PalmoMcpServerDeps;
-}
-
 export async function runStdioMcpServer(
   options: RunStdioMcpServerOptions = {},
 ): Promise<void> {
-  const stdin = options.stdin ?? process.stdin;
-  const stdout = options.stdout ?? process.stdout;
-  const registerSignals = options.registerSignals ?? true;
+  const {
+    stdin = process.stdin,
+    stdout = process.stdout,
+    registerSignals = true,
+    ...serverDeps
+  } = options;
 
-  const mcpServer = createPalmoMcpServer(extractServerDeps(options));
+  const mcpServer = createPalmoMcpServer(serverDeps);
   const stdioTransport = new StdioServerTransport(stdin, stdout);
 
   let resolveDone: (() => void) | undefined;

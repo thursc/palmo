@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   CallToolRequestSchema,
@@ -90,6 +88,7 @@ import {
   type UiGuardOptions,
   type UiSnapshotFormat,
 } from "../core/ui/snapshot.js";
+import { getPackageVersion } from "../core/version.js";
 
 export const PALMO_MCP_SERVER_NAME = "palmo";
 
@@ -394,34 +393,6 @@ const UiActInputSchema = z
     ),
   })
   .strict();
-
-let cachedPackageVersion: string | undefined;
-
-export function getPackageVersion(): string {
-  if (cachedPackageVersion !== undefined) {
-    return cachedPackageVersion;
-  }
-
-  const raw = readFileSync(new URL("../../package.json", import.meta.url), "utf8");
-  const parsed: unknown = JSON.parse(raw);
-
-  if (
-    typeof parsed !== "object" ||
-    parsed === null ||
-    !("version" in parsed) ||
-    typeof parsed.version !== "string" ||
-    parsed.version.length === 0
-  ) {
-    throw new PalmoError({
-      code: "INVALID_PACKAGE_METADATA",
-      message: "Could not read a valid version from package.json.",
-      retryable: false,
-    });
-  }
-
-  cachedPackageVersion = parsed.version;
-  return cachedPackageVersion;
-}
 
 function sanitizeErrorMessage(raw: string): string {
   const firstSafeLine = raw
