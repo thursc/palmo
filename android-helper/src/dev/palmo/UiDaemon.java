@@ -57,6 +57,9 @@ public final class UiDaemon {
     private boolean disconnected;
 
     private UiDaemon() throws Exception {
+        if (Looper.getMainLooper() == null) {
+            Looper.prepareMainLooper();
+        }
         this.handlerThread = new HandlerThread("palmo-ui-daemon");
         this.handlerThread.start();
         Looper looper = this.handlerThread.getLooper();
