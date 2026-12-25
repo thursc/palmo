@@ -36,7 +36,16 @@ import {
   type UiSnapshotCache,
   type UiSnapshotWithContext,
 } from "./snapshot.js";
-import { resolveUiDaemonMode, type UiDaemonManager, type UiDaemonMode } from "./ui-daemon.js";
+import {
+  DEFAULT_UI_SETTLE_QUIET_MS,
+  DEFAULT_UI_SETTLE_TIMEOUT_MS,
+  MAX_UI_SETTLE_QUIET_MS,
+  MAX_UI_SETTLE_TIMEOUT_MS,
+  MIN_UI_SETTLE_QUIET_MS,
+  resolveUiDaemonMode,
+  type UiDaemonManager,
+  type UiDaemonMode,
+} from "./ui-daemon.js";
 
 const UI_REF_RE = /^e[1-9]\d*$/;
 const ANDROID_KEY_NAME_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -261,6 +270,14 @@ const WaitForTextActionSchema = z
   })
   .strict();
 
+const WaitSettleActionSchema = z
+  .object({
+    type: z.literal("waitSettle"),
+    quietMs: z.number().int().min(MIN_UI_SETTLE_QUIET_MS).max(MAX_UI_SETTLE_QUIET_MS).optional(),
+    timeoutMs: z.number().int().min(0).max(MAX_UI_SETTLE_TIMEOUT_MS).optional(),
+  })
+  .strict();
+
 const SwipeActionSchema = z
   .object({
     type: z.literal("swipe"),
@@ -292,6 +309,7 @@ export const UiActionSchema = z.discriminatedUnion("type", [
   TypeActionSchema,
   TypeIntoActionSchema,
   WaitForTextActionSchema,
+  WaitSettleActionSchema,
   SwipeActionSchema,
   KeyActionSchema,
   WaitActionSchema,
@@ -406,6 +424,8 @@ function assertInputCommandSucceeded(
     });
   }
 }
+
+type SemanticActionType = "tapText" | "typeInto" | "waitForText" | "waitSettle";
 
 const MAX_REF_CENTER_DRIFT_PX = 24;
 const MAX_REF_SIZE_DRIFT_RATIO = 0.25;
@@ -1254,17 +1274,17 @@ export async function runUiActions(
     let lastKnownElements: readonly UiElement[] = [];
     let lastKnownWindowContext: UiWindowContext | null = null;
 
-    const captureLiveSemanticSnapshot = async (
+    // Capture validated by a waitSettle step, reusable only by the step right after it.
+    let settledCapture: {
+      readonly forStepIndex: number;
+      readonly captured: UiSnapshotWithContext;
+    } | null = null;
+
+    const assertSemanticWindowTransition = (
+      captured: UiSnapshotWithContext,
       stepIndex: number,
-      actionType: "tapText" | "typeInto" | "waitForText",
-    ): Promise<UiSnapshotWithContext> => {
-      // Semantic targeting always reads the live tree so cached snapshots (up to 15s old)
-      // inherited from a prior ref action can never drive tapText/typeInto.
-      const captured = await captureUiSnapshotWithContextInQueue(
-        transport,
-        device.serial,
-        snapshotOpts as CaptureUiSnapshotOptions,
-      );
+      actionType: SemanticActionType,
+    ): void => {
       if (captured.contextChangedDuringCapture) {
         throw new PalmoError({
           code: "STALE_UI_STATE",
@@ -1272,15 +1292,56 @@ export async function runUiActions(
           retryable: true,
         });
       }
-      if (!hasMutated && expectedStateHash !== undefined) {
-        assertWindowContextUnchanged(captured.windowContext, stepIndex, actionType);
-      } else if (captured.windowContext !== undefined) {
-        baseWindowContext = captured.windowContext;
-      }
+      // Until this batch mutates the UI, an explicit expectedStateHash pins the exact window
+      // context; otherwise semantic steps may follow navigation inside the same package only.
+      const requiresExactContext = !hasMutated && expectedStateHash !== undefined;
+      assertWindowContextUnchanged(
+        captured.windowContext,
+        stepIndex,
+        actionType,
+        undefined,
+        !requiresExactContext,
+      );
+    };
+
+    const acceptSemanticCapture = (
+      captured: UiSnapshotWithContext,
+      stepIndex: number,
+      actionType: SemanticActionType,
+    ): void => {
+      assertSemanticWindowTransition(captured, stepIndex, actionType);
       lastKnownElements = captured.snapshot.elements;
       if (captured.windowContext !== undefined) {
+        baseWindowContext = captured.windowContext;
         lastKnownWindowContext = captured.windowContext;
       }
+    };
+
+    const takeSettledCapture = (stepIndex: number): UiSnapshotWithContext | null => {
+      const reusable = settledCapture?.forStepIndex === stepIndex ? settledCapture.captured : null;
+      settledCapture = null;
+      return reusable;
+    };
+
+    const captureLiveSemanticSnapshot = async (
+      stepIndex: number,
+      actionType: "tapText" | "typeInto",
+    ): Promise<UiSnapshotWithContext> => {
+      // The preceding waitSettle capture already passed the post-flight guard and transition check
+      // inside this queue barrier, with no input or wait since: same freshness as a new capture.
+      const reusable = takeSettledCapture(stepIndex);
+      if (reusable !== null) {
+        guardFresh = true;
+        return reusable;
+      }
+      // Semantic targeting always reads the live tree so cached snapshots (up to 15s old)
+      // inherited from a prior ref action can never drive tapText/typeInto.
+      const captured = await captureUiSnapshotWithContextInQueue(
+        transport,
+        device.serial,
+        snapshotOpts as CaptureUiSnapshotOptions,
+      );
+      acceptSemanticCapture(captured, stepIndex, actionType);
       guardFresh = true;
       return captured;
     };
@@ -1635,15 +1696,20 @@ export async function runUiActions(
         let nextDelayMs = 100;
         let sawValidSnapshot = false;
         let lastError: unknown;
+        const reusable = takeSettledCapture(i);
+        let attempt = 0;
 
         while (true) {
           let captured: UiSnapshotWithContext | undefined;
           try {
-            captured = await captureUiSnapshotWithContextInQueue(
-              transport,
-              device.serial,
-              snapshotOpts as CaptureUiSnapshotOptions,
-            );
+            captured =
+              attempt === 0 && reusable !== null
+                ? reusable
+                : await captureUiSnapshotWithContextInQueue(
+                    transport,
+                    device.serial,
+                    snapshotOpts as CaptureUiSnapshotOptions,
+                  );
             sawValidSnapshot = true;
           } catch (error) {
             if (error instanceof PalmoError && error.code === "POLICY_BLOCKED") {
@@ -1651,11 +1717,10 @@ export async function runUiActions(
             }
             lastError = error;
           }
+          attempt += 1;
 
           if (captured !== undefined) {
-            if (captured.windowContext !== undefined) {
-              baseWindowContext = captured.windowContext;
-            }
+            acceptSemanticCapture(captured, i, "waitForText");
             const matches = findUiTextMatches(captured.snapshot.elements, action.text, { exact });
             if (matches.length > 0) {
               const waitedMs = useWallClock ? Math.max(0, Date.now() - startMs) : accumulatedSleepMs;
@@ -1688,6 +1753,48 @@ export async function runUiActions(
           accumulatedSleepMs += delayMs;
           nextDelayMs = Math.min(200, nextDelayMs + 50);
         }
+        continue;
+      }
+
+      if (action.type === "waitSettle") {
+        const expectedPackage =
+          baseWindowContext?.resumedPackages.length === 1
+            ? baseWindowContext.resumedPackages[0]
+            : undefined;
+        const startMs = Date.now();
+        const settled = await captureSettledUiSnapshotInQueue(transport, device.serial, {
+          ...(snapshotOpts as CaptureSettledUiSnapshotOptions),
+          settleTimeoutMs: action.timeoutMs ?? DEFAULT_UI_SETTLE_TIMEOUT_MS,
+          quietMs: action.quietMs ?? DEFAULT_UI_SETTLE_QUIET_MS,
+          ...(expectedPackage !== undefined ? { expectedPackage } : {}),
+          // Omitted unless injected, so the polling fallback budgets by wall clock.
+          ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
+        });
+        const waitMs = Math.max(0, Date.now() - startMs);
+        acceptSemanticCapture(settled, i, "waitSettle");
+
+        const hashPinned = !hasMutated && expectedStateHash !== undefined;
+        if (
+          hashPinned &&
+          (settled.snapshot.stateHash !== expectedStateHash ||
+            settled.snapshot.rotation !== initialSnapshot?.rotation)
+        ) {
+          throw new PalmoError({
+            code: "STALE_UI_STATE",
+            message: `UI state changed from "${expectedStateHash}" to "${settled.snapshot.stateHash}" (rotation ${String(settled.snapshot.rotation)}) during step ${i + 1} (waitSettle) after ${executedSteps.length} executed step(s). Re-capture snapshot and retry.`,
+            retryable: true,
+          });
+        }
+
+        // A capture followed by a failed poll is no longer the latest observation: never reuse it.
+        const reusable = !settled.settleAbortedByError;
+        settledCapture = reusable ? { forStepIndex: i + 1, captured: settled } : null;
+        stateDirty = !(hashPinned && reusable);
+        // Non-semantic steps must still run their own live guard before injecting input.
+        guardFresh = false;
+        (activeScrcpySession ?? options.scrcpyManager?.getActiveSession(device.serial))
+          ?.invalidateDisplayCache?.();
+        executedSteps.push({ index: i, type: "waitSettle", waitMs });
         continue;
       }
 

@@ -4176,3 +4176,400 @@ describe("semantic UI actions: tapText, typeInto, waitForText & daemon wait_sett
     expect(res.snapshot?.elements[0]?.text).toBe("Carregado");
   });
 });
+
+describe("waitSettle and same-package semantic batches (Phase 4)", () => {
+  interface FakeScreen {
+    readonly activities: string;
+    readonly windows: string;
+    readonly xml: string;
+  }
+
+  const HOME_XML = `<hierarchy rotation="0">
+  <node class="android.widget.Button" text="Busca" bounds="[40,500][1000,620]" clickable="true" enabled="true" />
+</hierarchy>`;
+  const SEARCH_XML = `<hierarchy rotation="0">
+  <node class="android.widget.EditText" resource-id="com.example.notes:id/query" text="Buscar itens" bounds="[40,120][1000,220]" clickable="true" editable="true" focused="true" enabled="true" />
+</hierarchy>`;
+  const RESULTS_XML = `<hierarchy rotation="0">
+  <node class="android.widget.TextView" text="Resultado Big Mac" bounds="[40,300][1000,400]" clickable="true" enabled="true" />
+</hierarchy>`;
+
+  const HOME: FakeScreen = {
+    activities: SAFE_ACTIVITIES_DUMP,
+    windows: SAFE_WINDOWS_DUMP,
+    xml: HOME_XML,
+  };
+  const SEARCH: FakeScreen = {
+    activities: SAME_PKG_OTHER_ACTIVITY_ACTIVITIES_DUMP,
+    windows: SAME_PKG_OTHER_ACTIVITY_WINDOWS_DUMP,
+    xml: SEARCH_XML,
+  };
+  const RESULTS: FakeScreen = { ...HOME, xml: RESULTS_XML };
+  const OTHER_APP: FakeScreen = {
+    activities: OTHER_APP_ACTIVITIES_DUMP,
+    windows: OTHER_APP_WINDOWS_DUMP,
+    xml: SEARCH_XML,
+  };
+  const withRotation = (screen: FakeScreen, rotation: number): FakeScreen => ({
+    ...screen,
+    windows: `${screen.windows}  mRotation=${rotation}\n`,
+  });
+
+  /** Stateful mock device: input and captures may move it to another screen. */
+  function makeDevice(
+    initial: FakeScreen,
+    hooks: {
+      readonly onInput?: (cmd: string) => FakeScreen | undefined;
+      readonly onCat?: (read: number) => FakeScreen | undefined;
+    } = {},
+  ) {
+    const state = { screen: initial, reads: 0, guardChecks: 0 };
+    const inputs: string[] = [];
+    const ok = (stdout: string): ShellExecResult => ({
+      stdout,
+      stderr: "",
+      exitCode: 0,
+      truncated: false,
+    });
+    const { transport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        state.guardChecks += 1;
+        return ok(state.screen.activities);
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return ok(state.screen.windows);
+      }
+      if (cmd.includes("'cat'")) {
+        state.reads += 1;
+        const { xml } = state.screen;
+        // Switching after the read lands between pre- and post-flight guards.
+        state.screen = hooks.onCat?.(state.reads) ?? state.screen;
+        return ok(xml);
+      }
+      if (cmd.startsWith("'input'")) {
+        inputs.push(cmd);
+        state.screen = hooks.onInput?.(cmd) ?? state.screen;
+      }
+      return ok("");
+    });
+    return { transport, state, inputs };
+  }
+
+  const noSleep = async (): Promise<void> => undefined;
+
+  it("validates the waitSettle schema strictly", () => {
+    const valid = [
+      { type: "waitSettle" },
+      { type: "waitSettle", quietMs: 50, timeoutMs: 0 },
+      { type: "waitSettle", quietMs: 1_000, timeoutMs: 10_000 },
+    ];
+    const invalid = [
+      { type: "waitSettle", quietMs: 49 },
+      { type: "waitSettle", quietMs: 1_001 },
+      { type: "waitSettle", quietMs: 80.5 },
+      { type: "waitSettle", timeoutMs: -1 },
+      { type: "waitSettle", timeoutMs: 10_001 },
+      { type: "waitSettle", ms: 100 },
+    ];
+    for (const action of valid) {
+      expect(UiActionSchema.safeParse(action).success).toBe(true);
+      expect(UiActionBatchSchema.safeParse([action]).success).toBe(true);
+    }
+    for (const action of invalid) {
+      expect(UiActionSchema.safeParse(action).success).toBe(false);
+    }
+  });
+
+  it("runs a multi-screen same-package batch in one call", async () => {
+    const { transport, inputs } = makeDevice(HOME, {
+      onInput: (cmd) =>
+        cmd.includes("'ENTER'") ? RESULTS : cmd === "'input' 'tap' '520' '560'" ? SEARCH : undefined,
+    });
+
+    const res = await runUiActions(transport, "PIX-001", {
+      actions: [
+        { type: "tapText", text: "Busca" },
+        { type: "waitSettle" },
+        { type: "typeInto", textMatch: "Buscar itens", text: "Big Mac", submit: true },
+        { type: "waitSettle" },
+      ],
+      expectedStateHash: parseUiHierarchyXml(HOME_XML).stateHash,
+      thenSnapshot: true,
+      sleep: noSleep,
+    });
+
+    expect(res.steps.map((step) => step.type)).toEqual([
+      "tapText",
+      "waitSettle",
+      "typeInto",
+      "waitSettle",
+    ]);
+    expect(res.steps[1]).toEqual({ index: 1, type: "waitSettle", waitMs: expect.any(Number) });
+    expect(inputs).toEqual([
+      "'input' 'tap' '520' '560'",
+      "'input' 'tap' '520' '170'",
+      "'input' 'text' 'Big%sMac'",
+      "'input' 'keyevent' 'ENTER'",
+    ]);
+    expect(res.snapshot?.elements[0]?.text).toBe("Resultado Big Mac");
+  });
+
+  it.each([
+    ["waitSettle", { type: "waitSettle" as const }],
+    ["tapText", { type: "tapText" as const, text: "Buscar itens" }],
+    ["typeInto", { type: "typeInto" as const, textMatch: "Buscar itens", text: "x" }],
+    ["waitForText", { type: "waitForText" as const, text: "Buscar itens" }],
+  ])("aborts %s with STALE_UI_STATE when another package takes over", async (_name, action) => {
+    const { transport, inputs } = makeDevice(HOME, { onInput: () => OTHER_APP });
+    await expect(
+      runUiActions(transport, "PIX-001", {
+        actions: [{ type: "tapText", text: "Busca" }, action],
+        sleep: noSleep,
+      }),
+    ).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+    expect(inputs).toHaveLength(1);
+  });
+
+  it.each(["waitSettle", "waitForText"] as const)(
+    "aborts %s with STALE_UI_STATE on rotation or context change during capture",
+    async (type) => {
+      const action =
+        type === "waitSettle"
+          ? { type, timeoutMs: 0 }
+          : { type, text: "Buscar itens", timeoutMs: 200 };
+
+      const rotated = makeDevice(withRotation(HOME, 0), {
+        onInput: () => withRotation(SEARCH, 1),
+      });
+      await expect(
+        runUiActions(rotated.transport, "PIX-001", {
+          actions: [{ type: "tapText", text: "Busca" }, action],
+          sleep: noSleep,
+        }),
+      ).rejects.toMatchObject({ code: "STALE_UI_STATE", message: expect.stringContaining("before step 2") });
+
+      // Same package on both sides, but the capture itself straddles the transition.
+      const straddled = makeDevice(HOME, { onCat: () => SEARCH });
+      await expect(
+        runUiActions(straddled.transport, "PIX-001", { actions: [action], sleep: noSleep }),
+      ).rejects.toMatchObject({
+        code: "STALE_UI_STATE",
+        message: expect.stringContaining("during live snapshot capture"),
+      });
+    },
+  );
+
+  it.each([
+    ["FLAG_SECURE", { ...HOME, windows: FLAG_SECURE_WINDOWS_DUMP }],
+    ["sensitive app", { ...HOME, activities: SENSITIVE_ACTIVITIES_DUMP }],
+    ["KEYGUARD_ACTIVE", { ...HOME, activities: KEYGUARD_ACTIVITIES_DUMP }],
+  ])("propagates POLICY_BLOCKED (%s) that appears during waitSettle", async (_name, blocked) => {
+    const sleeps: number[] = [];
+    const { transport, inputs } = makeDevice(HOME, { onCat: () => blocked });
+    await expect(
+      runUiActions(transport, "PIX-001", {
+        actions: [{ type: "waitSettle" }, { type: "tapText", text: "Busca" }],
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      }),
+    ).rejects.toMatchObject({ code: "POLICY_BLOCKED", retryable: false });
+    expect(sleeps).toEqual([]);
+    expect(inputs).toEqual([]);
+  });
+
+  it("passes settle parameters to UiDaemon and reuses its capture for the next semantic step", async () => {
+    const waitSettle = vi.fn(async () => ({
+      ok: true as const,
+      op: "wait_settle" as const,
+      package: "com.example.notes",
+      activity: "",
+      rotation: 0,
+      totalNodes: 1,
+      settled: true,
+      timedOut: false,
+      eventsEnabled: true,
+      elapsedMs: 90,
+      nodes: [
+        {
+          class: "android.widget.Button",
+          text: "Busca",
+          contentDesc: "",
+          resourceId: "",
+          bounds: [40, 500, 1000, 620] as const,
+          clickable: true,
+          scrollable: false,
+          focused: false,
+          enabled: true,
+          password: false,
+          checkable: false,
+          checked: false,
+        },
+      ],
+    }));
+    const captureTree = vi.fn(async () => {
+      throw new Error("the settled capture should be reused");
+    });
+    const uiDaemonManager = {
+      isAvailable: vi.fn(async () => true),
+      waitSettle,
+      captureTree,
+    } as unknown as UiDaemonManager;
+    const { transport, state, inputs } = makeDevice(HOME);
+
+    await runUiActions(transport, "PIX-001", {
+      actions: [
+        { type: "waitSettle", quietMs: 90, timeoutMs: 700 },
+        { type: "tapText", text: "Busca" },
+      ],
+      uiDaemonManager,
+    });
+
+    expect(waitSettle).toHaveBeenCalledExactlyOnceWith(
+      transport,
+      "PIX-001",
+      expect.objectContaining({
+        quietMs: 90,
+        timeoutMs: 700,
+        expectedPackage: "com.example.notes",
+      }),
+    );
+    expect(captureTree).not.toHaveBeenCalled();
+    expect(state.reads).toBe(0);
+    // Batch start + waitSettle pre-flight + waitSettle post-flight.
+    expect(state.guardChecks).toBe(3);
+    expect(inputs).toEqual(["'input' 'tap' '520' '560'"]);
+  });
+
+  it("does not reuse a settled capture across an intermediate wait", async () => {
+    const { transport, state } = makeDevice(HOME);
+    await runUiActions(transport, "PIX-001", {
+      actions: [
+        { type: "waitSettle", timeoutMs: 0 },
+        { type: "wait", ms: 10 },
+        { type: "tapText", text: "Busca" },
+      ],
+      sleep: noSleep,
+    });
+    expect(state.reads).toBe(2);
+  });
+
+  it("keeps the live strict guard for coordinate taps right after waitSettle", async () => {
+    const { transport, state, inputs } = makeDevice(HOME);
+    const shell = transport.shell;
+    const blockAfterSettle: AdbTransport = {
+      ...transport,
+      shell: async (serial, command, opts) => {
+        // Checks: 1 = batch start, 2-3 = waitSettle pre/post-flight, 4 = tap guard.
+        if (state.guardChecks === 3) {
+          state.screen = SEARCH;
+        }
+        return shell(serial, command, opts);
+      },
+    };
+    await expect(
+      runUiActions(blockAfterSettle, "PIX-001", {
+        actions: [
+          { type: "waitSettle", timeoutMs: 0 },
+          { type: "tap", x: 10, y: 20 },
+        ],
+        sleep: noSleep,
+      }),
+    ).rejects.toMatchObject({ code: "STALE_UI_STATE" });
+    expect(inputs).toEqual([]);
+  });
+
+  it("falls back to adaptive polling when UiDaemon does not support wait_settle", async () => {
+    const waitSettle = vi.fn(async () => {
+      throw new PalmoError({
+        code: "UI_DAEMON_UNSUPPORTED_OP",
+        message: "UiDaemon v1 does not support wait_settle.",
+        retryable: false,
+      });
+    });
+    const uiDaemonManager = {
+      isAvailable: vi.fn(async () => true),
+      waitSettle,
+      captureTree: vi.fn(async () => {
+        throw new PalmoError({
+          code: "UI_DAEMON_UNAVAILABLE",
+          message: "tree unavailable",
+          retryable: true,
+        });
+      }),
+    } as unknown as UiDaemonManager;
+
+    for (const manager of [uiDaemonManager, undefined]) {
+      const sleeps: number[] = [];
+      const { transport, state } = makeDevice(HOME);
+      const res = await runUiActions(transport, "PIX-001", {
+        actions: [{ type: "waitSettle" }],
+        ...(manager !== undefined ? { uiDaemonManager: manager } : {}),
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      });
+      expect(res.steps).toEqual([{ index: 0, type: "waitSettle", waitMs: expect.any(Number) }]);
+      expect(state.reads).toBe(2);
+      expect(sleeps).toEqual([100]);
+    }
+    expect(waitSettle).toHaveBeenCalledTimes(1);
+  });
+
+  it("pins hash and exact window context for waitSettle before any mutation when expectedStateHash is set", async () => {
+    const expectedStateHash = parseUiHierarchyXml(HOME_XML).stateHash;
+    const actions = [
+      { type: "waitSettle" as const, timeoutMs: 0 },
+      { type: "tapText" as const, text: "Busca" },
+    ];
+
+    const matching = makeDevice(HOME);
+    const res = await runUiActions(matching.transport, "PIX-001", {
+      actions,
+      expectedStateHash,
+      sleep: noSleep,
+    });
+    expect(res.executedCount).toBe(2);
+
+    // Content diverges in the same window.
+    const { transport, inputs, state } = makeDevice(HOME);
+    const shell = transport.shell;
+    const divergeContent: AdbTransport = {
+      ...transport,
+      shell: async (serial, command, opts) => {
+        if (state.reads === 1 && state.guardChecks === 2) {
+          state.screen = RESULTS;
+        }
+        return shell(serial, command, opts);
+      },
+    };
+    await expect(
+      runUiActions(divergeContent, "PIX-001", { actions, expectedStateHash, sleep: noSleep }),
+    ).rejects.toMatchObject({
+      code: "STALE_UI_STATE",
+      message: expect.stringContaining("(waitSettle)"),
+    });
+    expect(inputs).toEqual([]);
+
+    // Same content, but a different activity of the same package: no same-package relaxation.
+    const moved = makeDevice(HOME);
+    const movedShell = moved.transport.shell;
+    const moveActivity: AdbTransport = {
+      ...moved.transport,
+      shell: async (serial, command, opts) => {
+        const cmd = Array.isArray(command) ? command.join(" ") : String(command);
+        if (moved.state.guardChecks === 2 && cmd.includes("dumpsys activity activities")) {
+          moved.state.screen = { ...SEARCH, xml: HOME_XML };
+        }
+        return movedShell(serial, command, opts);
+      },
+    };
+    await expect(
+      runUiActions(moveActivity, "PIX-001", { actions, expectedStateHash, sleep: noSleep }),
+    ).rejects.toMatchObject({
+      code: "STALE_UI_STATE",
+      message: expect.stringContaining("context changed before step 1 (waitSettle)"),
+    });
+    expect(moved.inputs).toEqual([]);
+  });
+});
