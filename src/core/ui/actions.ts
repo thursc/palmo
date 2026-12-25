@@ -17,6 +17,7 @@ import { PalmoError } from "../types.js";
 import {
   DEFAULT_SWIPE_DURATION_MS,
   isUiDriver,
+  resolveAndroidKeyCode,
   type FastUiSession,
   type ScrcpySessionManager,
   type UiDriver,
@@ -523,6 +524,8 @@ export async function runUiActions(
     let guardFresh = false;
     let activeScrcpySession: FastUiSession | null = null;
     let actualDriver: "adb" | "scrcpy" = useScrcpy ? "scrcpy" : "adb";
+    let acquiredScrcpy = false;
+    let usedAdbForKey = false;
     const executedSteps: ExecutedUiActionStep[] = [];
 
     const assertWindowContextUnchanged = (
@@ -723,6 +726,7 @@ export async function runUiActions(
           options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {},
         );
         activeScrcpySession = session;
+        acquiredScrcpy = true;
         actualDriver = "scrcpy";
 
         // Opening or reconnecting a scrcpy session can take seconds; re-validate
@@ -1146,11 +1150,19 @@ export async function runUiActions(
       const allowSamePackage = hasMutated;
       await ensureGuardFresh(i, "key", undefined, allowSamePackage);
       let stepCommand: string;
-      const keyResult = await acquireScrcpySession(i, "key", {
-        allowSamePackageTransition: allowSamePackage,
-      });
-      if (keyResult.session !== null) {
-        await runOnScrcpySession(keyResult.session, i, "key", (session) =>
+      // `input keyevent` accepts every Android key name; the scrcpy keycode map does not.
+      const forceAdbKey =
+        requestedDriver === "auto" && useScrcpy && resolveAndroidKeyCode(action.key) === null;
+      usedAdbForKey ||= forceAdbKey;
+      const keySession = forceAdbKey
+        ? null
+        : (
+            await acquireScrcpySession(i, "key", {
+              allowSamePackageTransition: allowSamePackage,
+            })
+          ).session;
+      if (keySession !== null) {
+        await runOnScrcpySession(keySession, i, "key", (session) =>
           session.key(action.key),
         );
         stepCommand = `scrcpy:key(${action.key})`;
@@ -1252,7 +1264,7 @@ export async function runUiActions(
       snapshot?: UiSnapshot;
     } = {
       serial: device.serial,
-      driver: actualDriver,
+      driver: usedAdbForKey && !acquiredScrcpy ? "adb" : actualDriver,
       initialStateHash: baseStateHash,
       executedCount: executedSteps.length,
       steps: executedSteps,

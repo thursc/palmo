@@ -1597,6 +1597,36 @@ describe("Security invariants, UAD Unsafe, pre-write history, & partial failure"
     expect(await store.list()).toEqual([]);
   });
 
+  it.each([
+    ["signal exit", { stdout: "", stderr: "", exitCode: 137 }],
+    ["crash banner", { stdout: "", stderr: "Killed\n", exitCode: 1 }],
+    [
+      "positive confirmation with non-zero exit",
+      { stdout: "Package com.example.enabled new state: disabled-user\n", stderr: "", exitCode: 1 },
+    ],
+  ])("keeps undo history when a mutation fails ambiguously (%s)", async (_label, outcome) => {
+    const store = new HistoryStore({ dataDir: createTempDir() });
+    const { transport } = makeStatefulMockDevice({
+      installedPackages: { "com.example.enabled": "/system/app/Enabled/Enabled.apk" },
+      onWriteCommand: () => ({ ...outcome, truncated: false }),
+    });
+
+    await expect(
+      applyProfile(
+        transport,
+        { name: "ambiguous-fail", packages: { disable: ["com.example.enabled"] } },
+        store,
+        { dryRun: false, uadCatalog: DEFAULT_TEST_UAD_CATALOG },
+      ),
+    ).rejects.toMatchObject({ code: "PROFILE_STEP_FAILED" });
+
+    const records = await store.list();
+    expect(records).toHaveLength(1);
+    expect(records[0]?.entries).toEqual([
+      { type: "package_disable", pkg: "com.example.enabled", previousState: "enabled" },
+    ]);
+  });
+
   it("preserves uncertain in-flight step on timeout after simulated mutation (both first-step and partial failure)", async () => {
     // 1. Timeout on the very first step AFTER the device actually mutated the setting
     const store1 = new HistoryStore({ dataDir: createTempDir() });

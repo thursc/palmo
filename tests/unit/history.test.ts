@@ -123,6 +123,22 @@ describe("HistoryStore", () => {
     });
   });
 
+  it("reports HISTORY_IO_ERROR when the history directory cannot be created", async () => {
+    const dir = createTempDataDir();
+    writeFileSync(path.join(dir, "history"), "not a directory", "utf8");
+    const store = new HistoryStore({ dataDir: dir });
+
+    await expect(
+      store.save({
+        id: "blocked_dir",
+        createdAt: new Date().toISOString(),
+        serial: "DEV-1",
+        source: "test",
+        entries: [],
+      }),
+    ).rejects.toMatchObject({ code: "HISTORY_IO_ERROR", retryable: false });
+  });
+
   it("blocks path traversal and malformed history ids", async () => {
     const store = new HistoryStore({ dataDir: createTempDataDir() });
     const badIds = [

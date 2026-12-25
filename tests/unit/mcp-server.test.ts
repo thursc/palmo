@@ -1587,6 +1587,21 @@ describe("Palmo MCP server (stdio tools contract)", () => {
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 
+  it("forwards every injected dependency from runStdioMcpServer to the server", async () => {
+    const stdin = new PassThrough();
+    const snapshotCache = new UiSnapshotCache();
+    const serverRun = runStdioMcpServer({
+      stdin,
+      stdout: new PassThrough(),
+      registerSignals: false,
+      snapshotCache,
+    });
+    stdin.end();
+    stdin.resume();
+    await serverRun;
+    expect(snapshotCache.isClosed).toBe(true);
+  });
+
   it("shuts down runStdioMcpServer and closes ADB transport cleanly on SIGINT", async () => {
     const { transport, closeSpy } = createMockTransport();
     const stdin = new PassThrough();

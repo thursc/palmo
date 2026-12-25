@@ -10,8 +10,11 @@ import {
   buildStorageProbeCommand,
   getParentStoragePath,
   parseAtomicStorageMoveOutcome,
+  PACKAGE_NAME_RE,
   parseStorageProbeKind,
+  SETTING_KEY_RE,
   STORAGE_ROOT,
+  storagePathsOverlap,
   validatePackageName,
   validateSettingKey,
   validateSettingNamespace,
@@ -31,8 +34,6 @@ import { PalmoError } from "../types.js";
 export const HISTORY_ID_RE = /^[a-zA-Z0-9_-]+$/;
 const MAX_HISTORY_ID_LENGTH = 128;
 const APPOP_NAME_RE = /^[A-Za-z][A-Za-z0-9_.:-]{0,127}$/;
-const PACKAGE_NAME_RE = /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/;
-const SETTING_KEY_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,127}$/;
 const ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 export type AppopMode = "allow" | "ignore" | "deny" | "default" | "foreground";
@@ -313,13 +314,7 @@ const StorageMoveEntrySchema = z
   })
   .strict()
   .superRefine((entry, ctx) => {
-    const fromLower = entry.fromPath.toLowerCase();
-    const toLower = entry.toPath.toLowerCase();
-    if (
-      fromLower === toLower ||
-      toLower.startsWith(`${fromLower}/`) ||
-      fromLower.startsWith(`${toLower}/`)
-    ) {
+    if (storagePathsOverlap(entry.fromPath, entry.toPath)) {
       ctx.addIssue({
         code: "custom",
         path: ["toPath"],
@@ -592,7 +587,16 @@ export class HistoryStore {
     const validated = parseHistoryRecord(record, record.id);
     const targetPath = this.#resolveRecordPath(validated.id);
 
-    await mkdir(this.historyDir, { recursive: true });
+    try {
+      await mkdir(this.historyDir, { recursive: true });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new PalmoError({
+        code: "HISTORY_IO_ERROR",
+        message: `Failed to create history directory "${this.historyDir}": ${detail}`,
+        retryable: false,
+      });
+    }
     const serialized = `${JSON.stringify(validated, null, 2)}\n`;
 
     try {
@@ -713,27 +717,7 @@ export class HistoryStore {
       existing.id,
     );
 
-    const targetPath = this.#resolveRecordPath(existing.id);
-    const tmpPath = path.join(
-      this.historyDir,
-      `.${existing.id}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
-    );
-    const serialized = `${JSON.stringify(updated, null, 2)}\n`;
-
-    try {
-      await writeFile(tmpPath, serialized, { encoding: "utf8", flag: "wx" });
-      await rename(tmpPath, targetPath);
-    } catch (error) {
-      await unlink(tmpPath).catch(() => undefined);
-      const detail = error instanceof Error ? error.message : String(error);
-      throw new PalmoError({
-        code: "HISTORY_IO_ERROR",
-        message: `Failed to mark history record "${existing.id}" as undone: ${detail}`,
-        retryable: false,
-      });
-    }
-
-    return updated;
+    return this.#replaceRecord(updated, `Failed to mark history record "${existing.id}" as undone`);
   }
 
   async update(record: HistoryRecord): Promise<HistoryRecord> {
@@ -741,12 +725,16 @@ export class HistoryStore {
     const existing = await this.load(record.id);
     const updated = parseHistoryRecord(record, existing.id);
 
-    const targetPath = this.#resolveRecordPath(existing.id);
+    return this.#replaceRecord(updated, `Failed to update history record "${existing.id}"`);
+  }
+
+  async #replaceRecord(record: HistoryRecord, failureLabel: string): Promise<HistoryRecord> {
+    const targetPath = this.#resolveRecordPath(record.id);
     const tmpPath = path.join(
       this.historyDir,
-      `.${existing.id}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
+      `.${record.id}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
     );
-    const serialized = `${JSON.stringify(updated, null, 2)}\n`;
+    const serialized = `${JSON.stringify(record, null, 2)}\n`;
 
     try {
       await writeFile(tmpPath, serialized, { encoding: "utf8", flag: "wx" });
@@ -756,12 +744,12 @@ export class HistoryStore {
       const detail = error instanceof Error ? error.message : String(error);
       throw new PalmoError({
         code: "HISTORY_IO_ERROR",
-        message: `Failed to update history record "${existing.id}": ${detail}`,
+        message: `${failureLabel}: ${detail}`,
         retryable: false,
       });
     }
 
-    return updated;
+    return record;
   }
 
   async remove(id: string): Promise<void> {
@@ -911,13 +899,7 @@ function buildPlannedUndoStep(
     case "storage_move": {
       const fromPath = validateStoragePath(entry.fromPath, { forMutation: true });
       const toPath = validateStoragePath(entry.toPath, { forMutation: true });
-      const fromLower = fromPath.toLowerCase();
-      const toLower = toPath.toLowerCase();
-      if (
-        fromLower === toLower ||
-        toLower.startsWith(`${fromLower}/`) ||
-        fromLower.startsWith(`${toLower}/`)
-      ) {
+      if (storagePathsOverlap(fromPath, toPath)) {
         throw new PalmoError({
           code: "INVALID_HISTORY_RECORD",
           message: `Invalid storage_move entry: "${fromPath}" and "${toPath}" overlap.`,

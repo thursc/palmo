@@ -3,7 +3,6 @@
 import {
   constants as fsConstants,
   existsSync,
-  readFileSync,
   realpathSync,
   type BigIntStats,
 } from "node:fs";
@@ -103,6 +102,7 @@ import {
   type UiSnapshot,
 } from "../core/ui/snapshot.js";
 import { UiDaemonManager } from "../core/ui/ui-daemon.js";
+import { getPackageVersion } from "../core/version.js";
 import {
   runStdioMcpServer,
   type RunStdioMcpServerOptions,
@@ -254,28 +254,9 @@ const COMMANDS_WITH_POSITIONAL: ReadonlySet<CliCommand> = new Set<CliCommand>([
   "verify",
 ]);
 
-export function getCliVersion(): string {
-  const raw = readFileSync(new URL("../../package.json", import.meta.url), "utf8");
-  const parsed: unknown = JSON.parse(raw);
+export { getPackageVersion as getCliVersion };
 
-  if (
-    typeof parsed !== "object" ||
-    parsed === null ||
-    !("version" in parsed) ||
-    typeof parsed.version !== "string" ||
-    parsed.version.length === 0
-  ) {
-    throw new PalmoError({
-      code: "INVALID_PACKAGE_METADATA",
-      message: "Could not read a valid version from package.json.",
-      retryable: false,
-    });
-  }
-
-  return parsed.version;
-}
-
-export function formatHelpText(version = getCliVersion()): string {
+export function formatHelpText(version = getPackageVersion()): string {
   return [
     `palmo v${version}`,
     "Local, free Android device control, diagnostics, and optimization CLI.",
@@ -2513,7 +2494,7 @@ export async function runCli(
   if (parsed.kind === "version") {
     return {
       exitCode: 0,
-      stdout: `${getCliVersion()}\n`,
+      stdout: `${getPackageVersion()}\n`,
       stderr: "",
     };
   }
@@ -2804,11 +2785,11 @@ export async function runCli(
       let parsedActions: unknown;
       try {
         parsedActions = JSON.parse(rawActionsJson);
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
+      } catch {
+        // V8 parse errors quote the payload, which may contain text meant for a "type" action.
         throw new PalmoError({
           code: "INVALID_ARGUMENTS",
-          message: `Invalid JSON in ${actionsSourceLabel}: ${detail}`,
+          message: `Invalid JSON in ${actionsSourceLabel}: expected a JSON array of UI actions (payload redacted).`,
           retryable: false,
         });
       }

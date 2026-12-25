@@ -824,6 +824,58 @@ describe("runUiActions (expectedStateHash, ref invalidation, strict guard)", () 
     await manager.closeAll();
   });
 
+  it("sends keys unknown to scrcpy through ADB in auto mode without dropping the warm session", async () => {
+    const scrcpyKeys: string[] = [];
+    const inputCommands: string[] = [];
+    const closeSpy = vi.fn(async () => undefined);
+    const manager = new ScrcpySessionManager({
+      dataDir: createTempDataDir(),
+      env: {},
+      sessionFactory: async (opts) => ({
+        serial: opts.serial,
+        isOpen: true,
+        tap: async () => undefined,
+        swipe: async () => undefined,
+        type: async () => undefined,
+        key: async (key) => {
+          scrcpyKeys.push(key);
+        },
+        close: closeSpy,
+      }),
+    });
+    const { transport } = makeNonReentrantTransport((cmd) => {
+      inputCommands.push(cmd);
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+    const run = (driver: "auto" | "scrcpy", keys: readonly string[]) =>
+      runUiActions(transport, undefined, {
+        driver,
+        scrcpyManager: manager,
+        guardOptions: { mode: "open" },
+        actions: keys.map((key) => ({ type: "key" as const, key })),
+      });
+
+    const adbOnly = await run("auto", ["KEYCODE_LANGUAGE_SWITCH"]);
+    expect(adbOnly.driver).toBe("adb");
+    expect(manager.hasActiveSession(adbOnly.serial)).toBe(false);
+
+    const mixed = await run("auto", ["HOME", "KEYCODE_LANGUAGE_SWITCH", "BACK"]);
+    expect(mixed.driver).toBe("scrcpy");
+    expect(mixed.steps[1]?.command).toBe("'input' 'keyevent' 'KEYCODE_LANGUAGE_SWITCH'");
+    expect(scrcpyKeys).toEqual(["HOME", "BACK"]);
+    expect(inputCommands).toEqual([
+      "'input' 'keyevent' 'KEYCODE_LANGUAGE_SWITCH'",
+      "'input' 'keyevent' 'KEYCODE_LANGUAGE_SWITCH'",
+    ]);
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    // An explicit scrcpy driver never falls back silently.
+    await run("scrcpy", ["KEYCODE_LANGUAGE_SWITCH"]);
+    expect(scrcpyKeys).toEqual(["HOME", "BACK", "KEYCODE_LANGUAGE_SWITCH"]);
+
+    await manager.closeAll();
+  });
+
   it("aborts with STALE_UI_STATE when target ref button changes label, shifts position significantly, or rotation changes after step 1", async () => {
     const baseXml = `<hierarchy rotation="0">
   <node resource-id="com.example:id/a" text="Open" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,100][300,200]" />

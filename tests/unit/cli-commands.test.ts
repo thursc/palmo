@@ -1549,6 +1549,15 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
       throw new Error("should not touch transport on invalid --actions / --actions-file input");
     });
 
+    // Malformed JSON errors never echo payload fragments (may contain typed secrets)
+    const leakRes = await runCli(["act", "--actions", "-", "--json"], {
+      createTransport: createTransportSpy,
+      readStdin: async () => '[{"type":"type","text":hunter2}]',
+    });
+    expect(leakRes.exitCode).toBe(1);
+    expect(leakRes.stderr).toContain("Invalid JSON in");
+    expect(leakRes.stderr).not.toContain("hunter2");
+
     // 3. --actions - error cases: empty, whitespace, invalid JSON, valid JSON at 65537 bytes
     for (const badPayload of ["", "   \r\n\t  ", "{not-json"]) {
       const res = await runCli(["act", "--actions", "-", "--json"], {
