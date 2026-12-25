@@ -374,20 +374,12 @@ ${boundary}`;
       PalmoError,
     );
 
-    try {
-      assertMutablePackage("com.miui.securitycenter", "xiaomi");
-    } catch (error) {
-      expect(error).toBeInstanceOf(PalmoError);
-      expect((error as PalmoError).code).toBe("POLICY_BLOCKED");
-      expect((error as PalmoError).retryable).toBe(false);
-    }
-
-    try {
-      assertMutablePackage("com.bad;rm -rf /");
-    } catch (error) {
-      expect(error).toBeInstanceOf(PalmoError);
-      expect((error as PalmoError).code).toBe("INVALID_PACKAGE_NAME");
-    }
+    expect(() => assertMutablePackage("com.miui.securitycenter", "xiaomi")).toThrowError(
+      expect.objectContaining({ code: "POLICY_BLOCKED", retryable: false }),
+    );
+    expect(() => assertMutablePackage("com.bad;rm -rf /")).toThrowError(
+      expect.objectContaining({ code: "INVALID_PACKAGE_NAME" }),
+    );
 
     expect(assertMutablePackage("com.example.optionalapp", "samsung")).toBe(
       "com.example.optionalapp",
