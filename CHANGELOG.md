@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-25
+
 ### Added
 - **Real-Time UI Daemon (Phase 2):** minimal resident Android DEX helper (`android-helper/src/dev/palmo/UiDaemon.java`, built via `android-helper/build-dex.ps1`) launched through `app_process` with `UiAutomation` (`FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES`, runtime `clearCache()`, on-device password redaction, clean EOF shutdown) and persistent Node.js client (`src/core/ui/ui-daemon.ts`) with SHA-256 verification, 30 s idle timeout, and transparent fallback to `uiautomator dump` while preserving `strict` pre/post-flight guards.
 - **Persistent H.264 Decoder (opt-in, `open` mode):** streaming `ffmpeg` decoder (`src/core/ui/video-decoder.ts`, enabled via `PALMO_PERSISTENT_DECODER=on`) with PNG chunk framing, rotation rebuilds, and budgeted fallback to one-shot decoding (`strict` mode remains one-shot only).
