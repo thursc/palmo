@@ -892,8 +892,9 @@ export async function runUiActions(
       }
     }
 
-    // Invalidate pre-action cached snapshot before executing any steps (waits or mutations).
+    // Invalidate pre-action cached snapshot and any warm scrcpy display cache before executing steps.
     options.snapshotCache?.invalidate(device.serial);
+    options.scrcpyManager?.getActiveSession(device.serial)?.invalidateDisplayCache?.();
 
     for (let i = 0; i < actions.length; i += 1) {
       const action = actions[i];
@@ -905,9 +906,11 @@ export async function runUiActions(
         if (action.ms > 0) {
           await sleepImpl(action.ms);
         }
-        // An async screen change or sensitive window may appear during wait.
+        // An async screen change, rotation, or sensitive window may appear during wait.
         guardFresh = false;
         stateDirty = true;
+        (activeScrcpySession ?? options.scrcpyManager?.getActiveSession(device.serial))
+          ?.invalidateDisplayCache?.();
         executedSteps.push({
           index: i,
           type: "wait",
@@ -1167,6 +1170,7 @@ export async function runUiActions(
         snapshotOpts as CaptureUiSnapshotOptions,
       );
 
+      let settleAbortedByError = false;
       if (settleTimeoutMs > 0) {
         const useWallClock = options.sleep === undefined;
         const startMs = useWallClock ? Date.now() : 0;
@@ -1184,11 +1188,22 @@ export async function runUiActions(
           accumulatedSleepMs += delayMs;
           nextDelayMs = Math.min(200, nextDelayMs + 50);
 
-          const nextCapture = await captureUiSnapshotWithContextInQueue(
-            transport,
-            device.serial,
-            snapshotOpts as CaptureUiSnapshotOptions,
-          );
+          let nextCapture: UiSnapshotWithContext;
+          try {
+            nextCapture = await captureUiSnapshotWithContextInQueue(
+              transport,
+              device.serial,
+              snapshotOpts as CaptureUiSnapshotOptions,
+            );
+          } catch (error) {
+            if (error instanceof PalmoError && error.code === "POLICY_BLOCKED") {
+              throw error;
+            }
+            // Keep the last valid post-action snapshot on transient dump/ADB errors
+            // so callers do not retry the already-executed mutation (double-tap risk).
+            settleAbortedByError = true;
+            break;
+          }
           const settled =
             !nextCapture.contextChangedDuringCapture &&
             !finalCapture.contextChangedDuringCapture &&
@@ -1202,6 +1217,7 @@ export async function runUiActions(
 
       finalSnapshot = finalCapture.snapshot;
       if (
+        !settleAbortedByError &&
         options.snapshotCache !== undefined &&
         !finalCapture.contextChangedDuringCapture &&
         accessOptions.mode === "strict" &&

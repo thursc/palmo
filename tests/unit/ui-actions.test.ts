@@ -3063,21 +3063,21 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
     expect(cache.get("PIX-001")).toBeUndefined();
     currentXml = SCREEN_A_XML;
 
-    // 4. Warm cache again, then sensitive screen opens -> live strict guard MUST still block with POLICY_BLOCKED!
+    // 4. Warm cache again, then sensitive screen opens -> live strict guard in cache-reuse path MUST still block with POLICY_BLOCKED!
     await captureUiSnapshot(transport, undefined, { snapshotCache: cache });
     expect(dumpCount).toBe(5);
     currentActivities = SENSITIVE_ACTIVITIES_DUMP;
     await expect(
       runUiActions(transport, undefined, {
         actions: [{ type: "tap", ref: "e1" }],
-        expectedStateHash: snap1.stateHash,
         snapshotCache: cache,
       }),
     ).rejects.toMatchObject({ code: "POLICY_BLOCKED", retryable: false });
     expect(dumpCount).toBe(5);
     expect(cache.get("PIX-001")).toBeUndefined();
 
-    // 5. WindowContext drift falls back transparently to fresh dump (and throws STALE_UI_STATE when XML changed)
+    // 5. WindowContext drift during cache-reuse path (ref-only, ref e2 exists in cached SCREEN_A_XML but not SCREEN_B_XML)
+    // falls back transparently to a fresh dump instead of tapping the stale cached ref!
     currentActivities = SAFE_ACTIVITIES_DUMP;
     await captureUiSnapshot(transport, undefined, { snapshotCache: cache });
     expect(dumpCount).toBe(6);
@@ -3086,11 +3086,10 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
     currentXml = SCREEN_B_XML;
     await expect(
       runUiActions(transport, undefined, {
-        actions: [{ type: "tap", ref: "e1" }],
-        expectedStateHash: snap1.stateHash,
+        actions: [{ type: "tap", ref: "e2" }],
         snapshotCache: cache,
       }),
-    ).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+    ).rejects.toMatchObject({ code: "ELEMENT_NOT_FOUND", retryable: false });
     expect(dumpCount).toBe(7); // fresh dump executed on context drift!
 
     // 6. TTL expiry (before AND during assertUiAllowed), maxNodes mismatch, missing ref, and mid-batch failure
@@ -3280,5 +3279,79 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
       }),
     ).rejects.toMatchObject({ code: "POLICY_BLOCKED", retryable: false });
     expect(cache.get("PIX-001")).toBeUndefined();
+
+    // Transient dump failure during settleTimeoutMs keeps the last valid snapshot (no retry double-tap risk)
+    let dumpCalls = 0;
+    const { transport: transientSettleTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'uiautomator' 'dump'")) {
+        dumpCalls += 1;
+        if (dumpCalls === 2) {
+          return { stdout: "ERROR: could not get idle state.", stderr: "", exitCode: 0, truncated: false };
+        }
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: SCREEN_B_XML, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const transientRes = await runUiActions(transientSettleTransport, undefined, {
+      actions: [{ type: "tap", x: 10, y: 20 }],
+      thenSnapshot: true,
+      settleTimeoutMs: 500,
+      sleep: async () => undefined,
+      snapshotCache: cache,
+    });
+    expect(transientRes.executedCount).toBe(1);
+    expect(transientRes.snapshot?.stateHash).toBe(parseUiHierarchyXml(SCREEN_B_XML).stateHash);
+    expect(dumpCalls).toBe(2);
+    expect(cache.get("PIX-001")).toBeUndefined();
+
+    // runUiActions invalidates warm scrcpy display cache at batch start and after wait steps (B-1)
+    const invalidateDisplayCache = vi.fn();
+    const warmSession: FastUiSession = {
+      serial: "PIX-001",
+      isOpen: true,
+      tap: vi.fn(async () => undefined),
+      swipe: vi.fn(async () => undefined),
+      type: vi.fn(async () => undefined),
+      key: vi.fn(async () => undefined),
+      invalidateDisplayCache,
+      close: vi.fn(async () => undefined),
+    };
+    const scrcpyManager = new ScrcpySessionManager({
+      dataDir: createTempDataDir("palmo-ui-act-cache-inv-"),
+      env: {},
+      sessionFactory: async () => warmSession,
+    });
+    const { transport: scrcpyTransport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+    await scrcpyManager.getSession(scrcpyTransport, "PIX-001");
+    await runUiActions(scrcpyTransport, "PIX-001", {
+      actions: [
+        { type: "tap", x: 10, y: 20 },
+        { type: "wait", ms: 50 },
+        { type: "tap", x: 30, y: 40 },
+      ],
+      driver: "scrcpy",
+      scrcpyManager,
+      sleep: async () => undefined,
+    });
+    // 1x at batch start + 1x after wait = 2 invalidations (no extra invalidation between consecutive taps)
+    expect(invalidateDisplayCache).toHaveBeenCalledTimes(2);
+    await scrcpyManager.closeAll();
   });
 });

@@ -1197,6 +1197,71 @@ describe("ScrcpySessionManager lifecycle (reuse, reconnect, video upgrade, close
     await session.close();
   });
 
+  it("refreshes immediately on out-of-bounds tap/swipe after fast rotation without advancing the clock (B-1)", async () => {
+    const injectTouch = vi.fn(async () => undefined);
+    const { transport } = makeMockTransport();
+    const fixedNow = () => 50_000;
+    let display = "init=1080x2400 cur=1080x2400 mCurrentRotation=ROTATION_0";
+    vi.mocked(transport.shell).mockImplementation(async () => ({
+      stdout: `Display: mDisplayId=0\n  ${display}`,
+      stderr: "",
+      exitCode: 0,
+      truncated: false,
+    }));
+
+    const session = TangoScrcpySession.fromClient({
+      serial: "FAST-001",
+      transport,
+      screenSize: { width: 1080, height: 2400 },
+      controller: { injectTouch } as unknown as ScrcpyControlMessageWriter,
+      exited: new Promise<void>(() => {}),
+      closeClient: async () => undefined,
+      sleep: async () => undefined,
+      now: fixedNow,
+      controlDisplayCacheTtlMs: 5_000,
+    });
+
+    // Warm cache in portrait 1080x2400
+    await session.tap(500, 500);
+    expect(transport.shell).toHaveBeenCalledTimes(1);
+    expect(injectTouch).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        pointerX: 500,
+        pointerY: 500,
+        videoWidth: 1080,
+        videoHeight: 2400,
+      }),
+    );
+
+    // Rotate to landscape 2400x1080 inside the 5s TTL (clock stays frozen at 50_000!)
+    display = "init=1080x2400 cur=2400x1080 mCurrentRotation=ROTATION_90";
+    await session.tap(2100, 500);
+    expect(transport.shell).toHaveBeenCalledTimes(2);
+    expect(injectTouch).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        pointerX: 2100,
+        pointerY: 500,
+        videoWidth: 2400,
+        videoHeight: 1080,
+      }),
+    );
+
+    // Rotate back to portrait 1080x2400; out-of-bounds swipe endpoint (y2=2100 > 1080) refreshes immediately
+    display = "init=1080x2400 cur=1080x2400 mCurrentRotation=ROTATION_0";
+    await session.swipe(500, 500, 500, 2100, 10);
+    expect(transport.shell).toHaveBeenCalledTimes(3);
+    expect(injectTouch).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        pointerX: 500,
+        pointerY: 2100,
+        videoWidth: 1080,
+        videoHeight: 2400,
+      }),
+    );
+
+    await session.close();
+  });
+
   it("opens dedicated ADB sessions via TangoAdbTransport.openAdbSession without touching shell cache", async () => {
     const closeSessionSpy = vi.fn(async () => undefined);
     const fakeSession: AdbSessionLike = {

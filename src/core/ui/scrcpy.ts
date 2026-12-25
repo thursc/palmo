@@ -2042,7 +2042,9 @@ export class TangoScrcpySession implements FastUiSession {
 
   async tap(x: number, y: number): Promise<void> {
     this.#assertOpen();
-    if (this.#controlTransport) await this.#ensureControlDisplayFresh(this.#controlTransport);
+    if (this.#controlTransport) {
+      await this.#ensureControlDisplayFresh(this.#controlTransport, [{ x, y }]);
+    }
     const { px, py, width, height } = this.#clampPoint(x, y);
 
     await this.#runControlOperation("tap", async () => {
@@ -2079,7 +2081,12 @@ export class TangoScrcpySession implements FastUiSession {
     durationMs = DEFAULT_SWIPE_DURATION_MS,
   ): Promise<void> {
     this.#assertOpen();
-    if (this.#controlTransport) await this.#ensureControlDisplayFresh(this.#controlTransport);
+    if (this.#controlTransport) {
+      await this.#ensureControlDisplayFresh(this.#controlTransport, [
+        { x: x1, y: y1 },
+        { x: x2, y: y2 },
+      ]);
+    }
     const effectiveDuration = Math.max(1, Math.round(durationMs));
     const steps = Math.max(
       MIN_SWIPE_STEPS,
@@ -2237,8 +2244,22 @@ export class TangoScrcpySession implements FastUiSession {
     }
   }
 
-  async #ensureControlDisplayFresh(transport: AdbTransport): Promise<void> {
+  async #ensureControlDisplayFresh(
+    transport: AdbTransport,
+    points?: readonly { readonly x: number; readonly y: number }[],
+  ): Promise<void> {
+    const hasOutOfBounds =
+      points !== undefined &&
+      points.some(
+        (pt) =>
+          pt.x < 0 ||
+          pt.y < 0 ||
+          pt.x > this.#screenWidth ||
+          pt.y > this.#screenHeight,
+      );
+
     if (
+      !hasOutOfBounds &&
       this.#controlDisplayCacheTtlMs > 0 &&
       this.#controlDisplayCachedAtMs !== null
     ) {
@@ -2246,6 +2267,10 @@ export class TangoScrcpySession implements FastUiSession {
       if (elapsed >= 0 && elapsed < this.#controlDisplayCacheTtlMs) {
         return;
       }
+    }
+
+    if (hasOutOfBounds) {
+      this.#controlDisplayCachedAtMs = null;
     }
 
     if (this.#controlDisplayRefreshPromise !== null) {
