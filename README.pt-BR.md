@@ -42,6 +42,7 @@ Dar `adb shell` livre para um agente de IA funciona para comandos pontuais de de
 | **`scrcpy-server` v3.3.4** *(89 KB)* | Opcional *(recomendado)* | Ativa entrada de UI ~10× mais rápida (`< 50 ms` por ação no canal binário aquecido do `scrcpy`; depende de `palmo scrcpy sync` ou `PALMO_SCRCPY_SERVER_PATH`); binário oficial Apache-2.0 verificado por SHA-256 pinado e auto-detectado | `palmo scrcpy sync` |
 | **Catálogo UAD-ng** | Opcional *(obrigatório para `debloat`)* | Lista comunitária curada exigida por `palmo debloat` para limpeza segura de pacotes de sistema (salva fora do Git) | `palmo uad sync` |
 | **`ffmpeg`** | Opcional | Decodificação mais rápida de screenshots via `scrcpy`; em `--driver auto`, screenshots fazem fallback automático para o `screencap` padrão do Android quando ausente (`--driver scrcpy` exige `scrcpy-server` + `ffmpeg`) | Instalar no `PATH` ou definir `PALMO_FFMPEG_PATH` |
+| **`palmo-ui-daemon.dex`** *(~20 KB)* | Opcional | Helper residente via `app_process` + `UiAutomation` (sem APK e sem root) para snapshots rápidos mesmo em telas animadas onde `uiautomator dump` dá timeout; auto-detectado em `PALMO_DATA_DIR/bin/` com fallback transparente para `uiautomator dump` | Compilar com [`android-helper/build-dex.ps1`](./android-helper/README.md) |
 
 Diagnóstico, gerenciamento de apps, perfis de configurações e controle de tela via ADB padrão funcionam apenas com **Node.js 24+** e **`adb`** (`palmo debloat` requer o catálogo sincronizado via `palmo uad sync`, e o canal rápido `< 50 ms` do `scrcpy` depende de `palmo scrcpy sync` ou `PALMO_SCRCPY_SERVER_PATH`). Nenhum binário de terceiros nem catálogo GPLv3 é incluído no repositório.
 
@@ -184,7 +185,7 @@ palmo screenshot --out screen.png                            # Screenshot PNG re
 ```
 
 - **Driver (`--driver auto|adb|scrcpy`):** o padrão `auto` usa `scrcpy` automaticamente quando disponível (`palmo scrcpy sync` e, para screenshots, também `ffmpeg`) e faz fallback para o ADB padrão (`input` / `screencap`) quando ausente. Usar `--driver scrcpy` explicitamente desativa o fallback e exige `scrcpy-server` (e `ffmpeg` em `screenshot`).
-- **Formato de snapshot:** na CLI, `palmo snap --json` mantém o schema completo `UiElement[]` por padrão (use `--compact` para linhas concisas por elemento). No MCP, `ui_snapshot` (`mode: "snapshot"`) e `ui_act` (`thenSnapshot: true`) aceitam `format: "compact" | "full"` com padrão `"compact"` (`< 4 KB` em telas típicas) e usam um cache de snapshot de TTL curto verificado ao vivo pelo guarda para evitar dumps duplicados antes de `ui_act`.
+- **Formato de snapshot e estabilização:** na CLI, `palmo snap --json` mantém o schema completo `UiElement[]` por padrão (use `--compact` para linhas concisas por elemento). No MCP, `ui_snapshot` (`mode: "snapshot"`) e `ui_act` (`thenSnapshot: true`) aceitam `format: "compact" | "full"` (padrão `"compact"`, `< 4 KB` em telas típicas) e o opcional `settleTimeoutMs` (`0..10000 ms`) para espera adaptativa até a UI estabilizar. Lotes apenas com `ref` reutilizam o cache de TTL curto verificado pelo guarda, enquanto `expectedStateHash` explícito sempre relê a árvore ao vivo; quando `palmo-ui-daemon.dex` está em `PALMO_DATA_DIR/bin/`, os snapshots usam o daemon `app_process` residente automaticamente com fallback transparente para `uiautomator dump`.
 - **Modo de guarda (`--mode strict|open`):** o padrão é `strict` e é informado por chamada CLI ou MCP (nunca persistido por `palmo apply`). Use `--mode open` apenas em aparelhos dedicados sem contas pessoais. Use `--lock-ui` (`lockUiByDefault`) / `--allow-ui` (`allowUi`) por chamada para restringir o acesso de tela em modo `strict`.
 
 ---
@@ -252,11 +253,13 @@ Veja [`SECURITY.md`](./SECURITY.md) para o modelo de ameaças completo e o canal
 
 | Variável | Padrão | Uso |
 | :--- | :--- | :--- |
-| `PALMO_DATA_DIR` | `%LOCALAPPDATA%\palmo` (Windows) · `~/.local/share/palmo` (Linux/macOS) | Cache local (`uad_lists.json`, `scrcpy-server-v3.3.4`) e histórico `undo` |
+| `PALMO_DATA_DIR` | `%LOCALAPPDATA%\palmo` (Windows) · `~/.local/share/palmo` (Linux/macOS) | Cache local (`uad_lists.json`, `scrcpy-server-v3.3.4`, `palmo-ui-daemon.dex`) e histórico `undo` |
 | `PALMO_DEVICE` | *(não definida)* | Serial padrão do aparelho alvo quando `--device` / MCP `device` for omitido (sobrescrito por serial explícito; ignorado por `palmo devices` / `device_list`) |
 | `PALMO_ADB_PATH` | `adb` no `PATH` | Caminho explícito para o binário `adb` |
 | `PALMO_SCRCPY_SERVER_PATH` | Auto-detectado em `PALMO_DATA_DIR/bin/scrcpy-server-v3.3.4` | Override manual para um binário local `scrcpy-server` v3.x |
 | `PALMO_FFMPEG_PATH` | `ffmpeg` no `PATH` | Override manual do `ffmpeg` para decodificação de frames via `scrcpy` |
+| `PALMO_UI_DAEMON` | `auto` | Controla o daemon residente opcional de UI (`auto`: usa se o `.dex` existir com fallback para `uiautomator dump`; `on`: exige daemon; `off`: desativa) |
+| `PALMO_UI_DAEMON_PATH` / `PALMO_UI_DAEMON_SHA256` | Auto-detectado em `PALMO_DATA_DIR/bin/palmo-ui-daemon.dex` (+ sidecar `.sha256`) | Override manual de caminho e verificação SHA-256 opcional para `palmo-ui-daemon.dex` |
 | `PALMO_FORCE_STRICT` | *(não definida)* | Defina como `1` ou `true` para travar o modo `strict` no host e recusar `--mode open` / `guardMode: "open"` |
 
 ---
@@ -275,6 +278,8 @@ npm test
 ## Aprofunde-se
 
 - [`docs/architecture.md`](./docs/architecture.md) — Camadas do sistema, transporte ADB/scrcpy, guarda de privacidade, sandbox de armazenamento, debloat, perfis e contrato MCP
+- [`docs/realtime-architecture.md`](./docs/realtime-architecture.md) — Otimizações de phone-use em tempo real, daemon residente `app_process` e notas do decodificador streaming opt-in
+- [`android-helper/README.md`](./android-helper/README.md) — Como compilar e verificar `palmo-ui-daemon.dex` localmente com JDK 17+ e Android `d8`
 - [`SECURITY.md`](./SECURITY.md) — Modelo de ameaças, modo `strict`, `PALMO_FORCE_STRICT=1`, exceções HTTPS e reporte de vulnerabilidades
 - [`skills/palmo/SKILL.md`](./skills/palmo/SKILL.md) — Skill portável em 3 níveis pronta para qualquer cliente MCP
 - [`docs/linux-server-24x7.md`](./docs/linux-server-24x7.md) — Guia opcional para host Linux 24/7 com `systemd` e isolamento de usuário/rede

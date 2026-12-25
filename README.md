@@ -42,6 +42,7 @@ Giving an AI agent unrestricted `adb shell` works for single developer commands 
 | **`scrcpy-server` v3.3.4** *(89 KB)* | Optional *(recommended)* | Enables ~10x faster UI input (`< 50 ms` per action on a warm `scrcpy` binary control channel; requires `palmo scrcpy sync` or `PALMO_SCRCPY_SERVER_PATH`); official Apache-2.0 binary verified by pinned SHA-256 and auto-detected | `palmo scrcpy sync` |
 | **UAD-ng catalog** | Optional *(required for `debloat`)* | Curated community catalog required by `palmo debloat` for safe system package debloating (stored outside Git) | `palmo uad sync` |
 | **`ffmpeg`** | Optional | Faster frame decoding for `scrcpy` screenshots; under `--driver auto`, screenshots fall back automatically to standard Android `screencap` when absent (`--driver scrcpy` requires both `scrcpy-server` and `ffmpeg`) | Install on `PATH` or set `PALMO_FFMPEG_PATH` |
+| **`palmo-ui-daemon.dex`** *(~20 KB)* | Optional | Resident `app_process` + `UiAutomation` helper (no APK, no root) for fast UI snapshots even on animated screens where `uiautomator dump` times out; auto-detected in `PALMO_DATA_DIR/bin/` with transparent fallback to `uiautomator dump` | Build with [`android-helper/build-dex.ps1`](./android-helper/README.md) |
 
 Core diagnostics, app management, settings-only profiles, and standard ADB UI control work with only **Node.js 24+** and **`adb`** (`palmo debloat` requires syncing the UAD-ng catalog via `palmo uad sync`, and the warm `< 50 ms` `scrcpy` input channel requires `palmo scrcpy sync` or `PALMO_SCRCPY_SERVER_PATH`). No third-party binaries or GPLv3 datasets are bundled in the repository.
 
@@ -184,7 +185,7 @@ palmo screenshot --out screen.png                            # On-demand resized
 ```
 
 - **Driver (`--driver auto|adb|scrcpy`):** defaults to `auto`, using `scrcpy` automatically when available (`palmo scrcpy sync`, plus `ffmpeg` for screenshots) and falling back to standard ADB (`input` / `screencap`) otherwise. Passing `--driver scrcpy` explicitly disables fallback and requires `scrcpy-server` (plus `ffmpeg` for `screenshot`).
-- **Snapshot format:** CLI `palmo snap --json` preserves the full `UiElement[]` schema by default (pass `--compact` for concise single-line element entries). In MCP, `ui_snapshot` (`mode: "snapshot"`) and `ui_act` (`thenSnapshot: true`) support `format: "compact" | "full"` and default to `"compact"` (`< 4 KB` for typical screens) alongside a short-TTL guard-verified snapshot cache that avoids redundant pre-action dumps.
+- **Snapshot format & settle:** CLI `palmo snap --json` preserves the full `UiElement[]` schema by default (pass `--compact` for concise single-line element entries). In MCP, `ui_snapshot` (`mode: "snapshot"`) and `ui_act` (`thenSnapshot: true`) support `format: "compact" | "full"` (default `"compact"`, `< 4 KB` for typical screens) and optional `settleTimeoutMs` (`0..10000 ms`) for adaptive post-action UI settling. Ref-only batches reuse a short-TTL guard-verified cache, while explicit `expectedStateHash` always re-reads the live tree; when `palmo-ui-daemon.dex` is present in `PALMO_DATA_DIR/bin/`, snapshots use the resident `app_process` daemon automatically and fall back to `uiautomator dump` if unavailable.
 - **Guard mode (`--mode strict|open`):** defaults to `strict` and is passed per CLI or MCP call (never persisted by `palmo apply`). Use `--mode open` only on dedicated devices without personal accounts. Use `--lock-ui` (`lockUiByDefault`) / `--allow-ui` (`allowUi`) per call when restricting UI access in `strict` mode.
 
 ---
@@ -252,11 +253,13 @@ See [`SECURITY.md`](./SECURITY.md) for the full threat model and vulnerability r
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `PALMO_DATA_DIR` | `%LOCALAPPDATA%\palmo` (Windows) · `~/.local/share/palmo` (Linux/macOS) | Local cache (`uad_lists.json`, `scrcpy-server-v3.3.4`) and `undo` history |
+| `PALMO_DATA_DIR` | `%LOCALAPPDATA%\palmo` (Windows) · `~/.local/share/palmo` (Linux/macOS) | Local cache (`uad_lists.json`, `scrcpy-server-v3.3.4`, `palmo-ui-daemon.dex`) and `undo` history |
 | `PALMO_DEVICE` | *(unset)* | Default target device serial when `--device` / MCP `device` is omitted (overridden by explicit serial; ignored by `palmo devices` / `device_list`) |
 | `PALMO_ADB_PATH` | `adb` on `PATH` | Explicit path to the `adb` binary |
 | `PALMO_SCRCPY_SERVER_PATH` | Auto-detected at `PALMO_DATA_DIR/bin/scrcpy-server-v3.3.4` | Manual override for a local `scrcpy-server` v3.x binary |
 | `PALMO_FFMPEG_PATH` | `ffmpeg` on `PATH` | Manual override for `ffmpeg` used in `scrcpy` frame decoding |
+| `PALMO_UI_DAEMON` | `auto` | Controls the optional resident UI daemon (`auto`: use if `.dex` exists and fall back to `uiautomator dump`; `on`: require daemon; `off`: disable) |
+| `PALMO_UI_DAEMON_PATH` / `PALMO_UI_DAEMON_SHA256` | Auto-detected at `PALMO_DATA_DIR/bin/palmo-ui-daemon.dex` (+ `.sha256` sidecar) | Manual path override and optional pinned SHA-256 verification for `palmo-ui-daemon.dex` |
 | `PALMO_FORCE_STRICT` | *(unset)* | Set to `1` or `true` to enforce `strict` guard mode host-side and reject `--mode open` / `guardMode: "open"` |
 
 ---
@@ -275,6 +278,8 @@ npm test
 ## Go Deeper
 
 - [`docs/architecture.md`](./docs/architecture.md) — System layers, ADB/scrcpy transport, privacy guard, storage sandbox, debloat, profiles, and MCP contract
+- [`docs/realtime-architecture.md`](./docs/realtime-architecture.md) — Real-time phone-use optimizations, resident `app_process` UI daemon, and opt-in streaming decoder notes
+- [`android-helper/README.md`](./android-helper/README.md) — Building and verifying `palmo-ui-daemon.dex` locally with JDK 17+ and Android `d8`
 - [`SECURITY.md`](./SECURITY.md) — Threat model, `strict` mode, `PALMO_FORCE_STRICT=1`, HTTPS exceptions, and vulnerability reporting
 - [`skills/palmo/SKILL.md`](./skills/palmo/SKILL.md) — Portable 3-tier agent skill ready for any MCP client
 - [`docs/linux-server-24x7.md`](./docs/linux-server-24x7.md) — Optional 24/7 Linux host setup with `systemd` and user/network isolation
