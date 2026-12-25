@@ -223,6 +223,7 @@ export interface RunUiActionsOptions {
   readonly actions: readonly UiActionInput[];
   readonly expectedStateHash?: string;
   readonly thenSnapshot?: boolean;
+  readonly settleTimeoutMs?: number;
   readonly guardOptions?: UiGuardOptions;
   readonly maxNodes?: number;
   readonly timeoutMs?: number;
@@ -411,6 +412,19 @@ export async function runUiActions(
     throw new PalmoError({
       code: "INVALID_ARGUMENTS",
       message: `Invalid maxNodes value: ${String(options.maxNodes)}. Expected an integer >= 1.`,
+      retryable: false,
+    });
+  }
+
+  if (
+    options.settleTimeoutMs !== undefined &&
+    (!Number.isInteger(options.settleTimeoutMs) ||
+      options.settleTimeoutMs < 0 ||
+      options.settleTimeoutMs > MAX_WAIT_MS)
+  ) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: `Invalid settleTimeoutMs value: ${String(options.settleTimeoutMs)}. Expected an integer between 0 and ${MAX_WAIT_MS}.`,
       retryable: false,
     });
   }
@@ -792,11 +806,11 @@ export async function runUiActions(
       const cached = options.snapshotCache?.get(device.serial);
       if (
         cached !== undefined &&
+        expectedStateHash === undefined &&
         accessOptions.mode === "strict" &&
         cached.guardMode === "strict" &&
         cached.windowContext !== undefined &&
-        cached.maxNodes === resolvedMaxNodes &&
-        (expectedStateHash === undefined || cached.snapshot.stateHash === expectedStateHash)
+        cached.maxNodes === resolvedMaxNodes
       ) {
         const allRefsPresent = actions.every(
           (action) =>
@@ -878,8 +892,9 @@ export async function runUiActions(
       }
     }
 
-    // Invalidate pre-action cached snapshot before executing any steps (waits or mutations).
+    // Invalidate pre-action cached snapshot and any warm scrcpy display cache before executing steps.
     options.snapshotCache?.invalidate(device.serial);
+    options.scrcpyManager?.getActiveSession(device.serial)?.invalidateDisplayCache?.();
 
     for (let i = 0; i < actions.length; i += 1) {
       const action = actions[i];
@@ -891,9 +906,11 @@ export async function runUiActions(
         if (action.ms > 0) {
           await sleepImpl(action.ms);
         }
-        // An async screen change or sensitive window may appear during wait.
+        // An async screen change, rotation, or sensitive window may appear during wait.
         guardFresh = false;
         stateDirty = true;
+        (activeScrcpySession ?? options.scrcpyManager?.getActiveSession(device.serial))
+          ?.invalidateDisplayCache?.();
         executedSteps.push({
           index: i,
           type: "wait",
@@ -1146,13 +1163,61 @@ export async function runUiActions(
 
     let finalSnapshot: UiSnapshot | undefined;
     if (options.thenSnapshot === true) {
-      const finalCapture = await captureUiSnapshotWithContextInQueue(
+      const settleTimeoutMs = options.settleTimeoutMs ?? 0;
+      let finalCapture = await captureUiSnapshotWithContextInQueue(
         transport,
         device.serial,
         snapshotOpts as CaptureUiSnapshotOptions,
       );
+
+      let settleAbortedByError = false;
+      if (settleTimeoutMs > 0) {
+        const useWallClock = options.sleep === undefined;
+        const startMs = useWallClock ? Date.now() : 0;
+        let accumulatedSleepMs = 0;
+        let nextDelayMs = 100;
+
+        while (true) {
+          const elapsedMs = useWallClock ? Date.now() - startMs : accumulatedSleepMs;
+          const remainingMs = settleTimeoutMs - elapsedMs;
+          if (remainingMs <= 0) {
+            break;
+          }
+          const delayMs = Math.min(nextDelayMs, remainingMs);
+          await sleepImpl(delayMs);
+          accumulatedSleepMs += delayMs;
+          nextDelayMs = Math.min(200, nextDelayMs + 50);
+
+          let nextCapture: UiSnapshotWithContext;
+          try {
+            nextCapture = await captureUiSnapshotWithContextInQueue(
+              transport,
+              device.serial,
+              snapshotOpts as CaptureUiSnapshotOptions,
+            );
+          } catch (error) {
+            if (error instanceof PalmoError && error.code === "POLICY_BLOCKED") {
+              throw error;
+            }
+            // Keep the last valid post-action snapshot on transient dump/ADB errors
+            // so callers do not retry the already-executed mutation (double-tap risk).
+            settleAbortedByError = true;
+            break;
+          }
+          const settled =
+            !nextCapture.contextChangedDuringCapture &&
+            !finalCapture.contextChangedDuringCapture &&
+            nextCapture.snapshot.stateHash === finalCapture.snapshot.stateHash;
+          finalCapture = nextCapture;
+          if (settled) {
+            break;
+          }
+        }
+      }
+
       finalSnapshot = finalCapture.snapshot;
       if (
+        !settleAbortedByError &&
         options.snapshotCache !== undefined &&
         !finalCapture.contextChangedDuringCapture &&
         accessOptions.mode === "strict" &&

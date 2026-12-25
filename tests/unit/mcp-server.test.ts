@@ -1123,7 +1123,32 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       expect(actPayload.snapshot?.stateHash).toBe(snapPayload.stateHash);
       expect(actPayload.snapshot?.elements[0]).toMatch(/^e1\s+Button\b/);
 
-      // 3b. ui_act with format="full" returns full UiElement[] in thenSnapshot and reuses snapshot cache (only 1 dump!)
+      // 3b. ui_act with explicit expectedStateHash bypasses cache and revalidates tree (2 dumps: pre + thenSnapshot)
+      const dumpsBeforeHashAct = state.shellCommands.filter((cmd) =>
+        cmd.includes("uiautomator"),
+      ).length;
+      const hashActRes = await client.callTool({
+        name: "ui_act",
+        arguments: {
+          actions: [{ type: "tap", ref: "e1" }],
+          expectedStateHash: snapPayload.stateHash,
+          thenSnapshot: true,
+          format: "full",
+        },
+      });
+      expect(hashActRes.isError).not.toBe(true);
+      const hashActPayload = getSingleTextJson(hashActRes) as {
+        executedCount: number;
+        snapshot?: { stateHash: string; elements: Array<{ ref: string; clickable: boolean }> };
+      };
+      expect(hashActPayload.executedCount).toBe(1);
+      expect(hashActPayload.snapshot?.elements.map((el) => el.ref)).toEqual(["e1", "e2"]);
+      const dumpsAfterHashAct = state.shellCommands.filter((cmd) =>
+        cmd.includes("uiautomator"),
+      ).length;
+      expect(dumpsAfterHashAct - dumpsBeforeHashAct).toBe(2);
+
+      // 3b-cache. Ref-only ui_act without expectedStateHash reuses snapshot cache (only 1 dump for thenSnapshot!)
       const dumpsBeforeCachedAct = state.shellCommands.filter((cmd) =>
         cmd.includes("uiautomator"),
       ).length;
@@ -1131,7 +1156,6 @@ describe("Palmo MCP server (stdio tools contract)", () => {
         name: "ui_act",
         arguments: {
           actions: [{ type: "tap", ref: "e1" }],
-          expectedStateHash: snapPayload.stateHash,
           thenSnapshot: true,
           format: "full",
         },

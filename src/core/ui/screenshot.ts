@@ -792,7 +792,12 @@ export async function captureScreenshot(
     try {
       return await runCapture(session);
     } catch (error) {
-      if (error instanceof PalmoError && error.code === "POLICY_BLOCKED") {
+      if (
+        error instanceof PalmoError &&
+        (error.code === "POLICY_BLOCKED" ||
+          error.code === "INVALID_ARGUMENTS" ||
+          error.code === "FFMPEG_UNAVAILABLE")
+      ) {
         throw error;
       }
       await manager.invalidateSession(device.serial, session);

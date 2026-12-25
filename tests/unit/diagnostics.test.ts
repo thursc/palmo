@@ -1,6 +1,12 @@
+import type { AdbShellProtocolProcess } from "@yume-chan/adb";
 import { describe, expect, it, vi } from "vitest";
 
-import type { AdbDeviceSummary, AdbTransport } from "../../src/core/adb/transport.js";
+import {
+  TangoAdbTransport,
+  type AdbDeviceSummary,
+  type AdbSessionLike,
+  type AdbTransport,
+} from "../../src/core/adb/transport.js";
 import {
   getDeviceDiag,
   getDeviceInfo,
@@ -516,5 +522,100 @@ describe("getDeviceInfo, getDeviceDiag, and listEnrichedDevices", () => {
       code: "DIAGNOSTIC_OUTPUT_TRUNCATED",
       retryable: false,
     });
+  });
+
+  it("executes all 5 getDeviceDiag queries concurrently (peak=5) through real TangoAdbTransport + SerialQueue (R2)", async () => {
+    let activeSpawns = 0;
+    let peakSpawns = 0;
+    let entered = 0;
+    let releaseAll!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      releaseAll = resolve;
+    });
+
+    const textStream = (text: string): ReadableStream<Uint8Array> =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (text.length > 0) {
+            controller.enqueue(new TextEncoder().encode(text));
+          }
+          controller.close();
+        },
+      });
+
+    const session: AdbSessionLike = {
+      disconnected: new Promise<void>(() => undefined),
+      subprocess: {
+        shellProtocol: {
+          isSupported: true,
+          spawn: vi.fn(async (command) => {
+            const cmd = Array.isArray(command) ? command.join(" ") : command;
+            activeSpawns += 1;
+            peakSpawns = Math.max(peakSpawns, activeSpawns);
+            entered += 1;
+            if (entered === 5) {
+              releaseAll();
+            }
+
+            let stdout = "";
+            if (cmd.includes("getprop")) {
+              stdout = [
+                "[ro.product.model]: [Pixel 9]",
+                "[ro.product.manufacturer]: [Google]",
+                "[ro.product.brand]: [google]",
+                "[ro.miui.ui.version.name]: []",
+              ].join("\n");
+            } else if (cmd.includes("dumpsys") && cmd.includes("battery")) {
+              stdout = AOSP_BATTERY;
+            } else if (cmd.includes("dumpsys") && cmd.includes("power")) {
+              stdout = DUMPSYS_POWER_FIXTURE;
+            } else if (cmd.includes("/proc/meminfo")) {
+              stdout = MEMINFO_STANDARD;
+            } else if (cmd.includes("/data")) {
+              stdout = XIAOMI_DF_SINGLE;
+            }
+
+            return {
+              stdin: new WritableStream(),
+              stdout: textStream(stdout),
+              stderr: textStream(""),
+              exited: barrier.then(() => {
+                activeSpawns -= 1;
+                return 0;
+              }),
+              kill: vi.fn(),
+            } as unknown as AdbShellProtocolProcess;
+          }),
+        },
+        noneProtocol: { spawn: vi.fn() },
+      },
+      close: vi.fn(async () => undefined),
+    };
+
+    const transport = new TangoAdbTransport({
+      client: {
+        getDevices: vi.fn(async () => [
+          {
+            serial: "DIAG-PAR-1",
+            state: "device",
+            transportId: 1n,
+          } as unknown as import("@yume-chan/adb").AdbServerClient.Device,
+        ]),
+        createAdb: vi.fn(async () => session),
+      },
+    });
+
+    try {
+      const diag = await getDeviceDiag(transport, "DIAG-PAR-1");
+      expect(peakSpawns).toBe(5);
+      expect(diag.serial).toBe("DIAG-PAR-1");
+      expect(diag.oem).toBe("google");
+      expect(diag.battery.level).toBe(54);
+      expect(diag.power.activeWakelockCount).toBe(3);
+      expect(diag.memory?.usedMb).toBe(4424);
+      expect(diag.storage?.usedPercent).toBe(60);
+    } finally {
+      await transport.close();
+    }
   });
 });

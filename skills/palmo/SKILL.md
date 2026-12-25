@@ -18,7 +18,7 @@ Use **Palmo** whenever you need to diagnose, manage apps, optimize, or operate A
    - `undo`: reverts changes recorded in `history/<historyId>.json` in exact reverse order.
 2. **Tier 2 — Structured UI tree (when interacting with an app):**
    - Call `ui_snapshot` (`mode: "snapshot"`, default `format: "compact"`; pass `format: "full"` only when raw bounds/attributes are needed) to get concise elements (`e1..eN`) and `stateHash`.
-   - Prefer fast loops: filter apps with `app_manage(action: "list", query: "...")`, batch `tap` + `wait` + `type` + `key` in one `ui_act` call with `expectedStateHash` and `thenSnapshot: true` (reusing the guard-verified snapshot cache between consecutive actions).
+   - Prefer fast loops: filter apps with `app_manage(action: "list", query: "...")`, batch `tap` + `wait` + `type` + `key` in one `ui_act` call with `expectedStateHash` and `thenSnapshot: true` (explicit `expectedStateHash` always revalidates the live UI tree; ref-only batches reuse the guard-verified snapshot cache).
    - If `STALE_UI_STATE` is returned, call `ui_snapshot` again before issuing further actions.
 3. **Tier 3 — On-demand screenshot (last resort):**
    - Use `ui_snapshot` with `mode: "screenshot"` only when the screen exposes no usable accessibility nodes or for final visual confirmation.

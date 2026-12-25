@@ -1097,6 +1097,7 @@ describe("ScrcpySessionManager lifecycle (reuse, reconnect, video upgrade, close
     const injectTouch = vi.fn(async () => undefined);
     const { transport } = makeMockTransport();
     let display = "";
+    let nowMs = 1_000;
     vi.mocked(transport.shell).mockImplementation(async () => ({
       stdout: "Display: mDisplayId=1 cur=800x600\nDisplay: mDisplayId=0\n  " + display,
       stderr: display.includes("cur=1920x1200") ? "Warning: optional diagnostics unavailable" : "",
@@ -1107,6 +1108,8 @@ describe("ScrcpySessionManager lifecycle (reuse, reconnect, video upgrade, close
       controller: { injectTouch } as unknown as ScrcpyControlMessageWriter,
       exited: new Promise<void>(() => {}), closeClient: async () => undefined,
       sleep: async () => undefined,
+      now: () => nowMs,
+      controlDisplayCacheTtlMs: 5_000,
     });
     for (const rotation of [1, 2, 3, 0]) {
       display = `mCurrentRotation=ROTATION_${rotation * 90}`;
@@ -1117,6 +1120,7 @@ describe("ScrcpySessionManager lifecycle (reuse, reconnect, video upgrade, close
         pointerX: x, pointerY: 900, videoWidth: landscape ? 1920 : 1200,
         videoHeight: landscape ? 1200 : 1920,
       }));
+      nowMs += 5_000; // expire TTL so next rotation re-queries display 0
     }
     display = "init=1920x1200 cur=1920x1200 mCurrentRotation=ROTATION_0";
     await session.swipe(200, 100, 1600, 900, 10);
@@ -1125,9 +1129,136 @@ describe("ScrcpySessionManager lifecycle (reuse, reconnect, video upgrade, close
     }));
     expect(transport.shell).toHaveBeenCalledTimes(5);
     display = "init=1200x1920";
+    session.invalidateDisplayCache();
     injectTouch.mockClear();
     await expect(session.tap(100, 200)).rejects.toMatchObject({ code: "SCRCPY_SESSION_ERROR" });
     expect(injectTouch).not.toHaveBeenCalled();
+    await session.close();
+  });
+
+  it("caches control-only display dimensions across 10 tap/swipe gestures (<=1 dumpsys) and invalidates cleanly (R1)", async () => {
+    const injectTouch = vi.fn(async () => undefined);
+    const { transport } = makeMockTransport();
+    let nowMs = 10_000;
+    let shouldFail = false;
+    vi.mocked(transport.shell).mockImplementation(async () => {
+      if (shouldFail) {
+        return { stdout: "", stderr: "dumpsys failed", exitCode: 1, truncated: false };
+      }
+      return {
+        stdout: "Display: mDisplayId=0\n  init=1080x2400 cur=1080x2400 mCurrentRotation=ROTATION_0",
+        stderr: "",
+        exitCode: 0,
+        truncated: false,
+      };
+    });
+
+    const session = TangoScrcpySession.fromClient({
+      serial: "FAST-001",
+      transport,
+      screenSize: { width: 1080, height: 2400 },
+      controller: { injectTouch } as unknown as ScrcpyControlMessageWriter,
+      exited: new Promise<void>(() => {}),
+      closeClient: async () => undefined,
+      sleep: async () => undefined,
+      now: () => nowMs,
+      controlDisplayCacheTtlMs: 5_000,
+    });
+
+    // 10 consecutive tap/swipe actions inside TTL execute at most 1 dumpsys window displays!
+    for (let i = 0; i < 10; i += 1) {
+      if (i % 2 === 0) {
+        await session.tap(100 + i, 200 + i);
+      } else {
+        await session.swipe(100, 200, 500, 600, 10);
+      }
+    }
+    expect(transport.shell).toHaveBeenCalledTimes(1);
+
+    // Negative clock skew invalidates cache and refreshes
+    nowMs -= 1;
+    await session.tap(50, 50);
+    expect(transport.shell).toHaveBeenCalledTimes(2);
+
+    // Explicit invalidateDisplayCache() forces next refresh
+    session.invalidateDisplayCache();
+    await session.tap(60, 60);
+    expect(transport.shell).toHaveBeenCalledTimes(3);
+
+    // Failed dumpsys clears cache so subsequent retry queries again
+    nowMs += 5_001;
+    shouldFail = true;
+    await expect(session.tap(70, 70)).rejects.toMatchObject({ code: "SCRCPY_SESSION_ERROR" });
+    expect(transport.shell).toHaveBeenCalledTimes(4);
+    shouldFail = false;
+    await session.tap(70, 70);
+    expect(transport.shell).toHaveBeenCalledTimes(5);
+
+    await session.close();
+  });
+
+  it("refreshes immediately on out-of-bounds tap/swipe after fast rotation without advancing the clock (B-1)", async () => {
+    const injectTouch = vi.fn(async () => undefined);
+    const { transport } = makeMockTransport();
+    const fixedNow = () => 50_000;
+    let display = "init=1080x2400 cur=1080x2400 mCurrentRotation=ROTATION_0";
+    vi.mocked(transport.shell).mockImplementation(async () => ({
+      stdout: `Display: mDisplayId=0\n  ${display}`,
+      stderr: "",
+      exitCode: 0,
+      truncated: false,
+    }));
+
+    const session = TangoScrcpySession.fromClient({
+      serial: "FAST-001",
+      transport,
+      screenSize: { width: 1080, height: 2400 },
+      controller: { injectTouch } as unknown as ScrcpyControlMessageWriter,
+      exited: new Promise<void>(() => {}),
+      closeClient: async () => undefined,
+      sleep: async () => undefined,
+      now: fixedNow,
+      controlDisplayCacheTtlMs: 5_000,
+    });
+
+    // Warm cache in portrait 1080x2400
+    await session.tap(500, 500);
+    expect(transport.shell).toHaveBeenCalledTimes(1);
+    expect(injectTouch).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        pointerX: 500,
+        pointerY: 500,
+        videoWidth: 1080,
+        videoHeight: 2400,
+      }),
+    );
+
+    // Rotate to landscape 2400x1080 inside the 5s TTL (clock stays frozen at 50_000!)
+    display = "init=1080x2400 cur=2400x1080 mCurrentRotation=ROTATION_90";
+    await session.tap(2100, 500);
+    expect(transport.shell).toHaveBeenCalledTimes(2);
+    expect(injectTouch).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        pointerX: 2100,
+        pointerY: 500,
+        videoWidth: 2400,
+        videoHeight: 1080,
+      }),
+    );
+
+    // Rotate back to portrait 1080x2400; out-of-bounds swipe endpoint (y2=2100 > 1080) refreshes immediately
+    display = "init=1080x2400 cur=1080x2400 mCurrentRotation=ROTATION_0";
+    await session.swipe(500, 500, 500, 2100, 10);
+    expect(transport.shell).toHaveBeenCalledTimes(3);
+    expect(injectTouch).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        pointerX: 500,
+        pointerY: 2100,
+        videoWidth: 1080,
+        videoHeight: 2400,
+      }),
+    );
+
     await session.close();
   });
 
@@ -1510,6 +1641,131 @@ describe("captureScreenshot with scrcpy driver, fallback, reconnect, and strict 
     await preFlightManager.closeAll();
     await toctouManager.closeAll();
     await fallbackManager.closeAll();
+  });
+
+  it("reuses warm open-mode decoded PNG without redundant ffmpeg/resetVideo calls and preserves warm session on caller/ffmpeg errors (R3)", async () => {
+    const validPng = makePng(32, 16, 0x77);
+    let videoCtrl!: ReadableStreamDefaultController<ScrcpyMediaStreamPacket>;
+    const stream = new ReadableStream<ScrcpyMediaStreamPacket>({
+      start(c) {
+        videoCtrl = c;
+        c.enqueue({ type: "configuration", data: new Uint8Array([0, 0, 0, 1, 0x67]) });
+        c.enqueue({ type: "data", keyframe: true, data: new Uint8Array([0, 0, 0, 1, 0x65]) });
+        // 15 delta frames (> old threshold 10, < new threshold 60)
+        for (let i = 0; i < 15; i += 1) {
+          c.enqueue({ type: "data", keyframe: false, data: new Uint8Array([0, 0, 0, 1, 0x41, i]) });
+        }
+      },
+    });
+    const resetVideoSpy = vi.fn(async () => undefined);
+    const ffmpegSpy = vi.fn<ExecFileLike>((_file, _args, _opts, cb) => {
+      const { child } = createFakeChildProcess({
+        onStdinEnd: () => cb(null, Buffer.from(validPng), Buffer.alloc(0)),
+      });
+      return child;
+    });
+
+    const warmSession = TangoScrcpySession.fromClient({
+      serial: "FAST-001",
+      controller: { resetVideo: resetVideoSpy } as unknown as ScrcpyControlMessageWriter,
+      exited: new Promise<void>(() => {}),
+      videoStream: {
+        metadata: { codec: ScrcpyVideoCodecId.H264, width: 1080, height: 2400 },
+        width: 1080,
+        height: 2400,
+        stream,
+      },
+      screenSize: { width: 1080, height: 2400 },
+      closeClient: async () => undefined,
+      execFileImpl: ffmpegSpy,
+      retainIdleFrames: true,
+    });
+
+    // Wait briefly for initial stream packets to pump
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const frame1 = await warmSession.captureFramePng!({ timeoutMs: 1_000 });
+    const frame2 = await warmSession.captureFramePng!({ timeoutMs: 1_000 });
+    expect(frame1).toEqual(validPng);
+    expect(frame2).toEqual(validPng);
+    expect(ffmpegSpy).toHaveBeenCalledTimes(1); // reused cached PNG for idle frame!
+    expect(resetVideoSpy).not.toHaveBeenCalled(); // GOP=16 did not trigger thrashing resetVideo!
+
+    // Mutating returned buffer must not corrupt cache
+    frame2[0] = 0x00;
+    const frame3 = await warmSession.captureFramePng!({ timeoutMs: 1_000 });
+    expect(frame3[0]).toBe(0x89);
+    expect(ffmpegSpy).toHaveBeenCalledTimes(1);
+
+    // Arriving video packet invalidates cached PNG immediately
+    videoCtrl.enqueue({ type: "data", keyframe: false, data: new Uint8Array([0, 0, 0, 1, 0x41, 99]) });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await warmSession.captureFramePng!({ timeoutMs: 1_000 });
+    expect(ffmpegSpy).toHaveBeenCalledTimes(2);
+
+    // Strict requireFresh capture on the same session NEVER reuses #lastDecodedPng
+    const beforeDecodeSpy = vi.fn(async () => undefined);
+    setTimeout(() => {
+      videoCtrl.enqueue({ type: "data", keyframe: true, data: new Uint8Array([0, 0, 0, 1, 0x65, 9]) });
+    }, 5);
+    await warmSession.captureFramePng!({
+      requireFresh: true,
+      timeoutMs: 1_000,
+      beforeDecode: beforeDecodeSpy,
+    });
+    expect(resetVideoSpy).toHaveBeenCalledTimes(1);
+    expect(beforeDecodeSpy).toHaveBeenCalledTimes(1);
+    expect(ffmpegSpy).toHaveBeenCalledTimes(3);
+
+    await warmSession.close();
+
+    // Open-mode captureScreenshot preserves healthy warm session on FFMPEG_UNAVAILABLE / INVALID_ARGUMENTS
+    const { transport } = makeMockTransport();
+    const closeSpy = vi.fn(async () => undefined);
+    let callCount = 0;
+    const manager = new ScrcpySessionManager({
+      dataDir: createTempDir("palmo-mgr-preserve-"),
+      env: {},
+      sessionFactory: async (opts) => ({
+        serial: opts.serial,
+        isOpen: true,
+        tap: async () => undefined,
+        swipe: async () => undefined,
+        type: async () => undefined,
+        key: async () => undefined,
+        captureFramePng: async () => {
+          callCount += 1;
+          if (callCount === 1) {
+            throw new PalmoError({
+              code: "FFMPEG_UNAVAILABLE",
+              message: "ffmpeg missing",
+              retryable: false,
+            });
+          }
+          return validPng;
+        },
+        close: closeSpy,
+      }),
+    });
+
+    await expect(
+      captureScreenshot(transport, undefined, {
+        driver: "scrcpy",
+        scrcpyManager: manager,
+        guardOptions: { mode: "open" },
+      }),
+    ).rejects.toMatchObject({ code: "FFMPEG_UNAVAILABLE" });
+    expect(closeSpy).not.toHaveBeenCalled();
+    expect(manager.hasActiveVideoSession("FAST-001")).toBe(true);
+
+    const recovered = await captureScreenshot(transport, undefined, {
+      driver: "scrcpy",
+      scrcpyManager: manager,
+      guardOptions: { mode: "open" },
+    });
+    expect(recovered.driver).toBe("scrcpy");
+    expect(closeSpy).not.toHaveBeenCalled();
+    await manager.closeAll();
   });
 });
 
