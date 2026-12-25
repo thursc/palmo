@@ -4,6 +4,7 @@ import { lstat, open, readFile, stat, type FileHandle } from "node:fs/promises";
 import { resolve } from "node:path";
 
 import type {
+  Adb,
   AdbNoneProtocolProcess,
   AdbShellProtocolProcess,
   AdbSyncWriteOptions,
@@ -1280,28 +1281,6 @@ async function defaultPushDex(
   remotePath: string,
   timeoutMs: number,
 ): Promise<void> {
-  // Check whether the identical pinned DEX is already staged on device.
-  const checkCmd = buildShellCommand(["sha256sum", remotePath]);
-  const checkRes = await transport
-    .shell(serial, checkCmd, { timeoutMs: Math.min(timeoutMs, 5_000) })
-    .catch(() => null);
-  if (
-    checkRes !== null &&
-    checkRes.exitCode === 0 &&
-    !checkRes.truncated &&
-    checkRes.stdout.trim().toLowerCase().startsWith(sha256)
-  ) {
-    return;
-  }
-
-  if (typeof transport.openAdbSession !== "function") {
-    throw new PalmoError({
-      code: "UI_DAEMON_UNAVAILABLE",
-      message: "ADB transport does not support sync upload for palmo-ui-daemon.dex.",
-      retryable: false,
-    });
-  }
-
   let fileHandle: FileHandle | null = null;
   let adb: AdbSessionLike | undefined;
   let sync:
@@ -1320,15 +1299,37 @@ async function defaultPushDex(
   };
 
   try {
-    fileHandle = await open(localPath, "r");
-    adb = await transport.openAdbSession(serial, { timeoutMs });
-    if (typeof adb.sync !== "function") {
+    // Use the upload connection directly. A queued launch may be waiting for this DEX.
+    adb = await transport.openAdbSession?.(serial, { timeoutMs });
+    const subprocess = (adb as Partial<Adb> | undefined)?.subprocess;
+    const checkCmd = buildShellCommand(["sha256sum", remotePath]);
+    const checkTimeout = Math.min(timeoutMs, 5_000);
+    const check: Promise<{ stdout: string; exitCode?: number | null; truncated?: boolean }> =
+      typeof subprocess?.shellProtocol?.spawnWaitText === "function"
+        ? subprocess.shellProtocol.spawnWaitText(checkCmd)
+        : typeof subprocess?.noneProtocol?.spawnWaitText === "function"
+          ? subprocess.noneProtocol.spawnWaitText(checkCmd).then((stdout) => ({ stdout }))
+          : transport.shell(serial, checkCmd, { timeoutMs: checkTimeout, allowConcurrent: true });
+    const checkRes = await withTimeout(check, checkTimeout, () => new PalmoError({
+      code: "UI_DAEMON_TIMEOUT",
+      message: `Checking UI daemon DEX timed out after ${checkTimeout}ms.`,
+      retryable: true,
+    }));
+    if (
+      (checkRes.exitCode === 0 || checkRes.exitCode === undefined) &&
+      !checkRes.truncated &&
+      checkRes.stdout.trim().toLowerCase().split(/\s+/, 1)[0] === sha256
+    ) {
+      return;
+    }
+    if (typeof adb?.sync !== "function") {
       throw new PalmoError({
         code: "UI_DAEMON_UNAVAILABLE",
         message: "ADB session does not expose sync() for uploading palmo-ui-daemon.dex.",
         retryable: false,
       });
     }
+    fileHandle = await open(localPath, "r");
     sync = await withTimeout(
       adb.sync(),
       timeoutMs,
@@ -1521,6 +1522,24 @@ export class UiDaemonManager {
     }
     const dexPath = await this.#resolveDexPath(envOverride);
     return dexPath !== null;
+  }
+
+  /** Optional launch optimization. Normal callers still get errors from getSession. */
+  async warmUp(
+    serial: string,
+    options?: {
+      readonly transport: AdbTransport;
+      readonly timeoutMs?: number;
+      readonly env?: NodeJS.ProcessEnv;
+    },
+  ): Promise<boolean> {
+    try {
+      if (!options || !(await this.isAvailable(options.env))) return false;
+      await this.getSession(options.transport, serial, options);
+      return this.hasActiveSession(serial);
+    } catch {
+      return false;
+    }
   }
 
   async getSession(

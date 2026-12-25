@@ -1612,11 +1612,24 @@ function assertFullTangoAdbSession(
 }
 
 async function queryScreenSizeFromWm(
+  adb: Adb,
   transport: AdbTransport,
   serial: string,
   timeoutMs: number,
 ): Promise<ScrcpyScreenSize> {
-  const res = await transport.shell(serial, ["wm", "size"], { timeoutMs });
+  // A queued launch may already be waiting for this session.
+  const { shellProtocol, noneProtocol } = adb.subprocess;
+  const query: Promise<{ stdout: string; exitCode: number | null }> =
+    typeof shellProtocol?.spawnWaitText === "function"
+      ? shellProtocol.spawnWaitText("wm size")
+      : typeof noneProtocol?.spawnWaitText === "function"
+        ? noneProtocol.spawnWaitText("wm size").then((stdout) => ({ stdout, exitCode: null }))
+        : transport.shell(serial, ["wm", "size"], { timeoutMs, allowConcurrent: true });
+  const res = await withTimeout(query, timeoutMs, () => new PalmoError({
+    code: "SCRCPY_SESSION_ERROR",
+    message: `Querying "wm size" timed out after ${timeoutMs}ms on device "${serial}".`,
+    retryable: true,
+  }));
   if (res.exitCode !== null && res.exitCode !== 0) {
     throw new PalmoError({
       code: "SCRCPY_SESSION_ERROR",
@@ -1917,6 +1930,7 @@ export class TangoScrcpySession implements FastUiSession {
         };
       } else {
         screenSize = await queryScreenSizeFromWm(
+          adb,
           options.transport,
           options.serial,
           remaining(),
@@ -2976,6 +2990,23 @@ export class ScrcpySessionManager {
 
     const ffmpegPath = this.#resolveFfmpegPath();
     return this.#isFfmpegAvailable(ffmpegPath);
+  }
+
+  /** Optional launch optimization. Normal callers still get errors from getSession. */
+  async warmUp(
+    serial: string,
+    options?: { readonly transport: AdbTransport; readonly timeoutMs?: number },
+  ): Promise<boolean> {
+    try {
+      if (!options || !(await this.isAvailable(options.transport))) return false;
+      await this.getSession(options.transport, serial, {
+        requireVideo: false,
+        ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      });
+      return this.hasActiveSession(serial);
+    } catch {
+      return false;
+    }
   }
 
   async getSession(

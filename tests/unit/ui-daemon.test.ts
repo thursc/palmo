@@ -5,7 +5,7 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { AdbTransport, ShellExecResult } from "../../src/core/adb/transport.js";
+import { TangoAdbTransport, type AdbSessionLike, type AdbTransport, type ShellExecResult } from "../../src/core/adb/transport.js";
 import { resolveUiDaemonCachePath } from "../../src/core/paths.js";
 import { PalmoError } from "../../src/core/types.js";
 import {
@@ -510,6 +510,84 @@ describe("UiDaemonSession protocol and lifecycle", () => {
     expect(stalling.stdinCloseSpy).toHaveBeenCalledTimes(1);
     expect(stalling.killSpy).toHaveBeenCalledTimes(1);
     expect(slowSession.isOpen).toBe(false);
+  });
+});
+
+describe("UiDaemonManager warmUp", () => {
+  function createSession(): UiDaemonSession {
+    const fake = createFakeDaemonProcess((req, emit) => {
+      emit(JSON.stringify({ ok: true, op: "ping", id: req.id, sdkInt: 37, elapsedMs: 1 }) + "\n");
+    });
+    return new UiDaemonSession({ serial: "MOCK-001", process: fake.proc });
+  }
+
+  it.each(["shell", "legacy", "mock"])("checks the DEX with an occupied queue and reuses the session (%s)", async (protocol) => {
+    const dataDir = createTempDir();
+    const { sha256 } = writeFakeDex(dataDir);
+    const result = { stdout: sha256, stderr: "", exitCode: 0, truncated: false };
+    const spawnWaitText = vi.fn(async () => protocol === "legacy" ? result.stdout : result);
+    const close = vi.fn(async () => undefined);
+    const adb = {
+      subprocess: {
+        shellProtocol: protocol === "shell" ? { isSupported: true, spawnWaitText } : undefined,
+        noneProtocol: protocol === "legacy" ? { spawnWaitText } : {},
+      },
+      disconnected: new Promise<void>(() => {}), close,
+    } as unknown as AdbSessionLike;
+    const transport = new TangoAdbTransport({
+      client: { createAdb: async () => adb, getDevices: async () => [] },
+    });
+    if (protocol === "mock") vi.spyOn(transport, "shell").mockResolvedValue(result);
+    const session = createSession();
+    const sessionFactory = vi.fn(async () => session);
+    const manager = new UiDaemonManager({ dataDir, sessionFactory });
+    try {
+      const warming = manager.warmUp("MOCK-001", { transport });
+      await transport.enqueue("MOCK-001", async () => {
+        expect(await warming).toBe(true);
+        expect(await manager.getSession(transport, "MOCK-001")).toBe(session);
+      });
+      if (protocol === "mock") {
+        expect(transport.shell).toHaveBeenCalledWith(
+          "MOCK-001", expect.stringContaining("sha256sum"), expect.objectContaining({ allowConcurrent: true }),
+        );
+      } else {
+        expect(spawnWaitText).toHaveBeenCalledWith(expect.stringContaining("sha256sum"));
+      }
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(sessionFactory).toHaveBeenCalledTimes(1);
+    } finally {
+      await manager.closeAll();
+      await transport.close();
+    }
+  });
+
+  it("skips missing or disabled DEX, retries failures and closes a late session", async () => {
+    const dataDir = createTempDir();
+    const { transport } = makeMockTransport();
+    const started = Promise.withResolvers<void>();
+    const late = Promise.withResolvers<UiDaemonSession>();
+    const sessionFactory = vi.fn(async () => {
+      started.resolve();
+      return late.promise;
+    }).mockRejectedValueOnce(new Error("offline"));
+    const manager = new UiDaemonManager({ dataDir, sessionFactory, pushDex: vi.fn() });
+    expect(await manager.warmUp("MOCK-001", { transport })).toBe(false);
+    writeFakeDex(dataDir);
+    expect(await manager.warmUp("MOCK-001", { transport, env: { PALMO_UI_DAEMON: "off" } })).toBe(false);
+    expect(sessionFactory).not.toHaveBeenCalled();
+    expect(await manager.warmUp("MOCK-001", { transport })).toBe(false);
+    const warming = manager.warmUp("MOCK-001", { transport });
+    await started.promise;
+    const closing = manager.closeAll();
+    const session = createSession();
+    late.resolve(session);
+    await closing;
+    expect(await warming).toBe(false);
+    expect(session.isOpen).toBe(false);
+    expect(manager.hasActiveSession("MOCK-001")).toBe(false);
+    expect(await manager.warmUp("MOCK-001", { transport })).toBe(false);
+    expect(sessionFactory).toHaveBeenCalledTimes(2);
   });
 });
 

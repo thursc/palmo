@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Writable } from "node:stream";
+import { AdbScrcpyClient } from "@yume-chan/adb-scrcpy";
 
 import {
   AndroidKeyEventAction,
@@ -918,6 +919,84 @@ describe("ffmpeg frame decoding, PNG extraction, timeout & cleanup", () => {
     expect(execFileSpy).not.toHaveBeenCalled();
 
     await session.close();
+  });
+});
+
+describe("ScrcpySessionManager warmUp", () => {
+  it.each(["shell", "legacy", "mock"])("reads wm size with an occupied queue and reuses control without ffmpeg (%s)", async (protocol) => {
+    const serverPath = path.join(createTempDir(), "scrcpy-server-v3.3.4");
+    writeFileSync(serverPath, "mock");
+    const pending = new Promise<void>(() => {});
+    const result = { stdout: "Physical size: 1080x1920", stderr: "", exitCode: 0, truncated: false };
+    const spawnWaitText = vi.fn(async () => protocol === "legacy" ? result.stdout : result);
+    const adb = {
+      sync: vi.fn(), createSocket: vi.fn(), reverse: {}, disconnected: pending,
+      subprocess: {
+        shellProtocol: protocol === "shell" ? { isSupported: true, spawnWaitText } : undefined,
+        noneProtocol: protocol === "legacy" ? { spawnWaitText } : {},
+      },
+      close: vi.fn(async () => undefined),
+    } as unknown as AdbSessionLike;
+    const transport = new TangoAdbTransport({
+      client: { createAdb: async () => adb, getDevices: async () => [] },
+    });
+    if (protocol === "mock") vi.spyOn(transport, "shell").mockResolvedValue(result);
+    const push = vi.spyOn(AdbScrcpyClient, "pushServer").mockResolvedValue(undefined);
+    const start = vi.spyOn(AdbScrcpyClient, "start").mockResolvedValue({
+      controller: {}, output: new ReadableStream<string>(), exited: pending,
+      close: async () => undefined,
+    } as unknown as AdbScrcpyClient);
+    const checkFfmpeg = vi.fn(async () => false);
+    const manager = new ScrcpySessionManager({ serverPath, checkFfmpeg });
+    try {
+      const warming = manager.warmUp("FAST-001", { transport });
+      await transport.enqueue("FAST-001", async () => {
+        expect(await warming).toBe(true);
+        expect(await manager.getSession(transport, "FAST-001")).toBe(manager.getActiveSession("FAST-001"));
+      });
+      if (protocol === "mock") {
+        expect(transport.shell).toHaveBeenCalledWith(
+          "FAST-001", ["wm", "size"], expect.objectContaining({ allowConcurrent: true }),
+        );
+      } else {
+        expect(spawnWaitText).toHaveBeenCalledWith("wm size");
+      }
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(checkFfmpeg).not.toHaveBeenCalled();
+    } finally {
+      start.mockRestore();
+      push.mockRestore();
+      await manager.closeAll();
+      await transport.close();
+    }
+  });
+
+  it("skips missing servers, retries connection failures and closes a late session", async () => {
+    const { transport } = makeMockTransport();
+    const started = Promise.withResolvers<void>();
+    const late = Promise.withResolvers<FastUiSession>();
+    const sessionFactory = vi.fn(async () => {
+      started.resolve();
+      return late.promise;
+    }).mockRejectedValueOnce(new Error("offline"));
+    const missing = new ScrcpySessionManager({
+      serverPath: path.join(createTempDir(), "missing"), sessionFactory,
+    });
+    expect(await missing.warmUp("FAST-001", { transport })).toBe(false);
+    expect(sessionFactory).not.toHaveBeenCalled();
+    const manager = new ScrcpySessionManager({ sessionFactory });
+    expect(await manager.warmUp("FAST-001", { transport })).toBe(false);
+    const warming = manager.warmUp("FAST-001", { transport });
+    await started.promise;
+    const closing = manager.closeAll();
+    const close = vi.fn(async () => undefined);
+    late.resolve({ serial: "FAST-001", isOpen: true, close, tap: vi.fn(), swipe: vi.fn(), key: vi.fn(), type: vi.fn() });
+    await closing;
+    expect(await warming).toBe(false);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(manager.hasActiveSession("FAST-001")).toBe(false);
+    expect(await manager.warmUp("FAST-001", { transport })).toBe(false);
+    expect(sessionFactory).toHaveBeenCalledTimes(2);
   });
 });
 
