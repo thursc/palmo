@@ -1171,4 +1171,37 @@ describe("fuzzy app resolver & cache (Phase 3)", () => {
       expect.objectContaining({ code: "APP_NOT_FOUND" }),
     );
   });
+
+  it("does not match partial word prefix/substring like 'Drive' against com.ubercab.driver", () => {
+    const apps = [
+      {
+        packageName: "com.ubercab.driver",
+        codePath: "/data/app/~~abc==/com.ubercab.driver-1/base.apk",
+        isSystemPath: false,
+      },
+      {
+        packageName: "com.example.sitemap",
+        codePath: "/data/app/~~abc==/com.example.sitemap-1/base.apk",
+        isSystemPath: false,
+      },
+    ];
+    expect(() => matchInstalledAppByQuery(apps, "Drive")).toThrowError(
+      expect.objectContaining({ code: "APP_NOT_FOUND" }),
+    );
+    expect(() => matchInstalledAppByQuery(apps, "Map")).toThrowError(
+      expect.objectContaining({ code: "APP_NOT_FOUND" }),
+    );
+
+    const withDrive = [
+      ...apps,
+      {
+        packageName: "com.google.android.apps.drive",
+        codePath: "/data/app/~~abc==/com.google.android.apps.drive-1/base.apk",
+        isSystemPath: false,
+      },
+    ];
+    expect(matchInstalledAppByQuery(withDrive, "Drive").app.packageName).toBe(
+      "com.google.android.apps.drive",
+    );
+  });
 });

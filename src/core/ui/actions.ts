@@ -499,36 +499,25 @@ export function findUiTextMatches(
       continue;
     }
     const isExact = matchKind === "exact";
+    const isActionable = el.clickable || findNearestClickableAncestor(elements, el) !== null;
 
     if (preferEditable && el.editable) {
       ranked.push({ element: el, tier: isExact ? 0 : 1, order: i });
       continue;
     }
 
-    if (el.clickable) {
-      ranked.push({
-        element: el,
-        tier: preferEditable ? (isExact ? 2 : 3) : isExact ? 0 : 1,
-        order: i,
-      });
+    // Always keep the matched text element itself so taps land on its bounds
+    // (Android propagates touch events to the enclosing clickable ancestor).
+    // Clickability/ancestor presence is used only as a ranking signal, and
+    // exact normalized matches outrank clickable substring matches.
+    if (preferEditable) {
+      const tier = isExact ? (isActionable ? 2 : 3) : isActionable ? 4 : 5;
+      ranked.push({ element: el, tier, order: i });
       continue;
     }
 
-    const ancestor = findNearestClickableAncestor(elements, el);
-    if (ancestor !== null) {
-      ranked.push({
-        element: ancestor,
-        tier: preferEditable ? (isExact ? 2 : 3) : isExact ? 0 : 1,
-        order: i,
-      });
-      continue;
-    }
-
-    ranked.push({
-      element: el,
-      tier: preferEditable ? (isExact ? 4 : 5) : isExact ? 2 : 3,
-      order: i,
-    });
+    const tier = isExact ? (isActionable ? 0 : 1) : isActionable ? 2 : 3;
+    ranked.push({ element: el, tier, order: i });
   }
 
   ranked.sort((a, b) => a.tier - b.tier || a.order - b.order);
@@ -543,6 +532,50 @@ export function findUiTextMatches(
     result.push(item.element);
   }
   return result;
+}
+
+function areEditableElementsSame(a: UiElement, b: UiElement): boolean {
+  if (a.class !== b.class || a.resourceId !== b.resourceId) {
+    return false;
+  }
+  if (
+    Math.abs(a.center.x - b.center.x) > MAX_REF_CENTER_DRIFT_PX ||
+    Math.abs(a.center.y - b.center.y) > MAX_REF_CENTER_DRIFT_PX
+  ) {
+    return false;
+  }
+  const origWidth = a.bounds.right - a.bounds.left;
+  const origHeight = a.bounds.bottom - a.bounds.top;
+  const candWidth = b.bounds.right - b.bounds.left;
+  const candHeight = b.bounds.bottom - b.bounds.top;
+  if (
+    Math.abs(origWidth - candWidth) > origWidth * MAX_REF_SIZE_DRIFT_RATIO ||
+    Math.abs(origHeight - candHeight) > origHeight * MAX_REF_SIZE_DRIFT_RATIO
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function findValidFocusedEditable(
+  elements: readonly UiElement[],
+  tappedTarget: UiElement,
+  preTapFocusedEditables: readonly UiElement[],
+): UiElement | null {
+  const focusedEditables = elements.filter((el) => el.editable && el.focused);
+  if (focusedEditables.length === 0) {
+    return null;
+  }
+  if (tappedTarget.editable) {
+    return focusedEditables.find((el) => areEditableElementsSame(tappedTarget, el)) ?? null;
+  }
+  // When tapping a non-editable trigger (e.g. fake search bar or field label),
+  // require a genuinely new focused editable field rather than an already-focused sibling.
+  return (
+    focusedEditables.find(
+      (el) => !preTapFocusedEditables.some((prev) => areEditableElementsSame(prev, el)),
+    ) ?? null
+  );
 }
 
 function isCompatibleRefTarget(
@@ -929,6 +962,10 @@ export async function runUiActions(
         });
       }
 
+      lastKnownElements = refreshed.snapshot.elements;
+      if (refreshed.windowContext !== undefined) {
+        lastKnownWindowContext = refreshed.windowContext;
+      }
       stateDirty = false;
       return resolved;
     };
@@ -1136,17 +1173,15 @@ export async function runUiActions(
       }
     }
 
+    let lastKnownElements: readonly UiElement[] = [];
+    let lastKnownWindowContext: UiWindowContext | null = null;
+
     const captureLiveSemanticSnapshot = async (
       stepIndex: number,
       actionType: "tapText" | "typeInto" | "waitForText",
     ): Promise<UiSnapshotWithContext> => {
-      if (!stateDirty && initialSnapshot !== null && !hasMutated) {
-        return {
-          snapshot: initialSnapshot,
-          ...(baseWindowContext !== null ? { windowContext: baseWindowContext } : {}),
-          contextChangedDuringCapture: false,
-        };
-      }
+      // Semantic targeting always reads the live tree so cached snapshots (up to 15s old)
+      // inherited from a prior ref action can never drive tapText/typeInto.
       const captured = await captureUiSnapshotWithContextInQueue(
         transport,
         device.serial,
@@ -1164,12 +1199,43 @@ export async function runUiActions(
       } else if (captured.windowContext !== undefined) {
         baseWindowContext = captured.windowContext;
       }
+      lastKnownElements = captured.snapshot.elements;
+      if (captured.windowContext !== undefined) {
+        lastKnownWindowContext = captured.windowContext;
+      }
       guardFresh = true;
       return captured;
     };
 
+    const assertFocusWaitWindowContext = (
+      currentContext: UiWindowContext | undefined,
+      preTapContext: UiWindowContext | null,
+      stepIndex: number,
+    ): void => {
+      if (currentContext === undefined) {
+        return;
+      }
+      if (accessOptions.mode === "strict" && preTapContext !== null) {
+        if (
+          !areUiWindowContextsEquivalent(preTapContext, currentContext) &&
+          !isSamePackageUiTransitionAllowed(preTapContext, currentContext)
+        ) {
+          throw new PalmoError({
+            code: "STALE_UI_STATE",
+            message: `UI window/package changed while waiting for input focus in step ${stepIndex + 1} (typeInto) after ${executedSteps.length} executed step(s). Aborted before clearing or typing.`,
+            retryable: true,
+          });
+        }
+      }
+      baseWindowContext = currentContext;
+      lastKnownWindowContext = currentContext;
+    };
+
     const waitForEditableFocus = async (
       tappedTarget: UiElement,
+      preTapFocusedEditables: readonly UiElement[],
+      preTapWindowContext: UiWindowContext | null,
+      stepIndex: number,
     ): Promise<UiElement | null> => {
       if (tappedTarget.editable && tappedTarget.focused) {
         return tappedTarget;
@@ -1179,51 +1245,86 @@ export async function runUiActions(
         : TYPE_INTO_TRANSITION_FOCUS_TIMEOUT_MS;
       const effectiveEnv = options.env ?? options.guardOptions?.env;
       const daemonMode = resolveUiDaemonMode(effectiveEnv, options.uiDaemonMode);
-      const canUseDaemon =
+      let useDaemonThisLoop =
         options.uiDaemonManager !== undefined &&
         daemonMode !== "off" &&
         (typeof options.uiDaemonManager.isAvailable === "function"
           ? await options.uiDaemonManager.isAvailable(effectiveEnv)
           : true);
 
-      if (canUseDaemon && options.uiDaemonManager !== undefined) {
-        try {
-          const settled = await captureSettledUiSnapshotInQueue(transport, device.serial, {
-            ...(snapshotOpts as CaptureSettledUiSnapshotOptions),
-            settleTimeoutMs: budgetMs,
-            quietMs: tappedTarget.editable ? 80 : 120,
-            sleep: sleepImpl,
-          });
-          if (settled.windowContext !== undefined) {
-            baseWindowContext = settled.windowContext;
-          }
-          guardFresh = !settled.contextChangedDuringCapture;
-          const focusedEditable =
-            settled.snapshot.elements.find((el) => el.editable && el.focused) ?? null;
-          return focusedEditable;
-        } catch (error) {
-          if (error instanceof PalmoError && error.code === "POLICY_BLOCKED") {
-            throw error;
-          }
-          // Fall through to short adaptive polling below.
-        }
-      }
-
       const useWallClock = options.sleep === undefined;
       const startMs = useWallClock ? Date.now() : 0;
-      let accumulatedSleepMs = 0;
+      let accumulatedElapsedMs = 0;
       let nextDelayMs = 80;
+      let attempt = 0;
 
       while (true) {
-        const elapsedMs = useWallClock ? Date.now() - startMs : accumulatedSleepMs;
+        const elapsedMs = useWallClock ? Date.now() - startMs : accumulatedElapsedMs;
         const remainingMs = budgetMs - elapsedMs;
-        if (remainingMs <= 0) {
+        if (attempt > 0 && remainingMs <= 0) {
           return null;
         }
-        const delayMs = Math.min(nextDelayMs, remainingMs);
+        const sliceBudgetMs = attempt === 0 ? budgetMs : remainingMs;
+
+        if (useDaemonThisLoop && options.uiDaemonManager !== undefined) {
+          const quietMs = tappedTarget.editable ? 80 : 120;
+          const attemptTimeoutMs = Math.max(1, Math.min(sliceBudgetMs, quietMs + 150));
+          try {
+            const settled = await captureSettledUiSnapshotInQueue(transport, device.serial, {
+              ...(snapshotOpts as CaptureSettledUiSnapshotOptions),
+              settleTimeoutMs: attemptTimeoutMs,
+              quietMs,
+              sleep: sleepImpl,
+            });
+            attempt += 1;
+            assertFocusWaitWindowContext(settled.windowContext, preTapWindowContext, stepIndex);
+            lastKnownElements = settled.snapshot.elements;
+            guardFresh = !settled.contextChangedDuringCapture;
+            const focusedEditable = findValidFocusedEditable(
+              settled.snapshot.elements,
+              tappedTarget,
+              preTapFocusedEditables,
+            );
+            if (focusedEditable !== null) {
+              return focusedEditable;
+            }
+            if (!useWallClock) {
+              accumulatedElapsedMs += attemptTimeoutMs;
+            }
+            const afterElapsed = useWallClock ? Date.now() - startMs : accumulatedElapsedMs;
+            const afterRemaining = budgetMs - afterElapsed;
+            if (afterRemaining <= 0) {
+              return null;
+            }
+            const delayMs = Math.min(nextDelayMs, afterRemaining);
+            await sleepImpl(delayMs);
+            accumulatedElapsedMs += delayMs;
+            nextDelayMs = Math.min(160, nextDelayMs + 40);
+            continue;
+          } catch (error) {
+            if (
+              error instanceof PalmoError &&
+              (error.code === "POLICY_BLOCKED" || error.code === "STALE_UI_STATE")
+            ) {
+              throw error;
+            }
+            // Fall through to adaptive polling for the remaining budget.
+            useDaemonThisLoop = false;
+            attempt += 1;
+            continue;
+          }
+        }
+
+        const pollElapsed = useWallClock ? Date.now() - startMs : accumulatedElapsedMs;
+        const pollRemaining = budgetMs - pollElapsed;
+        if (pollRemaining <= 0) {
+          return null;
+        }
+        const delayMs = Math.min(nextDelayMs, pollRemaining);
         await sleepImpl(delayMs);
-        accumulatedSleepMs += delayMs;
+        accumulatedElapsedMs += delayMs;
         nextDelayMs = Math.min(160, nextDelayMs + 40);
+        attempt += 1;
 
         let polled: UiSnapshotWithContext;
         try {
@@ -1238,12 +1339,14 @@ export async function runUiActions(
           }
           return null;
         }
-        if (polled.windowContext !== undefined) {
-          baseWindowContext = polled.windowContext;
-        }
+        assertFocusWaitWindowContext(polled.windowContext, preTapWindowContext, stepIndex);
+        lastKnownElements = polled.snapshot.elements;
         guardFresh = !polled.contextChangedDuringCapture;
-        const focusedEditable =
-          polled.snapshot.elements.find((el) => el.editable && el.focused) ?? null;
+        const focusedEditable = findValidFocusedEditable(
+          polled.snapshot.elements,
+          tappedTarget,
+          preTapFocusedEditables,
+        );
         if (focusedEditable !== null) {
           return focusedEditable;
         }
@@ -1508,12 +1611,23 @@ export async function runUiActions(
 
       if (action.type === "typeInto") {
         let target: UiElement;
+        let preTapFocusedEditables: readonly UiElement[] = [];
+        let preTapWindowContext: UiWindowContext | null = baseWindowContext;
+
         if (action.ref !== undefined) {
           target = await resolveRefElement(action.ref, i, "typeInto");
           await ensureGuardFresh(i, "typeInto", action.ref);
+          const refSnapshotElements =
+            lastKnownElements.length > 0 ? lastKnownElements : initialSnapshot?.elements ?? [];
+          preTapFocusedEditables = refSnapshotElements.filter((el) => el.editable && el.focused);
+          preTapWindowContext = lastKnownWindowContext ?? baseWindowContext;
         } else {
           await ensurePreMutationHashUnchanged(i, "typeInto");
           const liveCapture = await captureLiveSemanticSnapshot(i, "typeInto");
+          preTapFocusedEditables = liveCapture.snapshot.elements.filter(
+            (el) => el.editable && el.focused,
+          );
+          preTapWindowContext = liveCapture.windowContext ?? baseWindowContext;
           const matches = findUiTextMatches(liveCapture.snapshot.elements, action.textMatch!, {
             exact: action.exact === true,
             preferEditable: true,
@@ -1539,9 +1653,17 @@ export async function runUiActions(
         if (focusSessionResult.reconnected) {
           if (action.ref !== undefined) {
             target = await resolveRefElement(action.ref, i, "typeInto");
+            const refSnapshotElements =
+              lastKnownElements.length > 0 ? lastKnownElements : initialSnapshot?.elements ?? [];
+            preTapFocusedEditables = refSnapshotElements.filter((el) => el.editable && el.focused);
+            preTapWindowContext = lastKnownWindowContext ?? baseWindowContext;
           } else {
             stateDirty = true;
             const liveCapture = await captureLiveSemanticSnapshot(i, "typeInto");
+            preTapFocusedEditables = liveCapture.snapshot.elements.filter(
+              (el) => el.editable && el.focused,
+            );
+            preTapWindowContext = liveCapture.windowContext ?? baseWindowContext;
             const matches = findUiTextMatches(liveCapture.snapshot.elements, action.textMatch!, {
               exact: action.exact === true,
               preferEditable: true,
@@ -1578,7 +1700,19 @@ export async function runUiActions(
         stateDirty = true;
         guardFresh = false;
 
-        const focusedEditable = await waitForEditableFocus(target);
+        const focusedEditable = await waitForEditableFocus(
+          target,
+          preTapFocusedEditables,
+          preTapWindowContext,
+          i,
+        );
+        if (focusedEditable === null) {
+          throw new PalmoError({
+            code: "UI_ACTION_FAILED",
+            message: `Failed to confirm editable focus on target before clearing or typing in step ${i + 1} (typeInto) after ${executedSteps.length} executed step(s) (input text redacted).`,
+            retryable: true,
+          });
+        }
 
         if (action.clearFirst === true) {
           await clearFocusedField(i, focusedEditable);

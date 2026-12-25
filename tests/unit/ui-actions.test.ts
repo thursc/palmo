@@ -3444,11 +3444,36 @@ describe("semantic UI actions: tapText, typeInto, waitForText & daemon wait_sett
     ).toBe(false);
   });
 
-  it("matches diacritics, ranks exact before substring, and resolves nearest clickable ancestor", () => {
+  it("matches diacritics, ranks exact non-clickable before clickable substring, and taps matched text bounds (not full-screen ancestor)", () => {
     const parsed = parseUiHierarchyXml(BANNER_SCREEN_1_XML);
     const promoMatches = findUiTextMatches(parsed.elements, "promocoes");
-    expect(promoMatches[0]?.class).toBe("LinearLayout");
-    expect(promoMatches[0]?.center).toEqual({ x: 270, y: 360 });
+    expect(promoMatches[0]?.class).toBe("TextView");
+    expect(promoMatches[0]?.center).toEqual({ x: 160, y: 350 });
+
+    // B-1 regression: "Continuar" at (220,2250) inside full-screen clickable FrameLayout
+    // must tap (220,2250), NEVER the container center (540,1200).
+    const fullScreenXml = `<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="android.widget.FrameLayout" text="" bounds="[0,0][1080,2400]" clickable="true" enabled="true">
+    <node class="android.widget.TextView" text="Continuar" bounds="[120,2200][320,2300]" clickable="false" enabled="true" />
+  </node>
+</hierarchy>`;
+    const fullParsed = parseUiHierarchyXml(fullScreenXml);
+    const contMatches = findUiTextMatches(fullParsed.elements, "continuar");
+    expect(contMatches[0]?.class).toBe("TextView");
+    expect(contMatches[0]?.center).toEqual({ x: 220, y: 2250 });
+
+    // Adjustment #4: exact normalized non-clickable "Sair" beats clickable substring "Sair sem salvar".
+    const exitXml = `<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="android.widget.Button" text="Sair sem salvar" bounds="[40,100][500,200]" clickable="true" enabled="true" />
+  <node class="android.widget.TextView" text="Sair" bounds="[40,260][200,320]" clickable="false" enabled="true" />
+</hierarchy>`;
+    const exitParsed = parseUiHierarchyXml(exitXml);
+    expect(findUiTextMatches(exitParsed.elements, "sair").map((el) => el.text)).toEqual([
+      "Sair",
+      "Sair sem salvar",
+    ]);
 
     const pizzaMatches = findUiTextMatches(parsed.elements, "pizza");
     expect(pizzaMatches.map((el) => el.text)).toEqual(["Pizza", "Pizzaria do Bairro"]);
@@ -3458,7 +3483,7 @@ describe("semantic UI actions: tapText, typeInto, waitForText & daemon wait_sett
     ]);
   });
 
-  it("executes tapText via scrcpy immune to animated banners and fails with ELEMENT_NOT_FOUND when missing", async () => {
+  it("executes tapText via scrcpy immune to animated banners, always reads live tree (not cached ref snapshot), and fails with ELEMENT_NOT_FOUND", async () => {
     const tapSpy = vi.fn(async () => undefined);
     const scrcpySession: FastUiSession = {
       serial: "PIX-001",
@@ -3474,6 +3499,7 @@ describe("semantic UI actions: tapText, typeInto, waitForText & daemon wait_sett
       env: {},
       sessionFactory: async () => scrcpySession,
     });
+    let catReads = 0;
     const { transport } = makeNonReentrantTransport((cmd) => {
       if (cmd.includes("dumpsys activity activities")) {
         return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
@@ -3482,6 +3508,7 @@ describe("semantic UI actions: tapText, typeInto, waitForText & daemon wait_sett
         return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
       }
       if (cmd.includes("'cat'")) {
+        catReads += 1;
         return { stdout: BANNER_SCREEN_1_XML, stderr: "", exitCode: 0, truncated: false };
       }
       return { stdout: "", stderr: "", exitCode: 0, truncated: false };
@@ -3495,9 +3522,24 @@ describe("semantic UI actions: tapText, typeInto, waitForText & daemon wait_sett
     expect(res.executedCount).toBe(1);
     expect(res.steps[0]).toMatchObject({
       type: "tapText",
-      command: "scrcpy:tap(270,360)",
+      command: "scrcpy:tap(160,350)",
     });
-    expect(tapSpy).toHaveBeenCalledWith(270, 360);
+    expect(tapSpy).toHaveBeenCalledWith(160, 350);
+
+    // Adjustment #5: tapText in a batch with a cached ref action must still capture live XML.
+    const cache = new UiSnapshotCache();
+    await captureUiSnapshot(transport, "PIX-001", { snapshotCache: cache });
+    const readsBeforeBatch = catReads;
+    await runUiActions(transport, "PIX-001", {
+      actions: [
+        { type: "tapText", text: "Pizza" },
+        { type: "tap", ref: "e2" },
+      ],
+      driver: "scrcpy",
+      scrcpyManager,
+      snapshotCache: cache,
+    });
+    expect(catReads).toBeGreaterThan(readsBeforeBatch);
 
     await expect(
       runUiActions(transport, "PIX-001", {
@@ -3507,6 +3549,244 @@ describe("semantic UI actions: tapText, typeInto, waitForText & daemon wait_sett
       }),
     ).rejects.toMatchObject({ code: "ELEMENT_NOT_FOUND", retryable: true });
     await scrcpyManager.closeAll();
+  });
+
+  it("B-2 regression: rejects typeInto when tapping a label leaves another field focused (or package drifts) without clearing or typing", async () => {
+    const formWithNomeFocusedXml = `<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="android.widget.EditText" resource-id="com.example.notes:id/nome" text="Maria" bounds="[40,120][1000,220]" clickable="true" editable="true" focused="true" enabled="true" />
+  <node class="android.widget.TextView" text="Endereço" bounds="[40,300][400,360]" clickable="false" enabled="true" />
+</hierarchy>`;
+
+    const cmds: string[] = [];
+    const { transport } = makeNonReentrantTransport((cmd) => {
+      cmds.push(cmd);
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("'cat'")) {
+        return { stdout: formWithNomeFocusedXml, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(transport, "PIX-001", {
+        actions: [
+          {
+            type: "typeInto",
+            textMatch: "Endereço",
+            text: "Rua das Flores",
+            clearFirst: true,
+            submit: true,
+          },
+        ],
+        sleep: async () => undefined,
+      }),
+    ).rejects.toMatchObject({ code: "UI_ACTION_FAILED", retryable: true });
+    expect(cmds.some((c) => c.includes("keycombination") || c.includes("KEYCODE_DEL"))).toBe(false);
+    expect(cmds.some((c) => c.includes("'input' 'text'"))).toBe(false);
+    expect(cmds.some((c) => c.includes("ENTER"))).toBe(false);
+
+    // Cross-package drift during focus wait aborts with STALE_UI_STATE before clearing/typing.
+    let dumpsysCalls = 0;
+    const driftCmds: string[] = [];
+    const { transport: driftTransport } = makeNonReentrantTransport((cmd) => {
+      driftCmds.push(cmd);
+      if (cmd.includes("dumpsys activity activities")) {
+        dumpsysCalls += 1;
+        return {
+          stdout: dumpsysCalls >= 5 ? OTHER_APP_ACTIVITIES_DUMP : SAFE_ACTIVITIES_DUMP,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return {
+          stdout: dumpsysCalls >= 5 ? OTHER_APP_WINDOWS_DUMP : SAFE_WINDOWS_DUMP,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      if (cmd.includes("'cat'")) {
+        return {
+          stdout: dumpsysCalls >= 5 ? SEARCH_FOCUSED_XML : BANNER_SCREEN_1_XML,
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(driftTransport, "PIX-001", {
+        actions: [
+          {
+            type: "typeInto",
+            textMatch: "Buscar restaurantes",
+            text: "Pizza",
+            clearFirst: true,
+            submit: true,
+          },
+        ],
+        sleep: async () => undefined,
+      }),
+    ).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+    expect(driftCmds.some((c) => c.includes("keycombination") || c.includes("'input' 'text'"))).toBe(false);
+  });
+
+  it("B-3 regression: retries UiDaemon wait_settle within focus budget (passes on 2nd attempt, fails before typing if focus never appears)", async () => {
+    const makeDaemonNodeList = (focused: boolean) => [
+      focused
+        ? {
+            class: "android.widget.EditText",
+            text: "",
+            contentDesc: "",
+            resourceId: "com.example.notes:id/search",
+            bounds: [40, 120, 1000, 220] as const,
+            clickable: true,
+            editable: true,
+            scrollable: false,
+            focused: true,
+            enabled: true,
+            password: false,
+            checkable: false,
+            checked: false,
+          }
+        : {
+            class: "android.widget.Button",
+            text: "Buscar restaurantes",
+            contentDesc: "",
+            resourceId: "",
+            bounds: [40, 500, 1000, 620] as const,
+            clickable: true,
+            editable: false,
+            scrollable: false,
+            focused: false,
+            enabled: true,
+            password: false,
+            checkable: false,
+            checked: false,
+          },
+    ];
+
+    let attemptPass = 0;
+    const waitSettlePass = vi.fn(async () => {
+      attemptPass += 1;
+      return {
+        ok: true as const,
+        op: "wait_settle" as const,
+        package: "com.example.notes",
+        activity: "",
+        rotation: 0,
+        totalNodes: 1,
+        settled: true,
+        timedOut: false,
+        eventsEnabled: true,
+        elapsedMs: 120,
+        nodes: makeDaemonNodeList(attemptPass >= 2),
+      };
+    });
+    const fakeDaemonPass = {
+      isAvailable: vi.fn(async () => true),
+      waitSettle: waitSettlePass,
+      captureTree: vi.fn(async () => ({
+        ok: true as const,
+        op: "tree" as const,
+        package: "com.example.notes",
+        activity: "",
+        rotation: 0,
+        totalNodes: 1,
+        elapsedMs: 5,
+        nodes: makeDaemonNodeList(false),
+      })),
+    } as unknown as UiDaemonManager;
+
+    const passCmds: string[] = [];
+    const { transport: passTransport } = makeNonReentrantTransport((cmd) => {
+      passCmds.push(cmd);
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    const okRes = await runUiActions(passTransport, "PIX-001", {
+      actions: [{ type: "typeInto", textMatch: "Buscar restaurantes", text: "Sushi" }],
+      uiDaemonManager: fakeDaemonPass,
+      sleep: async () => undefined,
+    });
+    expect(waitSettlePass).toHaveBeenCalledTimes(2);
+    expect(okRes.executedCount).toBe(1);
+    expect(passCmds.some((c) => c.includes("'input' 'text'"))).toBe(true);
+
+    // Never focuses -> exhausts budget and fails BEFORE clearing or typing!
+    const waitSettleFail = vi.fn(async () => ({
+      ok: true as const,
+      op: "wait_settle" as const,
+      package: "com.example.notes",
+      activity: "",
+      rotation: 0,
+      totalNodes: 1,
+      settled: true,
+      timedOut: false,
+      eventsEnabled: true,
+      elapsedMs: 120,
+      nodes: makeDaemonNodeList(false),
+    }));
+    const fakeDaemonFail = {
+      isAvailable: vi.fn(async () => true),
+      waitSettle: waitSettleFail,
+      captureTree: vi.fn(async () => ({
+        ok: true as const,
+        op: "tree" as const,
+        package: "com.example.notes",
+        activity: "",
+        rotation: 0,
+        totalNodes: 1,
+        elapsedMs: 5,
+        nodes: makeDaemonNodeList(false),
+      })),
+    } as unknown as UiDaemonManager;
+
+    const failCmds: string[] = [];
+    const { transport: failTransport } = makeNonReentrantTransport((cmd) => {
+      failCmds.push(cmd);
+      if (cmd.includes("dumpsys activity activities")) {
+        return { stdout: SAFE_ACTIVITIES_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      if (cmd.includes("dumpsys window windows")) {
+        return { stdout: SAFE_WINDOWS_DUMP, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+    });
+
+    await expect(
+      runUiActions(failTransport, "PIX-001", {
+        actions: [
+          {
+            type: "typeInto",
+            textMatch: "Buscar restaurantes",
+            text: "Sushi",
+            clearFirst: true,
+            submit: true,
+          },
+        ],
+        uiDaemonManager: fakeDaemonFail,
+        sleep: async () => undefined,
+      }),
+    ).rejects.toMatchObject({ code: "UI_ACTION_FAILED", retryable: true });
+    expect(waitSettleFail.mock.calls.length).toBeGreaterThanOrEqual(3);
+    expect(failCmds.some((c) => c.includes("keycombination") || c.includes("'input' 'text'"))).toBe(false);
   });
 
   it("executes typeInto with focus transition, clearFirst (with SDK 30 fallback), Unicode scrcpy typing, submit, and full redaction", async () => {

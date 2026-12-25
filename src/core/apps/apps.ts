@@ -154,7 +154,6 @@ export function scoreAppMatch(app: InstalledAppInfo, rawQuery: string): number {
   }
 
   const pkgNorm = normalizeAppSearchText(app.packageName);
-  const pkgCompact = pkgNorm.replace(/[^a-z0-9]+/g, "");
   const pkgSegments = pkgNorm.split(/[._-]+/).filter((seg) => seg.length > 0);
   const lastSegment = pkgSegments[pkgSegments.length - 1] ?? "";
   const apkStem = extractApkStem(app.codePath);
@@ -173,32 +172,14 @@ export function scoreAppMatch(app: InstalledAppInfo, rawQuery: string): number {
   if (pkgSegments.some((seg) => seg === qCompact)) {
     return 800;
   }
+  if (apkTokens.length > 0 && apkTokens.some((tok) => tok === qCompact)) {
+    return 750;
+  }
   if (
     qTokens.length > 1 &&
     qTokens.every((token) => pkgSegments.includes(token) || apkTokens.includes(token))
   ) {
     return 700;
-  }
-  if (lastSegment.startsWith(qCompact)) {
-    return 600;
-  }
-  if (apkCompact.length > 0 && apkCompact.startsWith(qCompact)) {
-    return 550;
-  }
-  if (pkgSegments.some((seg) => seg.startsWith(qCompact))) {
-    return 500;
-  }
-  if (pkgCompact.includes(qCompact)) {
-    return 400;
-  }
-  if (apkCompact.length > 0 && apkCompact.includes(qCompact)) {
-    return 350;
-  }
-  if (
-    qTokens.length > 1 &&
-    qTokens.every((token) => pkgNorm.includes(token) || apkStem.includes(token))
-  ) {
-    return 300;
   }
   return 0;
 }
