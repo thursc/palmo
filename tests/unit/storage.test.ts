@@ -730,6 +730,45 @@ describe("Storage strict protected paths & PALMO_FORCE_STRICT", () => {
     expect(commands).toEqual([]);
   });
 
+  it("blocks Unicode spellings that Android casefolded filesystems resolve to protected or quarantine paths", async () => {
+    const store = new HistoryStore({ dataDir: createTempDataDir() });
+    const { transport, commands } = createVirtualStorageTransport({
+      initialNodes: { "/sdcard/Download": { kind: "dir" } },
+    });
+
+    const cases: readonly (readonly [string, string])[] = [
+      ["/sdcard/DCI\u200bM/Camera", "POLICY_BLOCKED"],
+      ["/sdcard/Android/da\u00adta/com.example.app", "POLICY_BLOCKED"],
+      ["/sdcard/What\u017fApp/Databases", "POLICY_BLOCKED"],
+      ["/sdcard/.palmo-tra\u200dsh/old_batch", "INVALID_STORAGE_PATH"],
+      ["/sdcard/Download/.\u200b./DCIM", "INVALID_STORAGE_PATH"],
+      ["/sdcard/\u200b/DCIM", "INVALID_STORAGE_PATH"],
+    ];
+    for (const [target, code] of cases) {
+      await expect(
+        trashStorage(transport, store, { paths: [target], dryRun: true, env: {} }),
+      ).rejects.toMatchObject({ code, retryable: false });
+    }
+
+    await expect(
+      moveStorage(transport, store, {
+        from: "/sdcard/Notes",
+        to: "/sdcard/No\u200btes/sub",
+        dryRun: true,
+        env: {},
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_STORAGE_PATH" });
+    expect(commands).toEqual([]);
+
+    // Compatibility-only variants are distinct files on NFD casefolded filesystems.
+    const distinct = await trashStorage(transport, store, {
+      paths: ["/sdcard/Download/file2.txt", "/sdcard/Download/file\u00b2.txt"],
+      dryRun: true,
+      env: {},
+    });
+    expect(distinct.skipped.map((item) => item.reason)).toEqual(["NOT_FOUND", "NOT_FOUND"]);
+  });
+
   it("allows open mode on protected paths only when PALMO_FORCE_STRICT is not set, and enforces PALMO_FORCE_STRICT=1|true", async () => {
     const store = new HistoryStore({ dataDir: createTempDataDir() });
     const { transport } = createVirtualStorageTransport({

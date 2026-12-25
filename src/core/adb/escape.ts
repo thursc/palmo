@@ -8,8 +8,8 @@ const VALID_NAMESPACES: ReadonlySet<string> = new Set<SettingNamespace>([
   "global",
 ]);
 
-const PACKAGE_NAME_RE = /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/;
-const SETTING_KEY_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,127}$/;
+export const PACKAGE_NAME_RE = /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/;
+export const SETTING_KEY_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,127}$/;
 const WHITESPACE_RE = /\s/;
 const USSD_CODE_RE = /^[*#][0-9*#]+#$/;
 const HTTP_SCHEME_PREFIX_RE = /^https?:\/\/[^/?#\\]/i;
@@ -180,12 +180,33 @@ export function buildShellCommand(argv: readonly string[]): string {
   return argv.map((arg) => escapePosixArg(arg)).join(" ");
 }
 
+/**
+ * Comparison key for shared-storage paths. Android's f2fs/ext4 casefolding applies NFD plus
+ * Unicode casefold and drops default-ignorable code points, so "DCI\u200bM" opens "DCIM".
+ * Only for comparisons: never send the folded value to the device.
+ */
+export function foldStoragePath(storagePath: string): string {
+  return storagePath
+    .normalize("NFD")
+    .replaceAll(/\p{Default_Ignorable_Code_Point}/gu, "")
+    .toLowerCase()
+    .replaceAll("\u017f", "s")
+    .replaceAll("\u00df", "ss")
+    .replaceAll("\u03c2", "\u03c3");
+}
+
+export function isStoragePathEqualOrUnder(storagePath: string, rootPath: string): boolean {
+  const folded = foldStoragePath(storagePath);
+  const foldedRoot = foldStoragePath(rootPath);
+  return folded === foldedRoot || folded.startsWith(`${foldedRoot}/`);
+}
+
+export function storagePathsOverlap(a: string, b: string): boolean {
+  return isStoragePathEqualOrUnder(a, b) || isStoragePathEqualOrUnder(b, a);
+}
+
 export function isStorageTrashPath(normalizedPath: string): boolean {
-  const lower = normalizedPath.toLowerCase();
-  return (
-    lower === STORAGE_TRASH_ROOT ||
-    lower.startsWith(`${STORAGE_TRASH_ROOT}/`)
-  );
+  return isStoragePathEqualOrUnder(normalizedPath, STORAGE_TRASH_ROOT);
 }
 
 export function normalizeStoragePath(rawPath: string): string {
@@ -243,7 +264,8 @@ export function normalizeStoragePath(rawPath: string): string {
     if (segment.length === 0) {
       continue;
     }
-    if (segment === "." || segment === "..") {
+    const foldedSegment = foldStoragePath(segment);
+    if (foldedSegment === "" || foldedSegment === "." || foldedSegment === "..") {
       throw new PalmoError({
         code: "INVALID_STORAGE_PATH",
         message: `Storage path "${rawPath}" cannot contain relative traversal segments ("." or "..").`,

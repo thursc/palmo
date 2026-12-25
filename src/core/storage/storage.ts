@@ -2,7 +2,9 @@ import {
   buildAtomicStorageMoveCommand,
   buildShellCommand,
   buildStorageProbeCommand,
+  foldStoragePath,
   getParentStoragePath,
+  isStoragePathEqualOrUnder,
   isStorageTrashPath,
   normalizeStoragePath,
   parseAtomicStorageMoveOutcome,
@@ -10,6 +12,7 @@ import {
   STORAGE_EMULATED_ROOT,
   STORAGE_ROOT,
   STORAGE_TRASH_ROOT,
+  storagePathsOverlap,
   validateStoragePath,
   type StoragePathValidationOptions,
   type StorageProbeKind,
@@ -364,18 +367,11 @@ function validateGuardMode(mode: GuardMode | undefined, env?: NodeJS.ProcessEnv)
 }
 
 export function getProtectedStorageMatch(normalizedPath: string): string | null {
-  const lower = normalizedPath.toLowerCase();
-  for (const protectedPath of STRICT_PROTECTED_STORAGE_PATHS) {
-    const protectedLower = protectedPath.toLowerCase();
-    if (
-      lower === protectedLower ||
-      lower.startsWith(`${protectedLower}/`) ||
-      protectedLower.startsWith(`${lower}/`)
-    ) {
-      return protectedPath;
-    }
-  }
-  return null;
+  return (
+    STRICT_PROTECTED_STORAGE_PATHS.find((protectedPath) =>
+      storagePathsOverlap(normalizedPath, protectedPath),
+    ) ?? null
+  );
 }
 
 export function assertStorageMutationAllowed(
@@ -408,16 +404,6 @@ function sanitizeTrashBasename(normalizedPath: string): string {
     .replace(/^\.+/, "_")
     .slice(0, 120);
   return sanitized.length > 0 && sanitized !== "." && sanitized !== ".." ? sanitized : "item";
-}
-
-function pathsOverlapCaseInsensitive(a: string, b: string): boolean {
-  const aLower = a.toLowerCase();
-  const bLower = b.toLowerCase();
-  return (
-    aLower === bLower ||
-    aLower.startsWith(`${bLower}/`) ||
-    bLower.startsWith(`${aLower}/`)
-  );
 }
 
 function normalizeShellOutputPath(rawPath: string): string | null {
@@ -567,12 +553,6 @@ export function parseDuSummaryBytes(stdout: string): number {
     }
   }
   return 0;
-}
-
-function isPathEqualOrUnder(normalizedPath: string, rootPath: string): boolean {
-  const lower = normalizedPath.toLowerCase();
-  const rootLower = rootPath.toLowerCase();
-  return lower === rootLower || lower.startsWith(`${rootLower}/`);
 }
 
 function computeMediaStoreRowCap(limit: number): number {
@@ -747,7 +727,7 @@ export function parseMediaStoreLargestFilesOutput(
     if (excludeTrash && isStorageTrashPath(entryPath)) {
       continue;
     }
-    if (excludePrefixes.some((excluded) => isPathEqualOrUnder(entryPath, excluded))) {
+    if (excludePrefixes.some((excluded) => isStoragePathEqualOrUnder(entryPath, excluded))) {
       continue;
     }
     const existing = byPath.get(entryPath);
@@ -987,7 +967,7 @@ export function parseStatFilesOutput(
     if (excludeTrash && isStorageTrashPath(entryPath)) {
       continue;
     }
-    if (excludePrefixes.some((excluded) => isPathEqualOrUnder(entryPath, excluded))) {
+    if (excludePrefixes.some((excluded) => isStoragePathEqualOrUnder(entryPath, excluded))) {
       continue;
     }
     if (
@@ -1544,13 +1524,13 @@ export async function trashStorage(
   }
 
   const normalizedTargets: string[] = [];
-  const seenLower = new Set<string>();
+  const seenFolded = new Set<string>();
   const skipped: SkippedStorageItem[] = [];
 
   for (const rawPath of opts.paths) {
     const canonical = assertStorageMutationAllowed(rawPath, guardMode, opts.env);
-    const lower = canonical.toLowerCase();
-    if (seenLower.has(lower)) {
+    const folded = foldStoragePath(canonical);
+    if (seenFolded.has(folded)) {
       skipped.push({
         path: canonical,
         reason: "DUPLICATE_TARGET",
@@ -1559,7 +1539,7 @@ export async function trashStorage(
       continue;
     }
     for (const existing of normalizedTargets) {
-      if (pathsOverlapCaseInsensitive(existing, canonical)) {
+      if (storagePathsOverlap(existing, canonical)) {
         throw new PalmoError({
           code: "INVALID_ARGUMENTS",
           message: `Overlapping storage paths "${existing}" and "${canonical}" cannot be trashed together.`,
@@ -1567,7 +1547,7 @@ export async function trashStorage(
         });
       }
     }
-    seenLower.add(lower);
+    seenFolded.add(folded);
     normalizedTargets.push(canonical);
   }
 
@@ -1908,16 +1888,14 @@ export async function moveStorage(
   const from = assertStorageMutationAllowed(opts.from, guardMode, opts.env);
   const to = assertStorageMutationAllowed(opts.to, guardMode, opts.env);
 
-  const fromLower = from.toLowerCase();
-  const toLower = to.toLowerCase();
-  if (fromLower === toLower) {
+  if (foldStoragePath(from) === foldStoragePath(to)) {
     throw new PalmoError({
       code: "INVALID_STORAGE_PATH",
       message: `Source and destination paths cannot be the same: "${from}".`,
       retryable: false,
     });
   }
-  if (toLower.startsWith(`${fromLower}/`) || fromLower.startsWith(`${toLower}/`)) {
+  if (storagePathsOverlap(from, to)) {
     throw new PalmoError({
       code: "INVALID_STORAGE_PATH",
       message: `Cannot move "${from}" into an overlapping ancestor or descendant path "${to}".`,
