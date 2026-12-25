@@ -207,6 +207,8 @@ const ANDROID_FAILURE_LINE_RE =
 const ANDROID_EXCEPTION_TOKEN_RE =
   /\b(?:NameNotFoundException|SecurityException|IllegalArgumentException|IllegalStateException|RemoteException|Permission Denial|Permission denied|Operation not permitted|inaccessible or not found|No such file or directory|not installed for user)\b/i;
 
+const SIGNAL_OR_CRASH_LINE_RE = /^(?:Killed|Aborted|Segmentation fault|Terminated)\b/im;
+
 function isValidPackageName(value: string): boolean {
   try {
     validatePackageName(value);
@@ -1700,6 +1702,38 @@ function getMutationFailureDetail(
   }
 }
 
+function hasPositiveMutationSignal(step: InternalPlannedStep, stdout: string): boolean {
+  const target = escapeRegExp(step.change.target);
+  switch (step.change.kind) {
+    case "package_uninstall_system":
+      return /^\s*Success\s*$/im.test(stdout);
+    case "package_disable":
+      return new RegExp(
+        `^\\s*(?:Package\\s+${target}\\s+)?new state:\\s*disabled(?:-user)?\\b`,
+        "im",
+      ).test(stdout);
+    case "battery_whitelist":
+      return new RegExp(`^\\s*Added:\\s*${target}\\s*$`, "im").test(stdout);
+    case "setting_put":
+    case "appop_set":
+    case "standby_bucket":
+      return false;
+  }
+}
+
+/** A non-zero exit proves nothing if the process was killed or stdout confirmed the change. */
+function isProvenNoEffectFailure(step: InternalPlannedStep, res: ShellExecResult): boolean {
+  return (
+    !res.truncated &&
+    res.exitCode !== null &&
+    res.exitCode > 0 &&
+    res.exitCode < 128 &&
+    !SIGNAL_OR_CRASH_LINE_RE.test(res.stdout) &&
+    !SIGNAL_OR_CRASH_LINE_RE.test(res.stderr) &&
+    !hasPositiveMutationSignal(step, res.stdout)
+  );
+}
+
 export async function applyProfile(
   transport: AdbTransport,
   profileInput: DeviceProfileInput,
@@ -1812,9 +1846,7 @@ export async function applyProfile(
         const res = await transport.shell(device.serial, step.change.command, shellOpts);
         const failureDetail = getMutationFailureDetail(step, res);
         if (failureDetail !== null) {
-          // Only a non-truncated explicit non-zero exit code proves the command had no effect.
-          inFlightProvenNoEffect =
-            !res.truncated && res.exitCode !== null && res.exitCode !== 0;
+          inFlightProvenNoEffect = isProvenNoEffectFailure(step, res);
           throw new PalmoError({
             code: "PROFILE_STEP_FAILED",
             message: `Failed to apply ${step.change.kind} on "${step.change.target}": ${failureDetail}`,
