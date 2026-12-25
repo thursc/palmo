@@ -26,6 +26,7 @@ import {
 export const DEFAULT_MAX_UI_NODES = 200;
 export const DEFAULT_UI_SNAPSHOT_CACHE_TTL_MS = 15_000;
 const DEFAULT_UI_SNAPSHOT_CACHE_MAX_ENTRIES = 16;
+const UI_SNAPSHOT_HISTORY_PER_SERIAL = 4;
 const MAX_UI_XML_BYTES = 4 * 1024 * 1024;
 const DEFAULT_UI_CLEANUP_TIMEOUT_MS = 10_000;
 
@@ -113,6 +114,38 @@ export interface CompactUiSnapshot {
   readonly truncated: boolean;
   readonly elements: readonly string[];
   readonly cleanupWarning?: string;
+  /** Set only when a delta was requested but could not be produced. */
+  readonly deltaFallback?: UiDeltaFallbackReason;
+}
+
+export type UiDeltaFallbackReason = "cache_miss" | "hash_mismatch" | "rotation_changed";
+
+/**
+ * Difference between the `compact` projections of two snapshots of one device.
+ * `totalElements === unchangedCount + added.length + changed.length`; elements that
+ * `compact` omits as decorative count as unchanged.
+ */
+export interface DeltaUiSnapshot {
+  readonly format: "delta";
+  readonly serial: string;
+  readonly rotation: number | null;
+  readonly baseStateHash: string;
+  readonly stateHash: string;
+  readonly totalElements: number;
+  readonly unchangedCount: number;
+  /** Compact lines carrying current refs. */
+  readonly added: readonly string[];
+  /** Refs of the base snapshot that are gone. */
+  readonly removed: readonly string[];
+  /** Compact lines carrying current refs. */
+  readonly changed: readonly string[];
+  /**
+   * Base refs that were renumbered, e.g. `"e3..e9→e4..e10"` (constant offset per range).
+   * Present only when a surviving element has a different ref in the current snapshot.
+   */
+  readonly refShifts?: readonly string[];
+  readonly truncated?: true;
+  readonly cleanupWarning?: string;
 }
 
 export interface CachedUiSnapshotEntry {
@@ -134,6 +167,8 @@ export class UiSnapshotCache {
   readonly #maxEntries: number;
   readonly #now: () => number;
   readonly #entries = new Map<string, CachedUiSnapshotEntry>();
+  /** Recent captures per serial, newest first. Only a diff base, never authority for a tap. */
+  readonly #history = new Map<string, readonly CachedUiSnapshotEntry[]>();
   #closed = false;
 
   constructor(options: UiSnapshotCacheOptions = {}) {
@@ -166,12 +201,57 @@ export class UiSnapshotCache {
     if (entry === undefined) {
       return undefined;
     }
-    const ageMs = this.#now() - entry.capturedAtMs;
-    if (ageMs < 0 || ageMs > this.#ttlMs) {
+    if (!this.#isLive(entry)) {
       this.#entries.delete(serial);
       return undefined;
     }
     return entry;
+  }
+
+  /**
+   * Unexpired captures of `serial` taken with the same `maxNodes` and `guardMode`, newest first.
+   * They survive `invalidate()`, which every UI mutation triggers, so that a delta can span an action.
+   */
+  getHistory(
+    serial: string,
+    maxNodes: number,
+    guardMode: GuardMode,
+  ): readonly CachedUiSnapshotEntry[] {
+    return (this.#history.get(serial) ?? []).filter(
+      (entry) =>
+        this.#isLive(entry) &&
+        entry.snapshot.serial === serial &&
+        entry.maxNodes === maxNodes &&
+        entry.guardMode === guardMode,
+    );
+  }
+
+  getByStateHash(
+    serial: string,
+    stateHash: string,
+    maxNodes: number,
+    guardMode: GuardMode,
+  ): CachedUiSnapshotEntry | undefined {
+    return this.getHistory(serial, maxNodes, guardMode).find(
+      (entry) => entry.snapshot.stateHash === stateHash,
+    );
+  }
+
+  #isLive(entry: CachedUiSnapshotEntry): boolean {
+    const ageMs = this.#now() - entry.capturedAtMs;
+    return ageMs >= 0 && ageMs <= this.#ttlMs;
+  }
+
+  #remember(serial: string, entry: CachedUiSnapshotEntry): void {
+    const prior = (this.#history.get(serial) ?? []).filter((item) => this.#isLive(item));
+    this.#history.delete(serial);
+    if (this.#history.size >= this.#maxEntries) {
+      const oldestKey = this.#history.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.#history.delete(oldestKey);
+      }
+    }
+    this.#history.set(serial, [entry, ...prior].slice(0, UI_SNAPSHOT_HISTORY_PER_SERIAL));
   }
 
   set(
@@ -205,6 +285,7 @@ export class UiSnapshotCache {
       stored.windowContext = entry.windowContext;
     }
     this.#entries.set(serial, stored);
+    this.#remember(serial, stored);
   }
 
   invalidate(serial: string): void {
@@ -213,11 +294,13 @@ export class UiSnapshotCache {
 
   clear(): void {
     this.#entries.clear();
+    this.#history.clear();
   }
 
   close(): void {
     this.#closed = true;
     this.#entries.clear();
+    this.#history.clear();
   }
 
   get isClosed(): boolean {
@@ -389,16 +472,51 @@ function shortenResourceId(resourceId: string): string {
   return trimmed;
 }
 
+function isActionableUiElement(el: UiElement): boolean {
+  return el.clickable || el.longClickable || el.editable || el.scrollable || el.checkable;
+}
+
+function uiLabelKey(el: UiElement): string {
+  const { left, top, right, bottom } = el.bounds;
+  return JSON.stringify([left, top, right, bottom, el.text.trim(), el.contentDesc.trim(), el.enabled]);
+}
+
+/**
+ * Elements worth showing in `compact`. Drops only static nodes that have no label, or that
+ * repeat the label and bounds of another element. Refs are never renumbered.
+ */
+function selectCompactUiElements(elements: readonly UiElement[]): UiElement[] {
+  const mustKeep = (el: UiElement): boolean =>
+    isActionableUiElement(el) || el.focused || el.checked || el.selected;
+  const shownLabels = new Set(elements.filter(mustKeep).map(uiLabelKey));
+
+  return elements.filter((el) => {
+    if (mustKeep(el)) {
+      return true;
+    }
+    if (el.text.trim().length === 0 && el.contentDesc.trim().length === 0) {
+      return false;
+    }
+    const key = uiLabelKey(el);
+    if (shownLabels.has(key)) {
+      return false;
+    }
+    shownLabels.add(key);
+    return true;
+  });
+}
+
 export function formatCompactUiElement(el: UiElement): string {
   const parts: string[] = [el.ref, el.class.length > 0 ? el.class : "Node"];
 
   if (el.text.length > 0) {
     parts.push(JSON.stringify(el.text));
   }
-  if (el.contentDesc.length > 0) {
+  const trimmedDesc = el.contentDesc.trim();
+  if (trimmedDesc.length > 0 && trimmedDesc !== el.text.trim()) {
     parts.push(`desc=${JSON.stringify(el.contentDesc)}`);
   }
-  const shortId = shortenResourceId(el.resourceId);
+  const shortId = isActionableUiElement(el) ? shortenResourceId(el.resourceId) : "";
   if (shortId.length > 0) {
     parts.push(`#${shortId}`);
   }
@@ -446,12 +564,179 @@ export function formatCompactUiSnapshot(snapshot: UiSnapshot): CompactUiSnapshot
     totalNodes: snapshot.totalNodes,
     elementCount: snapshot.elementCount,
     truncated: snapshot.truncated,
-    elements: snapshot.elements.map(formatCompactUiElement),
+    elements: selectCompactUiElements(snapshot.elements).map(formatCompactUiElement),
   };
   if (snapshot.cleanupWarning !== undefined) {
     compact.cleanupWarning = snapshot.cleanupWarning;
   }
   return compact;
+}
+
+interface IndexedUiElement {
+  readonly el: UiElement;
+  readonly index: number;
+}
+
+interface UiElementPair {
+  readonly previous: IndexedUiElement;
+  readonly current: IndexedUiElement;
+}
+
+/** Pair elements with equal keys in document order; an `undefined` key never pairs. */
+function pairUiElements(
+  previous: readonly IndexedUiElement[],
+  current: readonly IndexedUiElement[],
+  keyOf: (el: UiElement) => string | undefined,
+): {
+  readonly pairs: readonly UiElementPair[];
+  readonly previousRest: readonly IndexedUiElement[];
+  readonly currentRest: readonly IndexedUiElement[];
+} {
+  const candidates = new Map<string, IndexedUiElement[]>();
+  for (const item of previous) {
+    const key = keyOf(item.el);
+    if (key === undefined) continue;
+    const bucket = candidates.get(key);
+    if (bucket === undefined) {
+      candidates.set(key, [item]);
+    } else {
+      bucket.push(item);
+    }
+  }
+
+  const pairs: UiElementPair[] = [];
+  const paired = new Set<IndexedUiElement>();
+  const currentRest: IndexedUiElement[] = [];
+  for (const item of current) {
+    const key = keyOf(item.el);
+    const match = key === undefined ? undefined : candidates.get(key)?.shift();
+    if (match === undefined) {
+      currentRest.push(item);
+    } else {
+      paired.add(match);
+      pairs.push({ previous: match, current: item });
+    }
+  }
+  return { pairs, previousRest: previous.filter((item) => !paired.has(item)), currentRest };
+}
+
+function formatUiRefShifts(pairs: readonly UiElementPair[]): string[] {
+  const ordered = pairs.toSorted((a, b) => a.previous.index - b.previous.index);
+  const runs: { first: UiElementPair; last: UiElementPair }[] = [];
+  const offsetOf = (pair: UiElementPair): number => pair.current.index - pair.previous.index;
+  for (const pair of ordered) {
+    const run = runs.at(-1);
+    if (run !== undefined && offsetOf(run.last) === offsetOf(pair)) {
+      run.last = pair;
+    } else {
+      runs.push({ first: pair, last: pair });
+    }
+  }
+  return runs
+    .filter(({ first }) => offsetOf(first) !== 0)
+    .map(({ first, last }) =>
+      first === last
+        ? `${first.previous.el.ref}→${first.current.el.ref}`
+        : `${first.previous.el.ref}..${last.previous.el.ref}→${first.current.el.ref}..${last.current.el.ref}`,
+    );
+}
+
+export function formatDeltaUiSnapshot(previous: UiSnapshot, current: UiSnapshot): DeltaUiSnapshot {
+  if (previous.serial !== current.serial) {
+    throw new PalmoError({
+      code: "INVALID_ARGUMENTS",
+      message: "Cannot compute a UI delta between snapshots of different devices.",
+      retryable: false,
+    });
+  }
+
+  let added: readonly string[] = [];
+  let removed: readonly string[] = [];
+  let changed: readonly string[] = [];
+  let refShifts: readonly string[] = [];
+
+  if (previous.stateHash !== current.stateHash) {
+    const project = (snapshot: UiSnapshot): IndexedUiElement[] => {
+      const shown = new Set(selectCompactUiElements(snapshot.elements));
+      return snapshot.elements
+        .map((el, index) => ({ el, index }))
+        .filter(({ el }) => shown.has(el));
+    };
+
+    // Identical apart from the ref, which shifts whenever an earlier element comes or goes.
+    const same = pairUiElements(project(previous), project(current), (el) =>
+      JSON.stringify({ ...el, ref: "" }),
+    );
+    // Same place, different content or flags.
+    const inPlace = pairUiElements(same.previousRest, same.currentRest, (el) =>
+      JSON.stringify([el.class, el.resourceId, el.bounds]),
+    );
+    // Same identity, different place (e.g. after a scroll). Anonymous nodes have none.
+    const moved = pairUiElements(inPlace.previousRest, inPlace.currentRest, (el) =>
+      el.resourceId === "" && el.text === "" && el.contentDesc === ""
+        ? undefined
+        : JSON.stringify([el.class, el.resourceId, el.text, el.contentDesc]),
+    );
+
+    const changedPairs = [...inPlace.pairs, ...moved.pairs].toSorted(
+      (a, b) => a.current.index - b.current.index,
+    );
+    added = moved.currentRest.map(({ el }) => formatCompactUiElement(el));
+    removed = moved.previousRest.map(({ el }) => el.ref);
+    changed = changedPairs.map((pair) => formatCompactUiElement(pair.current.el));
+    refShifts = formatUiRefShifts([...same.pairs, ...changedPairs]);
+  }
+
+  return {
+    format: "delta",
+    serial: current.serial,
+    rotation: current.rotation,
+    baseStateHash: previous.stateHash,
+    stateHash: current.stateHash,
+    totalElements: current.elements.length,
+    unchangedCount: current.elements.length - added.length - changed.length,
+    added,
+    removed,
+    changed,
+    ...(refShifts.length > 0 ? { refShifts } : {}),
+    ...(current.truncated ? { truncated: true as const } : {}),
+    ...(current.cleanupWarning !== undefined ? { cleanupWarning: current.cleanupWarning } : {}),
+  };
+}
+
+export interface FormatUiSnapshotWithDeltaOptions {
+  readonly cache: UiSnapshotCache;
+  readonly sinceStateHash: string;
+  /** Guard mode `current` was captured with; bases from any other mode are ignored. */
+  readonly guardMode: GuardMode;
+  readonly maxNodes?: number;
+}
+
+/** Delta against `sinceStateHash`, or a full `compact` snapshot stating why there is none. */
+export function formatUiSnapshotWithDelta(
+  current: UiSnapshot,
+  options: FormatUiSnapshotWithDeltaOptions,
+): DeltaUiSnapshot | CompactUiSnapshot {
+  const fallback = (deltaFallback: UiDeltaFallbackReason): CompactUiSnapshot => ({
+    ...formatCompactUiSnapshot(current),
+    deltaFallback,
+  });
+
+  // Captures cache themselves before being formatted, so `current` is not a base for itself.
+  const bases = options.cache
+    .getHistory(current.serial, validateMaxNodes(options.maxNodes), options.guardMode)
+    .filter((entry) => entry.snapshot !== current);
+  if (bases.length === 0) {
+    return fallback("cache_miss");
+  }
+  const base = bases.find((entry) => entry.snapshot.stateHash === options.sinceStateHash);
+  if (base === undefined) {
+    return fallback("hash_mismatch");
+  }
+  if (base.snapshot.rotation !== current.rotation) {
+    return fallback("rotation_changed");
+  }
+  return formatDeltaUiSnapshot(base.snapshot, current);
 }
 
 export function computeUiStateHash(elements: readonly UiElement[]): string {

@@ -29,6 +29,8 @@ import {
   computeUiStateHash,
   decodeXmlEntities,
   formatCompactUiSnapshot,
+  formatDeltaUiSnapshot,
+  formatUiSnapshotWithDelta,
   parseUiBounds,
   parseUiHierarchyXml,
   resolveUiAccessOptions,
@@ -1356,5 +1358,258 @@ describe("formatCompactUiSnapshot, concurrent cleanup, and UiSnapshotCache", () 
     expect(warnings3).toHaveLength(1);
     expect(warnings3[0]).toContain("rm transport failed");
     expect(warnings3[0]).not.toContain("SUPER_SECRET_TOKEN_XYZ");
+  });
+});
+
+function makeElement(overrides: Partial<Omit<UiElement, "ref" | "center">> = {}): UiElement {
+  const bounds = overrides.bounds ?? { left: 0, top: 0, right: 100, bottom: 50 };
+  return {
+    ref: "",
+    class: "TextView",
+    text: "",
+    contentDesc: "",
+    resourceId: "",
+    clickable: false,
+    editable: false,
+    scrollable: false,
+    enabled: true,
+    focused: false,
+    checked: false,
+    selected: false,
+    checkable: false,
+    longClickable: false,
+    ...overrides,
+    bounds,
+    center: {
+      x: Math.floor((bounds.left + bounds.right) / 2),
+      y: Math.floor((bounds.top + bounds.bottom) / 2),
+    },
+  };
+}
+
+function makeSnapshot(
+  elements: readonly UiElement[],
+  overrides: Partial<UiSnapshot> = {},
+): UiSnapshot {
+  const numbered = elements.map((el, i) => ({ ...el, ref: `e${i + 1}` }));
+  return {
+    serial: "PIX-001",
+    stateHash: computeUiStateHash(numbered),
+    capturedAt: "2026-12-25T12:00:00.000Z",
+    rotation: 0,
+    totalNodes: numbered.length,
+    elementCount: numbered.length,
+    truncated: false,
+    elements: numbered,
+    ...overrides,
+  };
+}
+
+function row(i: number, overrides: Partial<UiElement> = {}): UiElement {
+  return makeElement({
+    class: "Button",
+    text: `Row ${i}`,
+    resourceId: "com.example.notes:id/row",
+    clickable: true,
+    bounds: { left: 0, top: i * 100, right: 1000, bottom: i * 100 + 90 },
+    ...overrides,
+  });
+}
+
+describe("compact noise reduction", () => {
+  it("omits desc equal to text and #id on static nodes, keeping both where they inform", () => {
+    const resourceId = "com.example.notes:id/thing";
+    const compact = formatCompactUiSnapshot(
+      makeSnapshot([
+        makeElement({ text: "Title", contentDesc: " Title ", resourceId }),
+        row(1, { text: "Save", contentDesc: "Save", resourceId }),
+        row(2, { text: "Save", contentDesc: "Save note", resourceId }),
+        row(3, { text: "", class: "EditText", clickable: false, editable: true, resourceId }),
+        row(4, { text: "", class: "ListView", clickable: false, scrollable: true, resourceId }),
+        row(5, { text: "", class: "Switch", clickable: false, checkable: true, resourceId }),
+        row(6, { text: "", class: "View", clickable: false, longClickable: true, resourceId }),
+      ]),
+    );
+    expect(compact.elements).toEqual([
+      'e1 TextView "Title" @(50,25)',
+      'e2 Button "Save" #thing @(500,145) [click]',
+      'e3 Button "Save" desc="Save note" #thing @(500,245) [click]',
+      "e4 EditText #thing @(500,345) [edit]",
+      "e5 ListView #thing @(500,445) [0,400,1000,490] [scroll]",
+      "e6 Switch #thing @(500,545) [check]",
+      "e7 View #thing @(500,645) [longClick]",
+    ]);
+  });
+
+  it("drops decorative nodes without renumbering refs or losing labels and interactive nodes", () => {
+    const { bounds } = row(1);
+    const snapshot = makeSnapshot([
+      makeElement({ class: "FrameLayout", resourceId: "com.example.notes:id/container" }),
+      makeElement({ text: "Row 1", bounds }), // repeats the button below
+      row(1),
+      row(1), // interactive duplicate stays
+      makeElement({ text: "Info" }),
+      makeElement({ class: "View", text: "Info" }), // repeats e5
+      makeElement({ text: "Info", bounds: { left: 0, top: 900, right: 100, bottom: 950 } }),
+      makeElement({ class: "View", focused: true }),
+      makeElement({ class: "ImageView", contentDesc: "Offline" }),
+    ]);
+    const compact = formatCompactUiSnapshot(snapshot);
+
+    expect(compact.elements.map((line) => line.split(" ")[0])).toEqual([
+      "e3", "e4", "e5", "e7", "e8", "e9",
+    ]);
+    expect(compact.elementCount).toBe(9);
+    for (const line of compact.elements) {
+      const el = snapshot.elements.find((item) => item.ref === line.split(" ")[0]);
+      expect(line).toContain(`@(${el?.center.x},${el?.center.y})`);
+    }
+  });
+});
+
+describe("formatDeltaUiSnapshot", () => {
+  const rows = Array.from({ length: 30 }, (_, i) => row(i));
+
+  it("returns an empty delta for an identical screen", () => {
+    const previous = makeSnapshot(rows);
+    const current = makeSnapshot(rows);
+    expect(formatDeltaUiSnapshot(previous, current)).toEqual({
+      format: "delta",
+      serial: "PIX-001",
+      rotation: 0,
+      baseStateHash: previous.stateHash,
+      stateHash: current.stateHash,
+      totalElements: 30,
+      unchangedCount: 30,
+      added: [],
+      removed: [],
+      changed: [],
+    });
+  });
+
+  it("reports only the changed element and is far smaller than compact", () => {
+    const current = makeSnapshot(rows.with(4, row(4, { text: "Renamed" })));
+    const delta = formatDeltaUiSnapshot(makeSnapshot(rows), current);
+    expect(delta).toMatchObject({ unchangedCount: 29, added: [], removed: [] });
+    expect(delta.changed).toEqual(['e5 Button "Renamed" #row @(500,445) [click]']);
+    expect(delta.refShifts).toBeUndefined();
+    expect(JSON.stringify(delta).length).toBeLessThan(
+      JSON.stringify(formatCompactUiSnapshot(current)).length / 3,
+    );
+  });
+
+  it("keeps shifted elements unchanged on insertion and removal but discloses their new refs", () => {
+    const banner = makeElement({ text: "Saved", bounds: { left: 0, top: 5000, right: 10, bottom: 5010 } });
+    const base = makeSnapshot(rows);
+    const withBanner = makeSnapshot([...rows.slice(0, 2), banner, ...rows.slice(2)]);
+
+    const inserted = formatDeltaUiSnapshot(base, withBanner);
+    expect(inserted).toMatchObject({ totalElements: 31, unchangedCount: 30, removed: [], changed: [] });
+    expect(inserted.added).toEqual(['e3 TextView "Saved" @(5,5005)']);
+    expect(inserted.refShifts).toEqual(["e3..e30→e4..e31"]);
+
+    const dropped = formatDeltaUiSnapshot(withBanner, base);
+    expect(dropped).toMatchObject({ unchangedCount: 30, added: [], removed: ["e3"], changed: [] });
+    expect(dropped.refShifts).toEqual(["e4..e31→e3..e30"]);
+  });
+
+  it("reports moved elements as changed and a label that vanished as removed", () => {
+    const status = makeElement({ text: "Error" });
+    const delta = formatDeltaUiSnapshot(
+      makeSnapshot([status, row(1)]),
+      makeSnapshot([
+        makeElement({ text: "" }),
+        row(1, { bounds: { left: 0, top: 600, right: 1000, bottom: 690 } }),
+      ]),
+    );
+    expect(delta.removed).toEqual(["e1"]);
+    expect(delta.changed).toEqual(['e2 Button "Row 1" #row @(500,645) [click]']);
+    expect(delta.added).toEqual([]);
+  });
+
+  it("carries truncation and cleanup warnings, and rejects snapshots of different devices", () => {
+    const base = makeSnapshot(rows);
+    expect(
+      formatDeltaUiSnapshot(base, makeSnapshot(rows, { truncated: true, cleanupWarning: "rm failed" })),
+    ).toMatchObject({ truncated: true, cleanupWarning: "rm failed" });
+    expect(() => formatDeltaUiSnapshot(base, makeSnapshot(rows, { serial: "OTHER" }))).toThrowError(
+      /different devices/,
+    );
+  });
+});
+
+describe("UiSnapshotCache history and formatUiSnapshotWithDelta", () => {
+  const base = makeSnapshot([row(0), row(1)]);
+  const current = makeSnapshot([row(0), row(1, { text: "Done" })]);
+  const entry = { snapshot: base, maxNodes: 200, guardMode: "strict" as const };
+  const request = { sinceStateHash: base.stateHash, guardMode: "strict" as const };
+
+  it("produces a delta after the current capture was cached and the base invalidated by an action", () => {
+    const cache = new UiSnapshotCache();
+    cache.set("PIX-001", entry);
+    cache.invalidate("PIX-001");
+    cache.set("PIX-001", { ...entry, snapshot: current });
+    expect(formatUiSnapshotWithDelta(current, { ...request, cache })).toMatchObject({
+      format: "delta",
+      baseStateHash: base.stateHash,
+      stateHash: current.stateHash,
+      unchangedCount: 1,
+    });
+  });
+
+  it("never serves another serial, guardMode or maxNodes, nor an expired, cleared or closed base", () => {
+    let nowMs = 1_000;
+    const cache = new UiSnapshotCache({ ttlMs: 5_000, now: () => nowMs });
+    const miss = { format: "compact", deltaFallback: "cache_miss" };
+    expect(formatUiSnapshotWithDelta(current, { ...request, cache })).toMatchObject(miss);
+
+    cache.set("PIX-001", { ...entry, guardMode: "open" });
+    expect(cache.getByStateHash("PIX-001", base.stateHash, 200, "open")?.snapshot).toBe(base);
+    expect(cache.getByStateHash("PIX-001", base.stateHash, 200, "strict")).toBeUndefined();
+    expect(cache.getByStateHash("PIX-001", base.stateHash, 50, "open")).toBeUndefined();
+    expect(cache.getByStateHash("OTHER", base.stateHash, 200, "open")).toBeUndefined();
+    expect(formatUiSnapshotWithDelta(current, { ...request, cache })).toMatchObject(miss);
+
+    cache.set("PIX-001", entry);
+    expect(formatUiSnapshotWithDelta(current, { ...request, cache, maxNodes: 50 })).toMatchObject(miss);
+    expect(
+      formatUiSnapshotWithDelta(makeSnapshot(current.elements, { serial: "OTHER" }), { ...request, cache }),
+    ).toMatchObject(miss);
+
+    nowMs += 5_001;
+    cache.set("PIX-001", { ...entry, snapshot: current });
+    expect(formatUiSnapshotWithDelta(current, { ...request, cache })).toMatchObject(miss);
+
+    cache.set("PIX-001", entry);
+    cache.clear();
+    expect(cache.getByStateHash("PIX-001", base.stateHash, 200, "strict")).toBeUndefined();
+    cache.set("PIX-001", entry);
+    cache.close();
+    expect(cache.getByStateHash("PIX-001", base.stateHash, 200, "strict")).toBeUndefined();
+  });
+
+  it("falls back explicitly on an unknown hash and on rotation", () => {
+    const cache = new UiSnapshotCache();
+    cache.set("PIX-001", entry);
+    const { elements } = formatCompactUiSnapshot(current);
+    expect(
+      formatUiSnapshotWithDelta(current, { ...request, cache, sinceStateHash: "feedfacefeedface" }),
+    ).toMatchObject({ format: "compact", deltaFallback: "hash_mismatch", elements });
+    expect(
+      formatUiSnapshotWithDelta(makeSnapshot(current.elements, { rotation: 1 }), { ...request, cache }),
+    ).toMatchObject({ format: "compact", deltaFallback: "rotation_changed", elements });
+  });
+
+  it("bounds history per serial and across serials", () => {
+    const cache = new UiSnapshotCache({ maxEntries: 1 });
+    const snaps = Array.from({ length: 5 }, (_, i) => makeSnapshot([row(i)]));
+    for (const snapshot of snaps) {
+      cache.set("PIX-001", { ...entry, snapshot });
+    }
+    expect(cache.getHistory("PIX-001", 200, "strict").map((item) => item.snapshot)).toEqual(
+      snaps.slice(1).toReversed(),
+    );
+    cache.set("OTHER", { ...entry, snapshot: makeSnapshot([row(0)], { serial: "OTHER" }) });
+    expect(cache.getHistory("PIX-001", 200, "strict")).toEqual([]);
   });
 });
