@@ -303,7 +303,7 @@ export function formatHelpText(version = getPackageVersion()): string {
     "  --lock-ui                Block UI access in strict mode unless --allow-ui is also set",
     "  --allow-ui               Explicitly unlock UI access when --lock-ui is enabled",
     "  --out <file.png>         Save screenshot PNG to file (screenshot only)",
-    "  --actions <json|->       JSON array of UI actions: tap|type|swipe|key|wait, or '-' for stdin (act only)",
+    "  --actions <json|->       JSON array of UI actions: tap|tapText|type|typeInto|swipe|key|wait|waitForText|waitSettle, or '-' for stdin (act only)",
     "  --actions-file <path>    Read UI actions JSON array from a UTF-8 file (max 64 KiB, act only)",
     "  --expected-hash <hash>   Abort act with STALE_UI_STATE if current hash differs (act only)",
     "  --then-snapshot          Capture and return a UI snapshot after act completes (act only)",
@@ -2453,8 +2453,8 @@ function formatUiActionsText(result: RunUiActionsResult): string {
   ];
 
   for (const step of result.steps) {
-    if (step.type === "wait") {
-      lines.push(`  ${step.index + 1}. [wait] ${String(step.waitMs ?? 0)}ms`);
+    if (step.type === "wait" || step.type === "waitSettle") {
+      lines.push(`  ${step.index + 1}. [${step.type}] ${String(step.waitMs ?? 0)}ms`);
     } else {
       const refPart = step.ref !== undefined ? ` ref=${step.ref}` : "";
       lines.push(`  ${step.index + 1}. [${step.type}]${refPart} -> ${step.command ?? ""}`);

@@ -8,6 +8,7 @@ import { z } from "zod";
 
 import {
   resolveDefaultDeviceSerial,
+  resolveDevice,
   TangoAdbTransport,
   type AdbTransport,
 } from "../core/adb/transport.js";
@@ -83,7 +84,9 @@ import {
   type UiDriver,
 } from "../core/ui/scrcpy.js";
 import {
+  DEFAULT_MAX_UI_NODES,
   UiSnapshotCache,
+  formatUiSnapshotWithDelta,
   captureSettledUiSnapshot,
   captureUiSnapshot,
   formatCompactUiSnapshot,
@@ -339,6 +342,9 @@ const UndoInputSchema = z
 
 const UiSnapshotInputSchema = z
   .object({
+    sinceStateHash: z.string().min(1).optional().describe(
+      "Return changes since this cached stateHash, or compact with deltaFallback if unavailable.",
+    ),
     mode: z
       .enum(["snapshot", "screenshot"])
       .default("snapshot")
@@ -386,8 +392,11 @@ const UiSnapshotInputSchema = z
 
 const UiActInputSchema = z
   .object({
+    delta: z.boolean().optional().describe(
+      "For compact thenSnapshot, compare with expectedStateHash or the latest compatible pre-action snapshot.",
+    ),
     actions: UiActionBatchSchema.describe(
-      "Ordered batch of UI actions (tap, tapText, type, typeInto, waitForText, swipe, key, wait), between 1 and 50 items. Prefer tapText/typeInto/waitForText on dynamic screens with animated banners.",
+      "Ordered batch of UI actions (tap, tapText, type, typeInto, waitForText, waitSettle, swipe, key, wait), between 1 and 50 items. Use waitSettle between semantic actions across screens in the same package.",
     ),
     expectedStateHash: OptionalNonEmptyStringSchema.describe(
       "Optional stateHash from ui_snapshot; aborts with STALE_UI_STATE if the screen changed. Reserve for sensitive or irreversible actions.",
@@ -917,7 +926,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
             args.device,
             listOpts as ListAppsOptions,
           );
-          return formatJsonResult(formatCompactAppsList(result));
+          return formatJsonResult({ ...formatCompactAppsList(result), device: result.serial });
         }
         case "install": {
           assertDisallowedFields('app_manage action="install"', {
@@ -943,7 +952,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
             args.apkPath,
             deps.env !== undefined ? { env: deps.env } : undefined,
           );
-          return formatJsonResult(result);
+          return formatJsonResult({ ...result, device: result.serial });
         }
         case "launch": {
           assertDisallowedFields('app_manage action="launch"', {
@@ -985,6 +994,17 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
               targetSerial = resolved.serial;
               targetPackage = resolved.packageName;
               matchedQuery = resolved.query;
+            } else if (args.thenSnapshot === true && !closed) {
+              targetSerial = (await resolveDevice(transport, targetSerial, deps.env)).serial;
+            }
+
+            if (args.thenSnapshot === true && targetSerial !== undefined && !closed) {
+              const serial = targetSerial;
+              // Managers own pending sessions through closeAll. Neither warm-up gates launch.
+              void Promise.allSettled([
+                Promise.resolve().then(() => getUiDaemonManager().warmUp(serial, { transport })),
+                Promise.resolve().then(() => getScrcpyManager().warmUp(serial, { transport })),
+              ]);
             }
 
             const launchResult = await launchApp(
@@ -995,8 +1015,11 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
             );
             snapshotCache.invalidate(launchResult.serial);
 
-            const payloadBase =
-              matchedQuery !== undefined ? { ...launchResult, matchedQuery } : launchResult;
+            const payloadBase = {
+              ...launchResult,
+              device: launchResult.serial,
+              ...(matchedQuery !== undefined ? { matchedQuery } : {}),
+            };
 
             if (args.thenSnapshot === true) {
               const guardOptions = buildUiGuardOptions(
@@ -1055,7 +1078,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
               deps.env !== undefined ? { env: deps.env } : undefined,
             );
             snapshotCache.invalidate(result.serial);
-            return formatJsonResult(result);
+            return formatJsonResult({ ...result, device: result.serial });
           } catch (error) {
             invalidateSnapshotCache(args.device);
             throw error;
@@ -1087,7 +1110,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
               deps.env !== undefined ? { env: deps.env } : undefined,
             );
             snapshotCache.invalidate(result.serial);
-            return formatJsonResult(result);
+            return formatJsonResult({ ...result, device: result.serial });
           } catch (error) {
             invalidateSnapshotCache(args.device);
             throw error;
@@ -1575,14 +1598,23 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
         snapshotOpts as CaptureUiSnapshotOptions,
       );
       const format: UiSnapshotFormat = args.format ?? "compact";
-      return formatJsonResult(format === "full" ? result : formatCompactUiSnapshot(result));
+      if (format === "full") return formatJsonResult(result);
+      if (args.sinceStateHash !== undefined) {
+        return formatJsonResult(formatUiSnapshotWithDelta(result, {
+          cache: snapshotCache,
+          sinceStateHash: args.sinceStateHash,
+          guardMode: args.guardMode,
+          maxNodes: args.maxNodes ?? DEFAULT_MAX_UI_NODES,
+        }));
+      }
+      return formatJsonResult(formatCompactUiSnapshot(result));
     },
   });
 
   registerPalmoTool({
     name: "ui_act",
     description:
-      "Execute a batch of UI actions (tap, tapText, type, typeInto, waitForText, swipe, key, wait) with semantic banner-resilient targeting, optional expectedStateHash check, strict privacy guard by default, and optional event-settled post-action snapshot.",
+      "Execute a batch of UI actions (tap, tapText, type, typeInto, waitForText, waitSettle, swipe, key, wait) with waitSettle between same-package screens, semantic targeting, optional expectedStateHash check, strict privacy guard by default, and optional event-settled post-action snapshot.",
     schema: UiActInputSchema,
     annotations: {
       readOnlyHint: false,
@@ -1630,16 +1662,30 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
         actOpts.driver = args.driver;
       }
 
+      const transport = getTransport();
+      const delta = args.thenSnapshot === true && args.delta === true && args.format !== "full";
+      const maxNodes = args.maxNodes ?? DEFAULT_MAX_UI_NODES;
+      let serial = args.device;
+      let sinceStateHash = args.expectedStateHash;
+      if (delta && sinceStateHash === undefined) {
+        serial = (await resolveDevice(transport, serial, deps.env)).serial;
+        sinceStateHash = snapshotCache.getHistory(serial, maxNodes, args.guardMode)[0]?.snapshot.stateHash;
+      }
       const result = await runUiActions(
-        getTransport(),
-        args.device,
+        transport,
+        serial,
         actOpts as RunUiActionsOptions,
       );
       const format: UiSnapshotFormat = args.format ?? "compact";
       if (result.snapshot !== undefined && format === "compact") {
         return formatJsonResult({
           ...result,
-          snapshot: formatCompactUiSnapshot(result.snapshot),
+          snapshot: !delta ? formatCompactUiSnapshot(result.snapshot)
+            : sinceStateHash === undefined
+              ? { ...formatCompactUiSnapshot(result.snapshot), deltaFallback: "cache_miss" }
+              : formatUiSnapshotWithDelta(result.snapshot, {
+                  cache: snapshotCache, sinceStateHash, guardMode: args.guardMode, maxNodes,
+                }),
         });
       }
       return formatJsonResult(result);

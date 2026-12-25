@@ -1139,6 +1139,7 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
     expect(helpRes.stdout).toContain("--allow-ui");
     expect(helpRes.stdout).toContain("--expected-hash");
     expect(helpRes.stdout).toContain("--then-snapshot");
+    expect(helpRes.stdout).toContain("waitSettle");
     expect(helpRes.stdout).toContain("--compact");
     expect(helpRes.stdout).toContain("--actions <json|->");
     expect(helpRes.stdout).toContain("--actions-file <path>");
@@ -1281,6 +1282,13 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
       parsePngDimensions(new Uint8Array(Buffer.from(shotMemJson.base64, "base64"))),
     ).toEqual({ width: 576, height: 1280 });
 
+    const settled = await runCli(
+      ["act", "--actions", '[{"type":"waitSettle","timeoutMs":0}]'],
+      { createTransport: () => transport, dataDir: dir, env: {} },
+    );
+    expect(settled.exitCode).toBe(0);
+    expect(settled.stdout).toMatch(/1\. \[waitSettle\] \d+ms/);
+
     // 3. act with matching --expected-hash and --then-snapshot succeeds
     const actionsJson = JSON.stringify([
       { type: "tap", ref: "e1" },
@@ -1324,7 +1332,7 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
     expect(JSON.parse(staleRes.stderr)).toMatchObject({
       error: { code: "STALE_UI_STATE", retryable: true },
     });
-    expect(closeSpy).toHaveBeenCalledTimes(8);
+    expect(closeSpy).toHaveBeenCalledTimes(9);
 
     // 5. PALMO_FORCE_STRICT=1 blocks --mode open on snap, screenshot, and act while allowing strict mode
     const forceEnv = { PALMO_FORCE_STRICT: "1" };

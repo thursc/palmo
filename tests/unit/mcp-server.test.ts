@@ -16,6 +16,7 @@ import {
   ScrcpySessionManager,
   type FastUiSession,
 } from "../../src/core/ui/scrcpy.js";
+import { UiDaemonManager } from "../../src/core/ui/ui-daemon.js";
 import { UiSnapshotCache } from "../../src/core/ui/snapshot.js";
 import { runStdioMcpServer } from "../../src/mcp/index.js";
 import {
@@ -687,6 +688,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       };
       expect(listPayload).toEqual({
         serial: "EMU-001",
+        device: "EMU-001",
         filter: "user",
         count: 1,
         packages: ["com.example.user"],
@@ -699,6 +701,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       expect(queryRes.isError).not.toBe(true);
       expect(getSingleTextJson(queryRes)).toEqual({
         serial: "EMU-001",
+        device: "EMU-001",
         filter: "all",
         query: "BLOAT",
         count: 1,
@@ -712,6 +715,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       expect(installRes.isError).not.toBe(true);
       expect(getSingleTextJson(installRes)).toMatchObject({
         serial: "EMU-001",
+        device: "EMU-001",
         installed: true,
       });
       expect(installApkSpy).toHaveBeenCalledTimes(1);
@@ -722,6 +726,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       });
       expect(launchRes.isError).not.toBe(true);
       expect(getSingleTextJson(launchRes)).toMatchObject({
+        serial: "EMU-001", device: "EMU-001",
         launched: true,
         packageName: "com.example.user",
       });
@@ -732,6 +737,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       });
       expect(stopRes.isError).not.toBe(true);
       expect(getSingleTextJson(stopRes)).toMatchObject({
+        serial: "EMU-001", device: "EMU-001",
         stopped: true,
         packageName: "com.example.user",
       });
@@ -742,6 +748,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       });
       expect(openRes.isError).not.toBe(true);
       expect(getSingleTextJson(openRes)).toMatchObject({
+        serial: "EMU-001", device: "EMU-001",
         opened: true,
         url: "https://example.org/docs",
       });
@@ -2564,6 +2571,84 @@ describe("MCP Phase 3 turbo launch & semantic actions", () => {
     } finally {
       await client.close();
       await server.close();
+    }
+  });
+});
+
+describe("Phase 4 launch and snapshot deltas", () => {
+  it("warms both managers only for thenSnapshot, without waiting for scrcpy or requiring a daemon", async () => {
+    const { transport, state } = createMockTransport();
+    const dataDir = createTempDir();
+    const uiDaemonManager = new UiDaemonManager({ dataDir });
+    const scrcpyManager = new ScrcpySessionManager({ dataDir });
+    const pending = Promise.withResolvers<boolean>();
+    const daemon = vi.spyOn(uiDaemonManager, "warmUp").mockRejectedValue(new Error("offline"));
+    const scrcpy = vi.spyOn(scrcpyManager, "warmUp").mockReturnValue(pending.promise);
+    const daemonClose = vi.spyOn(uiDaemonManager, "closeAll");
+    const scrcpyClose = vi.spyOn(scrcpyManager, "closeAll");
+    const { client, close } = await connectTestClient({ transport, uiDaemonManager, scrcpyManager, dataDir });
+    try {
+      const launch = (thenSnapshot: boolean) => client.callTool({
+        name: "app_manage",
+        arguments: { action: "launch", packageName: "com.example.user", thenSnapshot, settleTimeoutMs: 0 },
+      });
+      const target = { serial: "EMU-001", device: "EMU-001", launched: true };
+      expect(getSingleTextJson(await launch(false))).toMatchObject(target);
+      expect(daemon).not.toHaveBeenCalled();
+      expect(scrcpy).not.toHaveBeenCalled();
+      state.shellCommands.length = 0;
+      const beforeLaunch: boolean[] = [];
+      scrcpy.mockImplementationOnce(() => {
+        beforeLaunch.push(!state.shellCommands.some(cmd => cmd.startsWith("am start")));
+        return pending.promise;
+      });
+      expect(getSingleTextJson(await launch(true))).toMatchObject({ ...target, snapshot: expect.any(Object) });
+      expect(beforeLaunch).toEqual([true]);
+      for (const spy of [daemon, scrcpy]) {
+        expect(spy).toHaveBeenCalledExactlyOnceWith("EMU-001", { transport });
+      }
+      pending.resolve(false);
+      scrcpy.mockRejectedValueOnce(new Error("scrcpy unavailable"));
+      expect(getSingleTextJson(await launch(true))).toMatchObject(target);
+    } finally {
+      pending.resolve(false);
+      await close();
+    }
+    expect(daemonClose).toHaveBeenCalledTimes(1);
+    expect(scrcpyClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses compatible pre-action history, reports misses, and preserves full snapshots", async () => {
+    const { transport, state } = createMockTransport();
+    const { client, close } = await connectTestClient({ transport });
+    try {
+      const snapshot = async (args: Record<string, unknown>) =>
+        getSingleTextJson(await client.callTool({ name: "ui_snapshot", arguments: args }));
+      const act = async (args: Record<string, unknown>) => getSingleTextJson(await client.callTool({
+        name: "ui_act", arguments: {
+          actions: [{ type: "waitSettle", timeoutMs: 0 }], thenSnapshot: true, delta: true,
+          driver: "adb", settleTimeoutMs: 0, ...args,
+        },
+      }));
+      expect(await act({})).toMatchObject({
+        steps: [{ type: "waitSettle" }], snapshot: { deltaFallback: "cache_miss" },
+      });
+      const { stateHash } = await snapshot({}) as { stateHash: string };
+      const delta = { format: "delta", baseStateHash: stateHash };
+      expect(await snapshot({ sinceStateHash: stateHash })).toMatchObject(delta);
+      expect(await snapshot({ sinceStateHash: "unknown" })).toMatchObject({ deltaFallback: "hash_mismatch" });
+      expect(await snapshot({ sinceStateHash: stateHash, maxNodes: 5 })).toMatchObject({ deltaFallback: "cache_miss" });
+      expect(await snapshot({ sinceStateHash: stateHash, format: "full" })).toMatchObject({
+        elements: expect.arrayContaining([expect.objectContaining({ ref: "e1" })]),
+      });
+      state.uiXml = SAMPLE_UI_XML_AFTER;
+      expect(await act({})).toMatchObject({
+        snapshot: { ...delta, stateHash: expect.not.stringMatching(stateHash), removed: expect.arrayContaining(["e2"]) },
+      });
+      state.uiXml = SAMPLE_UI_XML;
+      expect(await act({ expectedStateHash: stateHash })).toMatchObject({ snapshot: delta });
+    } finally {
+      await close();
     }
   });
 });
