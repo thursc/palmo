@@ -1881,6 +1881,28 @@ export function areUiWindowContextsEquivalent(
   );
 }
 
+function visibleWindowDetailKey(win: UiVisibleWindowContext): string {
+  return `${win.identity}\0${win.packageName ?? ""}\0${win.explicitPackageName ?? ""}\0${win.isSystemBar ? "1" : "0"}`;
+}
+
+export function isGuardedCrossPackageTransitionAllowed(
+  base: UiWindowContext,
+  current: UiWindowContext,
+  expectedPackage?: string,
+): boolean {
+  const newPkg = current.resumedPackages[0];
+  if (!newPkg || base.resumedPackages[0] === newPkg ||
+      (expectedPackage !== undefined && newPkg !== expectedPackage) ||
+      !stringArraysEqual(base.displayRotations, current.displayRotations) ||
+      !isSamePackageUiTransitionAllowed(base, base) ||
+      !isSamePackageUiTransitionAllowed(current, current)) {
+    return false;
+  }
+  const baseVisibleSet = new Set(base.visibleWindowDetails.map(visibleWindowDetailKey));
+  return current.visibleWindowDetails.every(win =>
+    win.isSystemBar || win.explicitPackageName === newPkg || baseVisibleSet.has(visibleWindowDetailKey(win)));
+}
+
 export function isSamePackageUiTransitionAllowed(
   base: UiWindowContext,
   current: UiWindowContext,
@@ -1945,15 +1967,9 @@ export function isSamePackageUiTransitionAllowed(
     }
   }
 
-  const baseVisibleSet = new Set(
-    base.visibleWindowDetails.map(
-      (win) =>
-        `${win.identity}\0${win.packageName ?? ""}\0${win.explicitPackageName ?? ""}\0${win.isSystemBar ? "1" : "0"}`,
-    ),
-  );
+  const baseVisibleSet = new Set(base.visibleWindowDetails.map(visibleWindowDetailKey));
   for (const win of current.visibleWindowDetails) {
-    const key = `${win.identity}\0${win.packageName ?? ""}\0${win.explicitPackageName ?? ""}\0${win.isSystemBar ? "1" : "0"}`;
-    if (baseVisibleSet.has(key)) {
+    if (baseVisibleSet.has(visibleWindowDetailKey(win))) {
       continue;
     }
     if (win.explicitPackageName === allowedPkg || win.isSystemBar) {

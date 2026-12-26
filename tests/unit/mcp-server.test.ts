@@ -613,7 +613,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       expect(act?.description).toMatch(/avoid fixed wait/i);
       expect(act?.description).toContain("auto-settle");
       expect(act?.inputSchema.properties).toMatchObject({
-        actions: { description: expect.stringMatching(/tap, type, swipe, key, wait, .*scrollToText.*tapAndWaitChange/) },
+        actions: { description: expect.stringMatching(/tap, type \(opt submit\), swipe, key \(HOME\/BACK\/ENTER\), wait, .*scrollToText.*tapAndWaitChange/) },
         settleTimeoutMs: { description: expect.stringMatching(/auto-settle.*0 to skip/) },
       });
       expect(inspect?.description).toContain("thenSnapshot=true");
@@ -1220,6 +1220,14 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       expect(actPayload.snapshot?.format).toBe("compact");
       expect(actPayload.snapshot?.stateHash).toBe(snapPayload.stateHash);
       expect(actPayload.snapshot?.elements[0]).toMatch(/^e1\s+Button\b/);
+
+      const submitted = await client.callTool({
+        name: "ui_act", arguments: { actions: [{ type: "type", text: "secret", submit: true }] },
+      });
+      expect(submitted.isError).not.toBe(true);
+      expect(getSingleTextJson(submitted)).toMatchObject({
+        steps: [{ command: "'input' 'text' <redacted>+'input' 'keyevent' 'ENTER'" }],
+      });
 
       // 3b. ui_act with explicit expectedStateHash bypasses cache and revalidates tree (2 dumps: pre + thenSnapshot)
       const dumpsBeforeHashAct = state.shellCommands.filter((cmd) =>

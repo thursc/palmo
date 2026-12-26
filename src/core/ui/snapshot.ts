@@ -10,6 +10,7 @@ import {
   areUiWindowContextsEquivalent,
   assertUiAllowed,
   isForceStrictEnforced,
+  isGuardedCrossPackageTransitionAllowed,
   isSamePackageUiTransitionAllowed,
   type GuardMode,
   type SensitiveAppsPolicy,
@@ -521,20 +522,27 @@ export function assessUiReadiness({ elements }: Pick<UiSnapshot, "elements">): {
   ready: boolean;
   reason: "ok" | "empty" | "splash_like" | "loading_indicator" | "loading_text";
 } {
-  const actionable = elements.some(el =>
-    el.enabled !== false && (el.clickable || el.longClickable || el.editable || el.checkable));
-  if (actionable) return { ready: true, reason: "ok" };
-  if (loadingTrees.has(elements) || elements.some(el =>
-    el.enabled !== false && isUiLoadingIndicator(el.class, el.resourceId, el.text))) {
+  if (elements.length === 0) {
+    return { ready: false, reason: loadingTrees.has(elements) ? "loading_indicator" : "empty" };
+  }
+  const hasLabelContent = (el: UiElement) => el.text.trim().length > 0 || el.contentDesc.trim().length > 0 ||
+    Boolean(el.errorText?.trim()) || Boolean(el.paneTitle?.trim());
+  const loading = (value: string) => LOADING_TEXT.test(value.trim().replace(/\s+/g, " "));
+  const loadingText = (el: UiElement) => loading(el.text) || loading(el.contentDesc);
+  const hasContent = (el: UiElement) => hasLabelContent(el) && !loadingText(el) &&
+    !isUiLoadingIndicator(el.class, el.resourceId, el.text);
+  if (elements.some(el => el.enabled !== false && (el.editable ||
+      ((el.clickable || el.longClickable || el.checkable) && hasContent(el))))) {
+    return { ready: true, reason: "ok" };
+  }
+  const hasLoadingIndicator = loadingTrees.has(elements) || elements.some(el =>
+    el.enabled !== false && isUiLoadingIndicator(el.class, el.resourceId, el.text));
+  if (hasLoadingIndicator && !elements.some(hasContent)) {
     return { ready: false, reason: "loading_indicator" };
   }
-  if (elements.length === 0) return { ready: false, reason: "empty" };
-  const loading = (value: string) => LOADING_TEXT.test(value.trim().replace(/\s+/g, " "));
-  if (elements.some(el => loading(el.text) || loading(el.contentDesc))) {
-    return { ready: false, reason: "loading_text" };
-  }
+  if (elements.some(loadingText)) return { ready: false, reason: "loading_text" };
   const dialog = elements.some(el => /^(?:alertTitle|message|dialog_title|dialog_message)$/i.test(shortenResourceId(el.resourceId)));
-  if (elements.length <= 2 && !dialog && !elements.some(el => el.scrollable)) {
+  if (elements.length <= 2 && !dialog && !elements.some(el => el.enabled !== false && el.scrollable)) {
     return { ready: false, reason: "splash_like" };
   }
   return { ready: true, reason: "ok" };
@@ -1712,15 +1720,8 @@ export async function captureSettledUiSnapshotInQueue(
           contextChangedDuringCapture && preFlight.windowContext && daemonPostFlightContext &&
           (isSamePackageUiTransitionAllowed(preFlight.windowContext, daemonPostFlightContext) ||
             (accessOptions.mode === "strict" && normalizedExpectedPackage !== undefined &&
-              daemonPostFlightContext.resumedPackages.length === 1 &&
-              daemonPostFlightContext.resumedPackages[0] === normalizedExpectedPackage &&
-              !preFlight.windowContext.hasConflictingRotations &&
-              preFlight.windowContext.displayRotations.length === daemonPostFlightContext.displayRotations.length &&
-              preFlight.windowContext.displayRotations.every((rotation, i) =>
-                rotation === daemonPostFlightContext.displayRotations[i]) &&
-              isSamePackageUiTransitionAllowed(daemonPostFlightContext, daemonPostFlightContext) &&
-              daemonPostFlightContext.visibleWindowDetails.every(win =>
-                win.isSystemBar || win.explicitPackageName === normalizedExpectedPackage)))
+              isGuardedCrossPackageTransitionAllowed(
+                preFlight.windowContext, daemonPostFlightContext, normalizedExpectedPackage)))
         ) {
           // The post-flight guard is also the pre-flight for this immediate confirmation.
           const before = daemonPostFlightContext;

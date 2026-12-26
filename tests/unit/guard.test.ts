@@ -16,6 +16,7 @@ import {
   checkUiAccess,
   isForceStrictEnabled,
   isProtectedPackage,
+  isGuardedCrossPackageTransitionAllowed,
   isSamePackageUiTransitionAllowed,
   isSensitivePackage,
   loadOemProtectedPolicy,
@@ -1515,6 +1516,25 @@ describe("UiWindowContext and IME detection", () => {
     "  mCurrentFocus=Window{222 u0 com.example.notes/.MainActivity}",
     "  mFocusedApp=ActivityRecord{abc u0 com.example.notes/.MainActivity t10}",
   ].join("\n");
+
+  it("allows only unchanged foreign windows across guarded package transitions", () => {
+    const raw = baseWindowsRaw.replace("NavigationBar0", "GestureStubRight").replace("ty=NAVIGATION_BAR", "ty=APPLICATION_OVERLAY");
+    const base = buildUiWindowContext(baseActivities, parseWindowsDump(raw));
+    const next = buildUiWindowContext(parseActivitiesDump([
+      "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+      "  mResumedActivity: ActivityRecord{def u0 com.example.other/.MainActivity t11}",
+    ].join("\n")), parseWindowsDump(raw.replaceAll("com.example.notes", "com.example.other")));
+    const allowed = isGuardedCrossPackageTransitionAllowed;
+    expect(allowed(base, next, "com.example.other")).toBe(true);
+    expect(allowed(base, next, "com.example.wrong")).toBe(false);
+    expect(allowed(base, base)).toBe(false);
+    expect(allowed({ ...base, hasUnresolvedCurrentFocus: true }, next)).toBe(false);
+    expect(allowed(base, { ...next, displayRotations: ["0:1"] })).toBe(false);
+    expect(allowed({ ...base, visibleWindowDetails: [] }, next)).toBe(false);
+    const replaced = next.visibleWindowDetails.map(win => win.packageName === "com.android.systemui"
+      ? { ...win, explicitPackageName: "com.example.overlay" } : win);
+    expect(allowed(base, { ...next, visibleWindowDetails: replaced })).toBe(false);
+  });
 
   it("keeps global rotation stable across Android 17 accessibility handle lists", () => {
     const context = (line: string, rotation = 0) => buildUiWindowContext(baseActivities,

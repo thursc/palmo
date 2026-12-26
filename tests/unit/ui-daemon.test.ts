@@ -33,6 +33,13 @@ import { parseDaemonNode } from "../../src/core/ui/daemon/tree-mapper.js";
 describe("Android helper source contracts", () => {
   const java = readFileSync(new URL("../../android-helper/src/dev/palmo/UiDaemon.java", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 
+  it("waits for textless wrappers and skeletons with one isolated control", () => {
+    const condition = java.match(/empty = smart && [^;]+;/)?.[0].replace(/\s+/g, " ");
+    expect(condition).toBe("empty = smart && (state.totalNodes == 0 " +
+      "|| (state.interactiveNodes < req.minInteractiveNodes && (state.textNodes == 0 || state.totalNodes <= 2)) " +
+      "|| (state.textNodes == 0 && state.interactiveNodes <= 1));");
+  });
+
   it("resolves hybrid prefetch only on API 33+ with legacy child lookup", () => {
     expect(java).toContain("Build.VERSION.SDK_INT >= 33 ? findPrefetchChild() : null");
     expect(java).toContain('getMethod("getChild", int.class, int.class)');

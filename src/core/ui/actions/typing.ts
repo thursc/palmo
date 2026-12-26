@@ -226,6 +226,39 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
     assertInputCommandSucceeded(delRes, stepIndex, "typeInto", state.executedSteps.length, true);
   };
 
+  const submitText = async (
+    i: number,
+    action: Extract<UiAction, { type: "type" | "typeInto" }>,
+  ): Promise<string> => {
+    if (action.type === "type" || action.ref === undefined) state.armNavigation(i + 1, expectedStateHash);
+    state.guardFresh = false;
+    await ensureGuardFresh(i, action.type, action.ref, true);
+    const forceAdbEnter =
+      requestedDriver === "auto" && state.useScrcpy && resolveAndroidKeyCode("ENTER") === null;
+    state.usedAdbForKey ||= forceAdbEnter;
+    if (!forceAdbEnter) {
+      const enterResult = await acquireScrcpySession(i, action.type, { allowSamePackageTransition: true });
+      if (enterResult.reconnected) await ensureGuardFresh(i, action.type, action.ref, true);
+      if (enterResult.session !== null) {
+        await runOnScrcpySession(enterResult.session, i, action.type, session => session.key("ENTER"), true);
+        return "+scrcpy:key(ENTER)";
+      }
+    }
+    const enterCmd = buildShellCommand(["input", "keyevent", "ENTER"]);
+    let enterRes: ShellExecResult;
+    try {
+      enterRes = await transport.shell(device.serial, enterCmd, shellOpts);
+    } catch (error) {
+      throw new PalmoError({
+        code: error instanceof PalmoError ? error.code : "ADB_COMMAND_FAILED",
+        message: `UI action step ${i + 1} (${action.type}) failed after ${state.executedSteps.length} executed step(s) (input text redacted).`,
+        retryable: error instanceof PalmoError ? error.retryable : true,
+      });
+    }
+    assertInputCommandSucceeded(enterRes, i, action.type, state.executedSteps.length, true);
+    return "+" + enterCmd;
+  };
+
   const typeInto = async (i: number, action: Extract<UiAction, { type: "typeInto" }>): Promise<void> => {
     let target: UiElement;
     let preTapElements: readonly UiElement[] = [];
@@ -366,32 +399,7 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
       stepCommand = "'input' 'text' <redacted>";
     }
 
-    if (action.submit === true) {
-      if (action.ref === undefined) state.armNavigation(i + 1, expectedStateHash);
-      state.guardFresh = false;
-      await ensureGuardFresh(i, "typeInto", action.ref, true);
-      const forceAdbEnter =
-        requestedDriver === "auto" && state.useScrcpy && resolveAndroidKeyCode("ENTER") === null;
-      state.usedAdbForKey ||= forceAdbEnter;
-      const enterSession = forceAdbEnter
-        ? null
-        : (
-            await acquireScrcpySession(i, "typeInto", {
-              allowSamePackageTransition: true,
-            })
-          ).session;
-      if (enterSession !== null) {
-        await runOnScrcpySession(enterSession, i, "typeInto", (session) =>
-          session.key("ENTER"),
-        );
-        stepCommand = `${stepCommand}+scrcpy:key(ENTER)`;
-      } else {
-        const enterCmd = buildShellCommand(["input", "keyevent", "ENTER"]);
-        const enterRes = await transport.shell(device.serial, enterCmd, shellOpts);
-        assertInputCommandSucceeded(enterRes, i, "typeInto", state.executedSteps.length, true);
-        stepCommand = `${stepCommand}+'input' 'keyevent' 'ENTER'`;
-      }
-    }
+    if (action.submit === true) stepCommand += await submitText(i, action);
 
     state.mutated();
     state.executedSteps.push({
@@ -472,6 +480,10 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
     }
 
     state.mutated();
+    if (action.submit === true) {
+      stepCommand += await submitText(i, action);
+      state.mutated();
+    }
 
     const step: {
       index: number;

@@ -15,6 +15,7 @@ import {
   findUiTextMatches,
   runUiActions,
 } from "../../src/core/ui/actions.js";
+import { shouldAutoSettle } from "../../src/core/ui/actions/types.js";
 import { UiDaemonManager } from "../../src/core/ui/ui-daemon.js";
 import {
   ScrcpySessionManager,
@@ -4314,6 +4315,96 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
       actions: [action, { type: "waitSettle" }], sleep: noSleep,
     })).rejects.toMatchObject({ code: "STALE_UI_STATE", retryable: true });
     expect(inputs).toHaveLength(1);
+  });
+
+  it("auto-settles type only with submit", () => {
+    expect(shouldAutoSettle({ type: "type", text: "x", submit: true })).toBe(true);
+    expect(shouldAutoSettle({ type: "type", text: "x" })).toBe(false);
+    expect(UiActionSchema.safeParse({ type: "type", text: "x", submit: "true" }).success).toBe(false);
+  });
+
+  it("submits via ADB and permits semantic navigation with an unchanged GestureStub", async () => {
+    const stub = "\n  Window #5 Window{777 u0 GestureStubRight}:\n    package=com.android.systemui\n    mAttrs={(0,0)(fillxfill) ty=APPLICATION_OVERLAY fl=0x800108}\n    isVisible=true\n";
+    const { transport, inputs } = makeDevice({ ...SEARCH, windows: SEARCH.windows + stub }, {
+      onInput: cmd => cmd.includes("ENTER") ? { ...OTHER_APP, windows: OTHER_APP.windows + stub } : undefined,
+    });
+    const result = await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "type", text: "secret", submit: true }, { type: "waitForText", text: "Buscar itens" }],
+      driver: "adb", sleep: noSleep,
+    });
+    expect(inputs).toEqual(["'input' 'text' 'secret'", "'input' 'keyevent' 'ENTER'"]);
+    expect(result.executedCount).toBe(2);
+    expect(result.steps[0]?.command).toBe("'input' 'text' <redacted>+'input' 'keyevent' 'ENTER'");
+    expect(JSON.stringify(result)).not.toContain("secret");
+  });
+
+  it("rechecks the guard before ENTER and redacts thrown ADB errors", async () => {
+    for (const drift of [true, false]) {
+      const { transport, inputs } = makeDevice(SEARCH, { onInput: cmd => {
+        if (cmd.includes("ENTER")) throw new Error("secret");
+        return drift ? OTHER_APP : undefined;
+      } });
+      await expect(runUiActions(transport, "PIX-001", {
+        actions: [{ type: "type", text: "secret", submit: true }], driver: "adb", sleep: noSleep,
+      })).rejects.toMatchObject({
+        code: drift ? "STALE_UI_STATE" : "ADB_COMMAND_FAILED", message: expect.not.stringContaining("secret"),
+      });
+      expect(inputs).toHaveLength(drift ? 1 : 2);
+    }
+  });
+
+  it("does not recheck the initial hash when scrcpy reconnects between type and ENTER", async () => {
+    const { transport, state } = makeDevice(SEARCH);
+    const events: string[] = [];
+    let connections = 0;
+    const scrcpyManager = new ScrcpySessionManager({
+      dataDir: createTempDataDir(), env: {},
+      sessionFactory: async () => {
+        const id = ++connections;
+        let open = true;
+        return {
+          serial: "PIX-001", get isOpen() { return open; },
+          tap: noSleep, swipe: noSleep, close: noSleep,
+          type: async (text) => {
+            events.push(`${id}:type`);
+            state.screen = { ...SEARCH, xml: SEARCH_XML.replace("Buscar itens", text) };
+            open = false;
+          },
+          key: async (key) => { events.push(`${id}:${key}`); },
+        };
+      },
+    });
+    onTestFinished(() => scrcpyManager.closeAll());
+    const result = await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "type", text: "query", submit: true }],
+      expectedStateHash: parseUiHierarchyXml(SEARCH_XML).stateHash,
+      driver: "scrcpy", scrcpyManager, sleep: noSleep,
+    });
+    expect(result.executedCount).toBe(1);
+    expect(events).toEqual(["1:type", "2:ENTER"]);
+  });
+
+  it("submits type via scrcpy with redacted commands and errors", async () => {
+    const { transport, inputs } = makeDevice(SEARCH);
+    const key = vi.fn(async (_key: string) => undefined);
+    const type = vi.fn(async (_text: string) => undefined);
+    const scrcpyManager = new ScrcpySessionManager({
+      dataDir: createTempDataDir(), env: {},
+      sessionFactory: async () => ({
+        serial: "PIX-001", isOpen: true, tap: noSleep, swipe: noSleep, type, key, close: noSleep,
+      }),
+    });
+    onTestFinished(() => scrcpyManager.closeAll());
+    const submit = () => runUiActions(transport, "PIX-001", {
+      actions: [{ type: "type", text: "secret", submit: true }], driver: "scrcpy", scrcpyManager, sleep: noSleep,
+    });
+    const result = await submit();
+    expect(type).toHaveBeenCalledWith("secret");
+    expect(key).toHaveBeenCalledWith("ENTER");
+    expect(result.steps[0]?.command).toBe("scrcpy:type(<redacted>)+scrcpy:key(ENTER)");
+    key.mockRejectedValueOnce(new Error("secret"));
+    await expect(submit()).rejects.toThrow(/input text redacted/);
+    expect(inputs).toEqual([]);
   });
 
   it("allows a guarded package transition on semantic submit", async () => {

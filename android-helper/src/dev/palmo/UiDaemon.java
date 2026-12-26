@@ -932,8 +932,9 @@ public final class UiDaemon {
             }
             packageMatched = expectedPackage == null || expectedPackage.equals(state.rootPackage);
             loading = smart && state.loadingIndicators > 0;
-            empty = smart && (state.totalNodes == 0 ||
-                    (state.totalNodes <= 2 && state.interactiveNodes < req.minInteractiveNodes));
+            empty = smart && (state.totalNodes == 0
+                    || (state.interactiveNodes < req.minInteractiveNodes && (state.textNodes == 0 || state.totalNodes <= 2))
+                    || (state.textNodes == 0 && state.interactiveNodes <= 1));
             timedOut = timeoutMs > 0 && remaining <= 0;
             if (!smart || remaining <= 0) break;
             synchronized (this.eventLock) {

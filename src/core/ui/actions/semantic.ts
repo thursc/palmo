@@ -1,4 +1,4 @@
-import { isSamePackageUiTransitionAllowed } from "../../guard/guard.js";
+import { isGuardedCrossPackageTransitionAllowed } from "../../guard/guard.js";
 import { PalmoError } from "../../types.js";
 import {
   captureSettledUiSnapshotInQueue,
@@ -35,13 +35,7 @@ export function createSemantic(ctx: BatchContext, guards: Guards) {
     if (
       state.navigationStep === stepIndex && expectedStateHash === undefined &&
       accessOptions.mode === "strict" && state.baseWindowContext && current &&
-      state.baseWindowContext.resumedPackages[0] !== current.resumedPackages[0] &&
-      isSamePackageUiTransitionAllowed(state.baseWindowContext, state.baseWindowContext) &&
-      isSamePackageUiTransitionAllowed(current, current) &&
-      current.displayRotations.length === state.baseWindowContext.displayRotations.length &&
-      current.displayRotations.every((rotation, i) => rotation === state.baseWindowContext?.displayRotations[i]) &&
-      current.visibleWindowDetails.every(win =>
-        win.isSystemBar || win.explicitPackageName === current.resumedPackages[0])
+      isGuardedCrossPackageTransitionAllowed(state.baseWindowContext, current)
     ) {
       state.refsInvalidated = true;
       state.navigationStep = -1;

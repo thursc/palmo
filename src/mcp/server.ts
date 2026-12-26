@@ -382,7 +382,7 @@ const UiActInputSchema = z
       "Compact thenSnapshot diff vs expectedStateHash or last cached tree.",
     ),
     actions: UiActionBatchSchema.describe(
-      "1-50 steps: tap, type, swipe, key, wait, tapText, typeInto, scrollToText, tapAndWaitChange, waitForText, waitSettle.",
+      "1-50 steps: tap, type (opt submit), swipe, key (HOME/BACK/ENTER), wait, tapText, typeInto, scrollToText, tapAndWaitChange, waitForText, waitSettle.",
     ),
     expectedStateHash: OptionalNonEmptyStringSchema.describe(
       "Abort on STALE_UI_STATE for sensitive actions.",

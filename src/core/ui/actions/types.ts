@@ -143,6 +143,7 @@ const TapTextActionSchema = z
 const TypeActionSchema = z
   .object({
     type: z.literal("type"),
+    submit: z.boolean().optional(),
     text: z
       .string()
       .min(1, 'Action "type" requires non-empty text.')
@@ -354,6 +355,6 @@ export type SemanticActionType = "tapText" | "typeInto" | "waitForText" | "waitS
 export function shouldAutoSettle(action: UiAction): boolean {
   return action.type === "tap" || action.type === "tapText" ||
     action.type === "scrollToText" || action.type === "tapAndWaitChange" ||
-    (action.type === "typeInto" && action.submit === true) ||
+    ((action.type === "typeInto" || action.type === "type") && action.submit === true) ||
     (action.type === "key" && NAVIGATION_KEY.test(action.key));
 }

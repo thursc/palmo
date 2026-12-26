@@ -1680,8 +1680,22 @@ describe("smart settle", () => {
     expect(assess()).toEqual({ ready: false, reason: "empty" });
     expect(assess(makeElement(), makeElement()).reason).toBe("splash_like");
     for (const key of ["clickable", "longClickable", "editable", "scrollable", "checkable"]) {
-      expect(assess(makeElement({ [key]: true }))).toEqual({ ready: true, reason: "ok" });
+      const control = makeElement({ [key]: true });
+      const usable = key === "editable" || key === "scrollable";
+      expect(assess(control)).toEqual({ ready: usable, reason: usable ? "ok" : "splash_like" });
+      expect(assess(control, makeElement()).reason).toBe(usable ? "ok" : "splash_like");
+      expect(assess(control, makeElement({ class: "ProgressBar" })).reason)
+        .toBe(key === "editable" ? "ok" : "loading_indicator");
+      for (const label of ["text", "contentDesc", "paneTitle", "errorText"]) {
+        expect(assess(makeElement({ [key]: true, [label]: "Go" }))).toEqual({ ready: true, reason: "ok" });
+      }
     }
+  });
+
+  it("distinguishes loading labels from passive content alongside an indicator", () => {
+    const bar = makeElement({ class: "ProgressBar" });
+    expect(assess(bar, makeElement({ text: "Loading..." })).reason).toBe("loading_indicator");
+    expect(assess(bar, makeElement(), makeElement({ text: "Inbox" })).reason).toBe("ok");
   });
 
   it("keeps XML indicators out of refs and hash while retaining readiness", () => {
@@ -1692,7 +1706,8 @@ describe("smart settle", () => {
     const plain = parseUiHierarchyXml('<hierarchy rotation="0"><node class="Button" clickable="true" bounds="[0,0][100,50]" /></hierarchy>');
     expect(snapshot.elements).toEqual(plain.elements);
     expect(snapshot.stateHash).toBe(plain.stateHash);
-    expect(assessUiReadiness(snapshot).ready).toBe(true);
+    expect(assessUiReadiness(snapshot)).toEqual({ ready: false, reason: "loading_indicator" });
+    expect(assessUiReadiness(plain).reason).toBe("splash_like");
     const passive = parseUiHierarchyXml('<hierarchy rotation="0"><node class="ProgressBar" bounds="[0,0][100,50]" /></hierarchy>');
     expect(passive.elements).toEqual([]);
     expect(assessUiReadiness(passive).reason).toBe("loading_indicator");
@@ -1701,7 +1716,11 @@ describe("smart settle", () => {
   it("does not let scroll containers or disabled controls mask progress", () => {
     const scroll = makeElement({ class: "ScrollView", scrollable: true });
     const bar = makeElement({ class: "ProgressBar" });
+    expect(assess(scroll)).toEqual({ ready: true, reason: "ok" });
+    expect(assess(scroll, makeElement({ text: "Carregando..." }))).toEqual({ ready: false, reason: "loading_text" });
     expect(assess(scroll, bar, makeElement({ clickable: true, enabled: false })).reason).toBe("loading_indicator");
+    expect(assess({ ...scroll, enabled: false }, bar, makeElement({ clickable: true, enabled: false })).reason)
+      .toBe("loading_indicator");
     expect(assess(scroll, bar, makeElement({ editable: true })).ready).toBe(true);
   });
 
@@ -1848,17 +1867,18 @@ describe("smart settle", () => {
 });
 
 describe("daemon wait_settle confirmation", () => {
-  it.each(["launch", "wrong package", "overlay", "rotation"])("guards expectedPackage during %s", async scenario => {
+  it.each(["launch", "GestureStub", "wrong package", "overlay", "rotation"])("guards expectedPackage during %s", async scenario => {
     let launched = false;
     const { transport } = makeUiMockTransport({
       shellHandler(cmd) {
         const activity = cmd.includes("activities");
         let stdout = activity ? SAFE_ACTIVITIES_DUMP : SAFE_WINDOWS_DUMP;
+        if (scenario === "GestureStub") stdout = stdout.replace("StatusBar", "GestureStubRight");
         if (!launched) stdout = stdout.replaceAll("com.example.notes", "com.example.launcher");
         else if (scenario === "wrong package") stdout = stdout.replaceAll("com.example.notes", "com.other.app");
         else if (scenario === "overlay") stdout = stdout.replace("StatusBar", "Overlay")
           .replace("com.android.systemui", "com.example.overlay");
-        else stdout = stdout.replace("fillx84) fl=", "fillx84) ty=STATUS_BAR fl=");
+        else if (scenario !== "GestureStub") stdout = stdout.replace("fillx84) fl=", "fillx84) ty=STATUS_BAR fl=");
         if (!activity && scenario === "rotation") stdout += launched ? "  mRotation=1\n" : "  mRotation=0\n";
         return { stdout, stderr: "", exitCode: 0, truncated: false };
       },
@@ -1885,7 +1905,7 @@ describe("daemon wait_settle confirmation", () => {
       uiDaemonManager: manager as unknown as import("../../src/core/ui/ui-daemon.js").UiDaemonManager,
     };
     const snapshot = await captureSettledUiSnapshot(transport, "PIX-001", options);
-    if (scenario === "launch") {
+    if (scenario === "launch" || scenario === "GestureStub") {
       expect(snapshot.elements[0]?.text).toBe("Ready");
       expect(captureTree).toHaveBeenCalledTimes(3);
       expect(sleep).toHaveBeenCalledTimes(2);
