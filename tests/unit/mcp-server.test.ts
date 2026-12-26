@@ -1,3 +1,4 @@
+import { PalmoError } from "../../src/core/types.js";
 import { withGuardDumps } from "../helpers/guard-mock.js";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,6 +22,7 @@ import { UiSnapshotCache } from "../../src/core/ui/snapshot.js";
 import * as snapshots from "../../src/core/ui/snapshot.js";
 import { runStdioMcpServer } from "../../src/mcp/index.js";
 import {
+  toPalmoErrorEnvelope,
   createPalmoMcpServer,
   type PalmoMcpServerDeps,
 } from "../../src/mcp/server.js";
@@ -597,7 +599,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       const listed = await client.listTools();
       const names = listed.tools.map((tool) => tool.name);
 
-      expect(Buffer.byteLength(JSON.stringify(listed.tools))).toBeLessThan(15_000);
+      expect(Buffer.byteLength(JSON.stringify(listed), "utf8")).toBeLessThan(15_000);
       expect(listed.tools).toHaveLength(10);
       expect(names).toEqual([...EXPECTED_SPEC_TOOL_NAMES]);
       expect(listed.tools.find(tool => tool.name === "undo")?.description).toContain("batteryWhitelist (Doze)");
@@ -1444,6 +1446,11 @@ describe("Palmo MCP server (stdio tools contract)", () => {
         { name: "ui_act", arguments: { actions: [{ type: "key", key: "HOME" }], delta: true, thenSnapshot: true, format: "full" } },
         { name: "ui_snapshot", arguments: { mode: "screenshot", sinceStateHash: "hash" } },
         { name: "ui_snapshot", arguments: { sinceStateHash: "   " } },
+        { name: "ui_snapshot", arguments: { sinceStateHash: "abc" } },
+        { name: "ui_snapshot", arguments: { delta: true } },
+        { name: "ui_snapshot", arguments: { delta: true, sinceStateHash: "abc", format: "full" } },
+        { name: "ui_snapshot", arguments: { maxNodes: 4097 } },
+        { name: "ui_act", arguments: { actions: [{ type: "wait", ms: 0 }], thenSnapshot: true, sinceStateHash: "abc" } },
         ...[{ guardMode: "strict" }, { format: "compact" }, { settleTimeoutMs: 0 }].map(options => ({
           name: "app_manage", arguments: { action: "launch", packageName: "com.example.user", ...options },
         })),
@@ -2779,9 +2786,9 @@ describe("Phase 4 launch and snapshot deltas", () => {
       });
       const { stateHash } = await snapshot({}) as { stateHash: string };
       const delta = { format: "delta", baseStateHash: stateHash };
-      expect(await snapshot({ sinceStateHash: stateHash })).toMatchObject(delta);
-      expect(await snapshot({ sinceStateHash: "unknown" })).toMatchObject({ deltaFallback: "hash_mismatch" });
-      expect(await snapshot({ sinceStateHash: stateHash, maxNodes: 5 })).toMatchObject({ deltaFallback: "cache_miss" });
+      expect(await snapshot({ delta: true, sinceStateHash: stateHash })).toMatchObject(delta);
+      expect(await snapshot({ delta: true, sinceStateHash: "unknown" })).toMatchObject({ deltaFallback: "hash_mismatch" });
+      expect(await snapshot({ delta: true, sinceStateHash: stateHash, maxNodes: 5 })).toMatchObject({ deltaFallback: "cache_miss" });
       expect(await snapshot({ format: "full" })).toMatchObject({
         elements: expect.arrayContaining([expect.objectContaining({ ref: "e1" })]),
       });
@@ -2794,5 +2801,17 @@ describe("Phase 4 launch and snapshot deltas", () => {
     } finally {
       await close();
     }
+  });
+});
+
+it("sanitizes serialized PalmoError messages and nested details", () => {
+  const error = new PalmoError({ code: "STALE_UI_STATE", message: "original", retryable: true });
+  const serialized = { ...error.toJSON(), message: "safe\nsecret", details: {
+    reason: "target_shifted\nsecret", nested: [{ hint: "retry\nsecret" }, 1],
+  } };
+  vi.spyOn(error, "toJSON").mockReturnValue(serialized);
+  expect(toPalmoErrorEnvelope(error)).toEqual({
+    code: error.code, retryable: true, message: "safe",
+    details: { reason: "target_shifted", nested: [{ hint: "retry" }, 1] },
   });
 });

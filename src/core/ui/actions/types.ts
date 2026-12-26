@@ -1,22 +1,16 @@
 import { z } from "zod";
 import { type ScrcpySessionManager, type UiDriver } from "../scrcpy.js";
 import { type UiGuardOptions, type UiSnapshot, type UiSnapshotCache } from "../snapshot.js";
-import {
-  MAX_UI_SETTLE_QUIET_MS,
-  MAX_UI_SETTLE_TIMEOUT_MS,
-  MIN_UI_SETTLE_QUIET_MS,
-  type UiDaemonManager,
-  type UiDaemonMode,
-} from "../ui-daemon.js";
+import type { UiDaemonManager, UiDaemonMode } from "../ui-daemon.js";
+import { boundedInt, limits } from "../action-contract.js";
 
 const UI_REF_RE = /^e[1-9]\d*$/;
 const ANDROID_KEY_NAME_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
 const ANDROID_KEY_DIGITS_RE = /^\d+$/;
-const MAX_BATCH_ACTIONS = 50;
+const MAX_BATCH_ACTIONS = limits.maxBatchActions;
 const MAX_COORD = 100_000;
-export const MAX_WAIT_MS = 10_000;
-const MIN_WAIT_FOR_TEXT_MS = 200;
-export const DEFAULT_WAIT_FOR_TEXT_MS = 3_000;
+export const MAX_WAIT_MS = limits.waitMs.max;
+export const DEFAULT_WAIT_FOR_TEXT_MS = limits.timeoutMs.default;
 const MAX_TEXT_MATCH_LENGTH = 200;
 const MAX_TEXT_MATCH_INDEX = 100;
 const MAX_SWIPE_DURATION_MS = 10_000;
@@ -226,15 +220,15 @@ const WaitForTextActionSchema = z
       .max(MAX_TEXT_MATCH_LENGTH, `Action "waitForText" text must be at most ${MAX_TEXT_MATCH_LENGTH} characters.`)
       .refine((value) => value.trim().length > 0, 'Action "waitForText" text cannot be blank whitespace.'),
     exact: z.boolean().optional(),
-    timeoutMs: z.number().int().min(MIN_WAIT_FOR_TEXT_MS).max(MAX_WAIT_MS).optional(),
+    timeoutMs: boundedInt(limits.timeoutMs).optional(),
   })
   .strict();
 
 const WaitSettleActionSchema = z
   .object({
     type: z.literal("waitSettle"),
-    quietMs: z.number().int().min(MIN_UI_SETTLE_QUIET_MS).max(MAX_UI_SETTLE_QUIET_MS).optional(),
-    timeoutMs: z.number().int().min(0).max(MAX_UI_SETTLE_TIMEOUT_MS).optional(),
+    quietMs: boundedInt(limits.quietMs).optional(),
+    timeoutMs: boundedInt(limits.settleTimeoutMs).optional(),
   })
   .strict();
 
@@ -259,7 +253,7 @@ const KeyActionSchema = z
 const WaitActionSchema = z
   .object({
     type: z.literal("wait"),
-    ms: z.number().int().min(0).max(MAX_WAIT_MS),
+    ms: boundedInt(limits.waitMs),
   })
   .strict();
 
@@ -281,7 +275,7 @@ const TapAndWaitChangeActionSchema = z.strictObject({
   text: MatchTextSchema.optional(),
   exact: z.boolean().optional(),
   index: z.number().int().min(0).max(MAX_TEXT_MATCH_INDEX).optional(),
-  timeoutMs: z.number().int().min(MIN_WAIT_FOR_TEXT_MS).max(MAX_WAIT_MS).default(DEFAULT_WAIT_FOR_TEXT_MS),
+  timeoutMs: boundedInt(limits.timeoutMs).default(DEFAULT_WAIT_FOR_TEXT_MS),
   waitForText: MatchTextSchema.optional(),
 }).superRefine(({ ref, text }, ctx) => {
   if ((ref === undefined) === (text === undefined)) {

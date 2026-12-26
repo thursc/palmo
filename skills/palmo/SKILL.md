@@ -21,7 +21,7 @@ Use **Palmo** whenever you need to diagnose, manage apps, optimize, or operate A
    - **Batch the next turn.** If the tree shows an editable “Search” field, call `ui_act({ actions: [{ type: "typeInto", textMatch: "Search", text: "bakery", submit: true }], thenSnapshot: true })`. Use the actual labels. Use `scrollToText` to find off-screen text and `tapAndWaitChange` to check that tapping changed the screen.
    - **Avoid fixed `wait` steps.** Smart auto-settle filters splash/loading screens within a budget of 5 s on launch and 2.5 s after navigation, taps or submit with `thenSnapshot: true`. Set `settleTimeoutMs: 0` only to opt out. Use `waitSettle` between transitions. After `tapText` or submitted `typeInto`, a package change requires a fresh strict guard check and invalidates old refs.
    - **Keep strict mode fail-closed.** Stop on blocked or unverifiable context. Sequential shell commands reuse a channel by default. Set `PALMO_PERSISTENT_SHELL=off` to disable reuse. Inspect state before retrying an interrupted command.
-   - **Request changes only.** For a follow-up `ui_snapshot`, pass `sinceStateHash` with the previous snapshot’s `stateHash`. If the cached snapshot is unavailable or incompatible, use the returned compact snapshot as the new baseline. Apply `refShifts` before reusing refs in a delta. Use `delta: true` with `ui_act` and `thenSnapshot: true`.
+   - **Request changes only.** For a follow-up `ui_snapshot`, pass `delta: true` and `sinceStateHash` with the previous snapshot’s `stateHash`. If the cached snapshot is unavailable or incompatible, use the returned compact snapshot as the new baseline. Apply `refShifts` before reusing refs in a delta. Use `delta: true` with `ui_act` and `thenSnapshot: true`.
    - **Prefer semantic actions over blind waits:** inside `ui_act`, use `tapText` (`{ type: "tapText", text: "..." }`), `typeInto` (`{ type: "typeInto", textMatch: "...", text: "...", submit: true }`), and `waitForText` (`{ type: "waitForText", text: "...", timeoutMs: 3000 }`) instead of manual `wait` steps. These resolve against live UI nodes and stay resilient to animated banners/carousels.
    - **Reserve `expectedStateHash` for sensitive or irreversible actions:** pass `ui_snapshot`'s `stateHash` to `ui_act` when confirming purchases, deletions, or state-critical taps; omit it on dynamic feeds/carousels to avoid false `STALE_UI_STATE` retries.
    - Call `ui_snapshot` (`mode: "snapshot"`, default `format: "compact"`; pass `format: "full"` only when raw bounds/attributes are needed) when inspecting the current screen before acting. Ref-only batches reuse the guard-verified snapshot cache; if `STALE_UI_STATE` is returned, re-capture before retrying.
@@ -39,6 +39,8 @@ Use **Palmo** whenever you need to diagnose, manage apps, optimize, or operate A
 
 ## MCP Wiring (`stdio`-only)
 
+Run `palmo doctor [--json]` for readiness. Preview `palmo mcp --print-config <client>` before `palmo mcp --install <client>` (antigravity, claude, codex or cursor).
+CLI and MCP share snapshot validation. UiDaemon uses API 33+ prefetch, clips bounds, selects windows and reports `errorText`, `paneTitle` and `heading`. Refs recover only on a unique compatible match. Refresh on `details.reason` values `target_disappeared`, `target_shifted` or `target_occupied`.
 Install globally (`npm install -g @thursc/palmo`), invoke directly with `npx -y @thursc/palmo mcp`, or build locally from source (`npm run build` / `npm link`).
 
 ### JSON MCP Clients (`mcpServers`)

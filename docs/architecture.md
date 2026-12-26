@@ -1,6 +1,6 @@
 # Architecture
 
-Palmo is structured as a thin-adapter TypeScript application (Node.js `>= 24` LTS, Strict ESM) with all domain logic isolated under `src/core/`. This document describes `v0.5.0`.
+Palmo is structured as a thin-adapter TypeScript application (Node.js `>= 24` LTS, Strict ESM) with all domain logic isolated under `src/core/`.
 
 ## Layer Overview
 
@@ -125,6 +125,18 @@ Static policy lists live in `policies/` (`sensitive-apps.yaml` and `oem-protecte
 - `captureScreenshot` uses `scrcpy` + `ffmpeg` (`PALMO_FFMPEG_PATH` or `ffmpeg` on `PATH`) when configured under `driver: "auto" | "scrcpy"`, or falls back cleanly to ADB `screencap` (`shellBinary`). Pre- and post-flight `strict` guard checks run before decoding or saving, and PNG resizing runs proportionally in-process using native `node:zlib` (never upscaling).
 
 ---
+
+## Local setup and shared UI contract
+
+Run `palmo doctor [--json]` to check Node, ADB, device authorization, scrcpy and the daemon SHA-256. Exit 1 means `blocked`. Both `ready` and `degraded` exit 0. Follow `nextSteps` to restore missing helpers.
+
+Use `palmo mcp --print-config <client>` for a read-only preview or `palmo mcp --install <client> [--config-path <path>]` to register `npx -y @thursc/palmo mcp`. Both accept `--json`. Choose `antigravity`, `claude` (Claude Code), `cursor` (JSON) or `codex` (TOML). Installation backs up changed files as `.bak.<timestamp>` before replacement. For ambiguous TOML, merge the preview manually. Plain `palmo mcp` starts stdio.
+
+`src/core/ui/action-contract.ts` defines the shared bounds. Node counts range from 1 to 4096 (default 200), screenshot edges from 1 to 16384 px (default 1280), and batches from 1 to 50 actions. Settle budgets range from 0 to 10000 ms (default 2500 for actions, 5000 for launch). Quiet periods range from 50 to 1000 ms (default 180).
+
+CLI and MCP share the same action limits and snapshot validation. Use `palmo snap --delta --since-state-hash <hash>` or `ui_snapshot` with `delta: true` and `sinceStateHash`. A hash alone is invalid. Deltas require compact output. For actions, request `--then-snapshot` or `thenSnapshot: true` before setting format or delta. Without an explicit base, action deltas use the expected hash or the last cached tree.
+
+UiDaemon uses prefetch on API 33+, clips bounds, selects relevant windows and exposes `errorText`, `paneTitle` and `heading` when available. A stale `ref` can recover only with a unique compatible match. On `details.reason` of `target_disappeared`, `target_shifted` or `target_occupied`, capture a fresh tree and reassess the target before acting.
 
 ## MCP Server Contract (`stdio`-only)
 

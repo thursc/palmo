@@ -73,7 +73,7 @@ Delivered four pure model- and harness-agnostic optimizations (zero API keys, ze
 1. **Multi-screen semantic batches (`waitSettle`):** `ui_act` adds `waitSettle` (`UiDaemon` v2 `wait_settle` + adaptive fallback) and permits same-package navigation across `tapText`/`typeInto`/`waitForText`/`waitSettle` while keeping `tap`/`swipe`/`ref` pinned to the initial window context. Live Android 17 validation executed `[tapText("Busca"), waitSettle, typeInto(..., "Big Mac", submit: true), waitSettle]` in **`6.1 s` in a single MCP call**.
 2. **Parallel launch warm-up:** `app_manage(launch, thenSnapshot: true)` warms up `UiDaemon` and control-only `scrcpy` concurrently (`1.52 s` live launch) and returns `device` so single-device agents skip `device_list`.
 3. **Coalesced `strict` guard:** `dumpsys activity activities` + `dumpsys window windows` run in one 64-bit CSPRNG nonce-framed shell call with individual exit-code validation (`367–470 ms` full `strict` snapshots on animated 61-element screens).
-4. **Tighter `compact` + optional `delta` snapshots:** omits duplicate `desc === text` and static `#id` tags, and supports `sinceStateHash` / `delta: true` diffs with `refShifts` (live Android 17 check: `3,375 B → 1,110 B`, **`-67%` payload**).
+4. **Tighter `compact` + optional `delta` snapshots:** omits duplicate `desc === text` and static `#id` tags, and supports `sinceStateHash` + `delta: true` diffs with `refShifts` (live Android 17 check: `3,375 B → 1,110 B`, **`-67%` payload**).
 
 To build and install `palmo-ui-daemon.dex` locally (JDK 17+ and Android SDK `platforms/android-30+` + `build-tools` `d8`):
 
@@ -111,3 +111,11 @@ The ten MCP tools guide single-device clients directly to `app_manage({ action: 
 ### Guarded compound actions
 
 `scrollToText` searches beyond the current viewport in one batch. `tapAndWaitChange` checks for a screen change after tapping. Use `waitForText` when the destination must contain specific text. Strict checks apply at each step. After `tapText` or a submitted `typeInto`, `waitSettle` can accept a package transition only if the new context passes the guard. Old references expire and policy blocks stop the batch.
+
+## Setup and snapshot recovery
+
+Check readiness with `palmo doctor [--json]`. Preview stdio settings via `palmo mcp --print-config <client>` and apply them via `palmo mcp --install <client>`.
+
+CLI and MCP share the same action limits and snapshot validation. Use `palmo snap --delta --since-state-hash <hash>` or `ui_snapshot` with `delta: true` and `sinceStateHash`. A hash alone is invalid. Deltas require compact output. For actions, request `--then-snapshot` or `thenSnapshot: true` before setting format or delta. Without an explicit base, action deltas use the expected hash or the last cached tree.
+
+UiDaemon uses prefetch on API 33+, clips bounds, selects relevant windows and exposes `errorText`, `paneTitle` and `heading` when available. A stale `ref` can recover only with a unique compatible match. On `details.reason` of `target_disappeared`, `target_shifted` or `target_occupied`, capture a fresh tree and reassess the target before acting.

@@ -11,6 +11,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  resolveDevice,
   TangoAdbTransport,
   type AdbTransport,
 } from "../core/adb/transport.js";
@@ -105,7 +106,10 @@ import {
   type UiGuardOptions,
   type UiSnapshot,
 } from "../core/ui/snapshot.js";
-import { DEFAULT_LAUNCH_SETTLE_TIMEOUT_MS, UiDaemonManager } from "../core/ui/ui-daemon.js";
+import { runDoctor } from "../core/diag/doctor.js";
+import { installMcp, parseClient, printConfig, type McpClient } from "../core/mcp-install/installer.js";
+import { boundedInt, limits, snapshotFormat, snapshotIssue } from "../core/ui/action-contract.js";
+import { UiDaemonManager } from "../core/ui/ui-daemon.js";
 import { getPackageVersion } from "../core/version.js";
 import {
   runStdioMcpServer,
@@ -150,6 +154,7 @@ type CliCommand =
   | "snap"
   | "screenshot"
   | "act"
+  | "doctor"
   | "mcp";
 
 type StorageSubcommand = "analyze" | "list" | "trash" | "move";
@@ -178,6 +183,8 @@ interface ParsedCliArgs {
   readonly uiMode?: GuardMode;
   readonly uiDriver?: UiDriver;
   readonly uiCompact?: boolean;
+  readonly mcpSetup?: { client: McpClient; install: boolean; configPath?: string };
+  readonly delta?: boolean;
   readonly sinceStateHash?: string;
   readonly maxNodes?: number;
   readonly maxDimension?: number;
@@ -235,6 +242,7 @@ const SUPPORTED_COMMANDS: ReadonlySet<string> = new Set<CliCommand>([
   "snap",
   "screenshot",
   "act",
+  "doctor",
   "mcp",
 ]);
 
@@ -292,6 +300,9 @@ export function formatHelpText(version = getPackageVersion()): string {
     "  snap                     UI tree + stateHash (text; --json full; --json --compact concise)",
     "  screenshot               Capture an on-demand PNG screenshot ([--out <file.png>])",
     "  act [--then-snapshot]    Execute a UI action batch (--actions '<json>|-' or --actions-file <path>)",
+    "  doctor [--json]          Check Node, ADB, devices and optional helpers (blocked exits 1)",
+    "  mcp --print-config <client> [--json]    Print config for antigravity, claude, codex or cursor",
+    "  mcp --install <client> [--config-path <path>] [--json]    Install with backup",
     "  mcp                      Start the stdio-only MCP server (10 tools, JSON-RPC on stdio)",
     "",
     "Storage Subcommands (/sdcard sandbox, dry-run by default for mutations):",
@@ -318,10 +329,10 @@ export function formatHelpText(version = getPackageVersion()): string {
     "  --then-snapshot          Return a settled snapshot after launch or act",
     "  --settle-timeout-ms <ms> Set auto-settle budget for launch/act (0..10000, 0 disables)",
     "  --max-dimension <px>     Screenshot only: longest PNG edge (1..16384, default 1280)",
-    "  --max-nodes <n>          Tree node limit (snap, act, launch --then-snapshot; default 200)",
+    "  --max-nodes <n>          Tree node limit (snap, act, launch --then-snapshot; 1..4096, default 200)",
     "  --format <compact|full|delta>  JSON tree (snap, act --then-snapshot, launch --then-snapshot without delta)",
     "  --since-state-hash <hash>  Request JSON delta from in-memory history (snap, act --then-snapshot)",
-    "  --delta                  Alias for --format delta; requires --since-state-hash",
+    "  --delta                  Alias for --format delta; snap requires --since-state-hash",
     "                           A fresh process returns compact with deltaFallback=cache_miss",
     "  --compact                Compact tree with --json (snap, act or launch --then-snapshot)",
     "",
@@ -470,6 +481,8 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let uiDriver: UiDriver | undefined;
   let uiCompact = false;
   let uiFormat: "compact" | "full" | "delta" | undefined;
+  let mcpSetup: ParsedCliArgs["mcpSetup"];
+  let configPath: string | undefined;
   let delta = false;
   let sinceStateHash: string | undefined;
   let maxNodes: number | undefined;
@@ -491,6 +504,19 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       continue;
     }
 
+    const flag = arg.split("=", 1)[0];
+    if (flag === "--install" || flag === "--print-config" || flag === "--config-path") {
+      const value = arg === flag ? argv[++i] : arg.slice(flag.length + 1);
+      if (!value?.trim() || value.startsWith("-")) invalidOption(flag + " requires a value.");
+      if (flag === "--config-path") {
+        if (configPath !== undefined) invalidOption("Duplicate --config-path.");
+        configPath = value;
+      } else {
+        if (mcpSetup) invalidOption("Choose exactly one of --install or --print-config.");
+        mcpSetup = { client: parseClient(value), install: flag === "--install" };
+      }
+      continue;
+    }
     if (arg === "--json") {
       json = true;
       continue;
@@ -935,24 +961,26 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       if (!raw?.trim() || raw.startsWith("-")) invalidOption(option + " requires a value.");
       if (option === "--format") {
         if (uiFormat !== undefined) invalidOption("Duplicate --format.");
-        if (raw !== "compact" && raw !== "full" && raw !== "delta") {
-          invalidOption("--format requires compact, full or delta.");
+        if (raw === "delta") uiFormat = raw;
+        else {
+          const format = snapshotFormat.safeParse(raw);
+          if (!format.success) invalidOption("--format requires compact, full or delta.");
+          uiFormat = format.data;
         }
-        uiFormat = raw;
       } else if (option === "--since-state-hash") {
         if (sinceStateHash !== undefined) invalidOption("Duplicate --since-state-hash.");
         sinceStateHash = raw.trim();
       } else {
         const value = Number(raw);
-        if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < 1) {
-          invalidOption(option + " requires a positive integer.");
+        const range = option === "--max-nodes" ? limits.maxNodes : limits.maxDimension;
+        if (!/^\d+$/.test(raw) || !boundedInt(range).safeParse(value).success) {
+          invalidOption(option + " requires an integer from " + range.min + " to " + range.max + ".");
         }
         if (option === "--max-nodes") {
           if (maxNodes !== undefined) invalidOption("Duplicate --max-nodes.");
           maxNodes = value;
         } else {
           if (maxDimension !== undefined) invalidOption("Duplicate --max-dimension.");
-          if (value > 16_384) invalidOption("--max-dimension cannot exceed 16384.");
           maxDimension = value;
         }
       }
@@ -962,7 +990,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     if (arg === "--settle-timeout-ms" || arg.startsWith("--settle-timeout-ms=")) {
       if (settleTimeoutMs !== undefined) invalidOption("Duplicate --settle-timeout-ms.");
       const raw = arg === "--settle-timeout-ms" ? argv[++i] : arg.slice("--settle-timeout-ms=".length);
-      if (raw === undefined || !/^\d+$/.test(raw) || Number(raw) > 10_000) {
+      if (raw === undefined || !/^\d+$/.test(raw) || !boundedInt(limits.settleTimeoutMs).safeParse(Number(raw)).success) {
         throw new PalmoError({
           code: "INVALID_ARGUMENTS",
           message: 'Option "--settle-timeout-ms" requires an integer between 0 and 10000.',
@@ -1327,27 +1355,20 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     });
   }
 
-  const wantsDelta = delta || uiFormat === "delta" || sinceStateHash !== undefined;
-  const explicitFormat = wantsDelta || uiFormat !== undefined;
+  const wantsDelta = delta || uiFormat === "delta";
+  const explicitFormat = wantsDelta || uiFormat !== undefined || sinceStateHash !== undefined;
   const hasSnapshotFormatFlag = explicitFormat || uiCompact;
   if ((hasSnapshotFormatFlag || maxNodes !== undefined) && command !== "snap" && command !== "act" && !launchSnapshot) {
     invalidOption("Snapshot options require snap, act or launch --then-snapshot.");
   }
-  if (launchSnapshot && wantsDelta) {
-    invalidOption("Delta snapshots require snap or act --then-snapshot.");
-  }
-  if (maxDimension !== undefined && command !== "screenshot") {
-    invalidOption("--max-dimension requires screenshot.");
-  }
-  if (wantsDelta && sinceStateHash === undefined) {
-    invalidOption("--delta and --format delta require --since-state-hash.");
-  }
-  if ((wantsDelta && (uiCompact || uiFormat === "compact")) ||
-      (uiFormat === "full" && (uiCompact || wantsDelta))) {
-    invalidOption("Conflicting snapshot formats.");
-  }
-  if (hasSnapshotFormatFlag && command === "act" && !thenSnapshot) {
-    invalidOption("An explicit act snapshot format requires --then-snapshot.");
+  if (maxDimension !== undefined && command !== "screenshot") invalidOption("--max-dimension requires screenshot.");
+  if (uiCompact && uiFormat === "full") invalidOption("Conflicting snapshot formats.");
+  if (command === "snap" || command === "act" || command === "launch") {
+    const issue = snapshotIssue(command, {
+      format: uiCompact || uiFormat === "delta" ? "compact" : uiFormat,
+      delta: wantsDelta || undefined, sinceStateHash, thenSnapshot, settleTimeoutMs,
+    });
+    if (issue) invalidOption(issue);
   }
   if ((thenSnapshot || settleTimeoutMs !== undefined) && command !== "act" && command !== "launch") {
     invalidOption("--then-snapshot and --settle-timeout-ms require launch or act.");
@@ -1385,6 +1406,9 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     });
   }
 
+  if (mcpSetup && command !== "mcp") invalidOption("MCP setup flags require palmo mcp.");
+  if (configPath !== undefined && !mcpSetup?.install) invalidOption("--config-path requires --install.");
+  if (command === "doctor" && deviceSerial !== undefined) invalidOption("doctor checks all devices.");
   if (command === "mcp") {
     if (deviceSerial !== undefined) {
       throw new PalmoError({
@@ -1393,7 +1417,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
         retryable: false,
       });
     }
-    if (json) {
+    if (json && !mcpSetup) {
       throw new PalmoError({
         code: "INVALID_ARGUMENTS",
         message: 'Option "--json" is not applicable to "palmo mcp" (MCP communicates over JSON-RPC stdio).',
@@ -1515,6 +1539,8 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     uiMode?: GuardMode;
     uiDriver?: UiDriver;
     uiCompact?: boolean;
+    mcpSetup?: NonNullable<ParsedCliArgs["mcpSetup"]>;
+    delta?: boolean;
     sinceStateHash?: string;
     maxNodes?: number;
     maxDimension?: number;
@@ -1588,6 +1614,8 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     parsedResult.uiDriver = uiDriver;
   }
   if (uiCompact || uiFormat === "compact" || (launchSnapshot && !explicitFormat)) parsedResult.uiCompact = true;
+  if (mcpSetup) parsedResult.mcpSetup = { ...mcpSetup, ...(configPath ? { configPath } : {}) };
+  if (wantsDelta) parsedResult.delta = true;
   if (sinceStateHash !== undefined) parsedResult.sinceStateHash = sinceStateHash;
   if (maxNodes !== undefined) parsedResult.maxNodes = maxNodes;
   if (maxDimension !== undefined) parsedResult.maxDimension = maxDimension;
@@ -2506,11 +2534,12 @@ function buildCliUiGuardOptions(
   return guardOptions;
 }
 
-function formatCliSnapshot(snapshot: UiSnapshot, parsed: ParsedCliArgs, cache: UiSnapshotCache) {
-  if (parsed.sinceStateHash !== undefined) {
+function formatCliSnapshot(snapshot: UiSnapshot, parsed: ParsedCliArgs, cache: UiSnapshotCache, base = parsed.sinceStateHash) {
+  if (parsed.delta) {
+    if (base === undefined) return { ...formatCompactUiSnapshot(snapshot), deltaFallback: "cache_miss" };
     return formatUiSnapshotWithDelta(snapshot, {
       cache,
-      sinceStateHash: parsed.sinceStateHash,
+      sinceStateHash: base,
       guardMode: parsed.uiMode ?? "strict",
       ...(parsed.maxNodes !== undefined ? { maxNodes: parsed.maxNodes } : {}),
     });
@@ -2622,6 +2651,18 @@ export async function runCli(
       stdout: `${getPackageVersion()}\n`,
       stderr: "",
     };
+  }
+
+  if (parsed.mcpSetup) {
+    const { client, install, configPath } = parsed.mcpSetup;
+    try {
+      const result = install ? await installMcp(client, configPath) : { client, config: printConfig(client) };
+      const output = parsed.json ? JSON.stringify(result) : "config" in result ? result.config
+        : (result.changed ? "Installed " : "Already configured ") + result.path + (result.backup ? "\nBackup: " + result.backup : "");
+      return { exitCode: 0, stdout: output + "\n", stderr: "" };
+    } catch (error) {
+      return formatErrorResult(error, parsed.json);
+    }
   }
 
   if (parsed.command === "mcp") {
@@ -2978,14 +3019,20 @@ export async function runCli(
       }
 
       transport = createTransport();
+      let serial = parsed.deviceSerial;
+      let base = parsed.sinceStateHash ?? parsed.actExpectedHash;
+      if (parsed.delta && base === undefined) {
+        serial = (await resolveDevice(transport, serial, deps.env)).serial;
+        base = snapshotCache.getHistory(serial, parsed.maxNodes ?? limits.maxNodes.default, parsed.uiMode ?? "strict")[0]?.snapshot.stateHash;
+      }
       const result = await runUiActions(
         transport,
-        parsed.deviceSerial,
+        serial,
         actOpts as RunUiActionsOptions,
       );
       const jsonOutput =
         result.snapshot !== undefined
-          ? { ...result, snapshot: formatCliSnapshot(result.snapshot, parsed, snapshotCache) }
+          ? { ...result, snapshot: formatCliSnapshot(result.snapshot, parsed, snapshotCache, base) }
           : result;
       return {
         exitCode: 0,
@@ -2998,6 +3045,15 @@ export async function runCli(
 
     transport = createTransport();
 
+    if (parsed.command === "doctor") {
+      const report = await runDoctor({ transport, ...(deps.env && { env: deps.env }), ...(deps.dataDir && { dataDir: deps.dataDir }) });
+      const output = parsed.json ? JSON.stringify(report) : [
+        "Palmo: " + report.verdict,
+        ...Object.entries(report.checks).map(([name, check]) => name + " [" + check.status + "] " + check.message),
+        ...report.nextSteps.map(step => "- " + step),
+      ].join("\n");
+      return { exitCode: report.verdict === "blocked" ? 1 : 0, stdout: output + "\n", stderr: "" };
+    }
     if (parsed.command === "devices") {
       const devices = await listEnrichedDevices(transport, parsed.deviceSerial);
       return {
@@ -3091,7 +3147,7 @@ export async function runCli(
           ...options,
           expectedPackage: result.packageName,
           ...(parsed.maxNodes !== undefined ? { maxNodes: parsed.maxNodes } : {}),
-          settleTimeoutMs: parsed.settleTimeoutMs ?? DEFAULT_LAUNCH_SETTLE_TIMEOUT_MS,
+          settleTimeoutMs: parsed.settleTimeoutMs ?? limits.launchSettleTimeoutMs,
           guardOptions: buildCliUiGuardOptions(parsed, deps.env),
           snapshotCache,
           uiDaemonManager,

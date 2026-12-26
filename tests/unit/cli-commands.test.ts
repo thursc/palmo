@@ -1253,7 +1253,7 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
     });
     const compact = await runCli([...act, "--format=compact"], deps);
     expect(JSON.parse(compact.stdout).snapshot).toMatchObject({ format: "compact", elementCount: 1 });
-    const miss = await runCli(["snap", "--since-state-hash", base.stateHash], snapshotDeps());
+    const miss = await runCli(["snap", "--delta", "--since-state-hash", base.stateHash], snapshotDeps());
     expect(JSON.parse(miss.stdout)).toMatchObject({ format: "compact", deltaFallback: "cache_miss" });
   });
 
@@ -1572,6 +1572,12 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
       ["snap", "--format=xml", "--json"],
       ["snap", "--format=delta", "--json"],
       ["snap", "--delta", "--json"],
+      ["snap", "--since-state-hash=abc", "--json"],
+      ["snap", "--max-nodes=4097", "--json"],
+      ["snap", "--delta", "--format=full", "--since-state-hash=abc", "--json"],
+      ["mcp", "--install", "cursor", "--print-config", "codex", "--json"],
+      ["mcp", "--print-config", "unknown", "--json"],
+      ["mcp", "--print-config", "codex", "--config-path", "unused", "--json"],
       ["snap", "--since-state-hash=", "--json"],
       ["snap", "--since-state-hash=abc", "--format=full", "--json"],
       ["snap", "--max-dimension=1", "--json"],
@@ -2811,5 +2817,32 @@ describe("CLI storage subcommands", () => {
       serial: "DEV-1",
       revertedCount: 1,
     });
+  });
+});
+
+describe("local setup commands", () => {
+  it("reports doctor checks in text and JSON and exits 1 when blocked", async () => {
+    const deps = { dataDir: createTempDataDir(), env: {}, createTransport: () => makeFixtureTransport({}).transport };
+    expect((await runCli(["doctor"], deps)).stdout).toContain("Palmo: degraded");
+    const result = await runCli(["doctor", "--json"], deps);
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ verdict: "degraded" });
+    const transport = makeFixtureTransport({}).transport;
+    vi.spyOn(transport, "listDevices").mockResolvedValue([]);
+    const blocked = await runCli(["doctor", "--json"], { ...deps, createTransport: () => transport });
+    expect(blocked.exitCode).toBe(1);
+    expect(JSON.parse(blocked.stdout)).toMatchObject({ verdict: "blocked" });
+  });
+
+  it("prints or installs without starting stdio or ADB", async () => {
+    const deps = { runMcpServer: vi.fn(), createTransport: vi.fn() };
+    const file = path.join(createTempDataDir(), "config.toml");
+    const snippet = await runCli(["mcp", "--print-config", "codex"], deps);
+    expect(snippet.stdout).toContain("[mcp_servers.palmo]");
+    const result = await runCli(["mcp", "--install=codex", "--config-path", file, "--json"], deps);
+    expect(JSON.parse(result.stdout)).toMatchObject({ changed: true, path: file });
+    expect(readFileSync(file, "utf8")).toBe(snippet.stdout);
+    expect(deps.runMcpServer).not.toHaveBeenCalled();
+    expect(deps.createTransport).not.toHaveBeenCalled();
   });
 });

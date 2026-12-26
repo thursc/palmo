@@ -1,3 +1,4 @@
+import { boundedInt, limits, snapshotFormat, snapshotIssue } from "../core/ui/action-contract.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   CallToolRequestSchema,
@@ -84,7 +85,6 @@ import {
   type UiDriver,
 } from "../core/ui/scrcpy.js";
 import {
-  DEFAULT_MAX_UI_NODES,
   UiSnapshotCache,
   formatUiSnapshotWithDelta,
   captureSettledUiSnapshot,
@@ -96,8 +96,6 @@ import {
   type UiSnapshotFormat,
 } from "../core/ui/snapshot.js";
 import {
-  DEFAULT_LAUNCH_SETTLE_TIMEOUT_MS,
-  DEFAULT_UI_SETTLE_TIMEOUT_MS,
   UiDaemonManager,
 } from "../core/ui/ui-daemon.js";
 import { getPackageVersion } from "../core/version.js";
@@ -136,7 +134,6 @@ export interface PalmoMcpServerDeps {
 
 const MAX_ERROR_MESSAGE_LENGTH = 500;
 const MAX_DEBLOAT_PACKAGES = 500;
-const MAX_SCREENSHOT_DIMENSION = 16_384;
 const SHUTDOWN_DRAIN_TIMEOUT_MS = 5_000;
 const UNEXPECTED_INTERNAL_ERROR_MESSAGE = "Unexpected internal error.";
 const STACK_LINE_RE = /^\s*at\s+/;
@@ -150,7 +147,6 @@ const OptionalNonEmptyStringSchema = NonEmptyStringSchema.optional();
 
 const GuardModeSchema = z.enum(["strict", "open"]);
 const UiDriverSchema = z.enum(UI_DRIVERS);
-const UiSnapshotFormatSchema = z.enum(["compact", "full"]);
 
 const TARGET_DEVICE_DESCRIPTION =
   "Serial; skip device_list for one device or PALMO_DEVICE.";
@@ -203,17 +199,12 @@ const AppManageInputSchema = z
       .describe(
         "Launch: wait for focus and return UI.",
       ),
-    format: UiSnapshotFormatSchema.optional().describe(
+    format: snapshotFormat.optional().describe(
       "Launch snapshot (default compact).",
     ),
-    settleTimeoutMs: z
-      .number()
-      .int("settleTimeoutMs must be an integer.")
-      .min(0, "settleTimeoutMs must be >= 0.")
-      .max(10_000, "settleTimeoutMs must be at most 10000.")
-      .optional()
+    settleTimeoutMs: boundedInt(limits.settleTimeoutMs).optional()
       .describe(
-        `Launch settle budget: ${DEFAULT_LAUNCH_SETTLE_TIMEOUT_MS} ms; 0 skips.`,
+        `Launch settle budget: ${limits.launchSettleTimeoutMs} ms; 0 skips.`,
       ),
     guardMode: GuardModeSchema.optional().describe(
       "Launch UI: strict by default; PALMO_FORCE_STRICT blocks open.",
@@ -343,6 +334,7 @@ const UndoInputSchema = z
 
 const UiSnapshotInputSchema = z
   .object({
+    delta: z.boolean().optional(),
     sinceStateHash: OptionalNonEmptyStringSchema.describe(
       "Diff cached hash or return compact with deltaFallback.",
     ),
@@ -364,24 +356,12 @@ const UiSnapshotInputSchema = z
       .boolean()
       .optional()
       .describe("Override lockUiByDefault."),
-    maxNodes: z
-      .number()
-      .int()
-      .min(1, "maxNodes must be an integer >= 1.")
-      .optional()
+    maxNodes: boundedInt(limits.maxNodes).optional()
       .describe("Tree node cap (default 200)."),
-    format: UiSnapshotFormatSchema.optional().describe(
+    format: snapshotFormat.optional().describe(
       "Tree: compact lines (default) or full objects.",
     ),
-    maxDimension: z
-      .number()
-      .int()
-      .min(1, "maxDimension must be an integer >= 1.")
-      .max(
-        MAX_SCREENSHOT_DIMENSION,
-        `maxDimension must be at most ${MAX_SCREENSHOT_DIMENSION}.`,
-      )
-      .optional()
+    maxDimension: boundedInt(limits.maxDimension).optional()
       .describe(
         "PNG edge cap (default 1280 px; no upscale).",
       ),
@@ -390,11 +370,14 @@ const UiSnapshotInputSchema = z
     ),
   })
   .strict()
-  .refine(args => args.format !== "full" || args.sinceStateHash === undefined,
-    "sinceStateHash requires compact format.");
+  .superRefine((args, ctx) => {
+    const message = snapshotIssue("snap", args);
+    if (message) ctx.addIssue({ code: "custom", message });
+  });
 
 const UiActInputSchema = z
   .object({
+    sinceStateHash: OptionalNonEmptyStringSchema,
     delta: z.boolean().optional().describe(
       "Compact thenSnapshot diff vs expectedStateHash or last cached tree.",
     ),
@@ -408,14 +391,9 @@ const UiActInputSchema = z
       .boolean()
       .optional()
       .describe("Return tree after success."),
-    settleTimeoutMs: z
-      .number()
-      .int("settleTimeoutMs must be an integer.")
-      .min(0, "settleTimeoutMs must be >= 0.")
-      .max(10_000, "settleTimeoutMs must be at most 10000.")
-      .optional()
+    settleTimeoutMs: boundedInt(limits.settleTimeoutMs).optional()
       .describe(
-        `Snapshot auto-settle: ${DEFAULT_UI_SETTLE_TIMEOUT_MS} ms; 0 to skip.`,
+        `Snapshot auto-settle: ${limits.settleTimeoutMs.default} ms; 0 to skip.`,
       ),
     device: OptionalNonEmptyStringSchema.describe(TARGET_DEVICE_DESCRIPTION),
     guardMode: GuardModeSchema.default("strict").describe(
@@ -429,15 +407,11 @@ const UiActInputSchema = z
       .boolean()
       .optional()
       .describe("Override lockUiByDefault."),
-    maxNodes: z
-      .number()
-      .int()
-      .min(1, "maxNodes must be an integer >= 1.")
-      .optional()
+    maxNodes: boundedInt(limits.maxNodes).optional()
       .describe(
         "Match ui_snapshot node cap for refs/hash (default 200).",
       ),
-    format: UiSnapshotFormatSchema.optional().describe(
+    format: snapshotFormat.optional().describe(
       "Returned tree (default compact).",
     ),
     driver: UiDriverSchema.optional().describe(
@@ -445,10 +419,10 @@ const UiActInputSchema = z
     ),
   })
   .strict()
-  .refine(args => args.thenSnapshot === true || (!args.delta && args.format === undefined &&
-    args.settleTimeoutMs === undefined),
-    "delta, format and settleTimeoutMs require thenSnapshot=true.")
-  .refine(args => !args.delta || args.format !== "full", "delta requires compact format.");
+  .superRefine((args, ctx) => {
+    const message = snapshotIssue("act", args);
+    if (message) ctx.addIssue({ code: "custom", message });
+  });
 
 function sanitizeErrorMessage(raw: string): string {
   const firstSafeLine = raw
@@ -468,12 +442,25 @@ function sanitizeErrorMessage(raw: string): string {
   return firstSafeLine;
 }
 
+function sanitizeDetail(value: unknown): unknown {
+  if (typeof value === "string") return sanitizeErrorMessage(value);
+  if (Array.isArray(value)) return value.map(sanitizeDetail);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, sanitizeDetail(item)]));
+  }
+  return value;
+}
+
 export function toPalmoErrorEnvelope(error: unknown): PalmoErrorEnvelope {
   if (error instanceof PalmoError) {
+    const envelope = error.toJSON();
+    const details = "details" in envelope ? envelope.details : undefined;
     return {
-      code: error.code,
-      message: sanitizeErrorMessage(error.message),
-      retryable: error.retryable,
+      ...envelope,
+      message: sanitizeErrorMessage(envelope.message),
+      ...(details && typeof details === "object" ? {
+        details: Object.fromEntries(Object.entries(details).map(([key, value]) => [key, sanitizeDetail(value)])),
+      } : {}),
     };
   }
 
@@ -1043,7 +1030,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
               );
               const settleOpts: CaptureSettledUiSnapshotOptions = {
                 expectedPackage: launchResult.packageName,
-                settleTimeoutMs: args.settleTimeoutMs ?? DEFAULT_LAUNCH_SETTLE_TIMEOUT_MS,
+                settleTimeoutMs: args.settleTimeoutMs ?? limits.launchSettleTimeoutMs,
                 guardOptions,
                 snapshotCache,
                 uiDaemonManager: getUiDaemonManager(),
@@ -1518,6 +1505,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
       if (args.mode === "screenshot") {
         assertDisallowedFields('ui_snapshot mode="screenshot"', {
           maxNodes: args.maxNodes,
+          delta: args.delta,
           sinceStateHash: args.sinceStateHash,
           format: args.format,
         });
@@ -1620,7 +1608,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
           cache: snapshotCache,
           sinceStateHash: args.sinceStateHash,
           guardMode: args.guardMode,
-          maxNodes: args.maxNodes ?? DEFAULT_MAX_UI_NODES,
+          maxNodes: args.maxNodes ?? limits.maxNodes.default,
         }));
       }
       return formatJsonResult(formatCompactUiSnapshot(result));
@@ -1680,9 +1668,9 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
 
       const transport = getTransport();
       const delta = args.delta === true;
-      const maxNodes = args.maxNodes ?? DEFAULT_MAX_UI_NODES;
+      const maxNodes = args.maxNodes ?? limits.maxNodes.default;
       let serial = args.device;
-      let sinceStateHash = args.expectedStateHash;
+      let sinceStateHash = args.sinceStateHash ?? args.expectedStateHash;
       if (delta && sinceStateHash === undefined) {
         serial = (await resolveDevice(transport, serial, deps.env)).serial;
         sinceStateHash = snapshotCache.getHistory(serial, maxNodes, args.guardMode)[0]?.snapshot.stateHash;
