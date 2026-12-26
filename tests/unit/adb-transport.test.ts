@@ -448,7 +448,7 @@ type ShellReply = {
   sync: string;
 };
 
-function fakePersistent(first?: (reply: ShellReply) => void | Promise<void>) {
+function fakePersistent(first?: (reply: ShellReply) => void | Promise<void>, env?: NodeJS.ProcessEnv) {
   const scripts: string[] = [];
   const kill = vi.fn();
   const disconnected = Promise.withResolvers<void>();
@@ -481,6 +481,7 @@ function fakePersistent(first?: (reply: ShellReply) => void | Promise<void>) {
     close: vi.fn(async () => undefined),
   };
   const transport = new TangoAdbTransport({
+    ...(env !== undefined && { env }),
     client: { createAdb: async () => session, getDevices: vi.fn() },
   });
   return { transport, spawn, scripts, kill, disconnected };
@@ -531,6 +532,17 @@ describe("persistent shell", () => {
     }
   });
 
+  it("isolates injected shell settings from process.env", async () => {
+    const disabled = fakePersistent(undefined, { PALMO_PERSISTENT_SHELL: " Off " });
+    vi.stubEnv("PALMO_PERSISTENT_SHELL", "off");
+    const enabled = fakePersistent(undefined, {});
+    await disabled.transport.shell("S", "once");
+    await enabled.transport.shell("S", "persistent");
+    expect(disabled.spawn.mock.calls.map(([cmd]) => cmd)).toEqual([["once"]]);
+    expect(enabled.spawn.mock.calls.map(([cmd]) => cmd)).toEqual([["sh"]]);
+    await Promise.all([disabled.transport.close(), enabled.transport.close()]);
+  });
+
   it.each(["spawn", "missing stdin", "closed stdin"])("falls back before delivery on %s", async (mode) => {
     const { transport, spawn } = fakePersistent();
     spawn.mockImplementationOnce(async () => {
@@ -574,10 +586,15 @@ describe("persistent shell", () => {
       const timeout = ["timeout", "missing", "blocked write"].includes(mode);
       const check = mode === "truncated"
         ? expect(call).resolves.toEqual({ stdout: "12345", stderr: "", truncated: true, exitCode: null })
-        : expect(call).rejects.toMatchObject({ code: timeout ? "SHELL_TIMEOUT" : "ADB_COMMAND_FAILED" });
+        : expect(call).rejects.toMatchObject(timeout
+          ? { code: "SHELL_TIMEOUT", retryable: true, message: 'Shell command timed out after 50ms on device "S".' }
+          : { code: "ADB_COMMAND_FAILED", retryable: false });
       await vi.advanceTimersByTimeAsync(timeout ? 50 : 0);
       await check;
       expect(kill).toHaveBeenCalledTimes(1);
+      expect(scripts).toHaveLength(1);
+      expect(scripts[0]).toContain("input tap 1 2");
+      expect(spawn).toHaveBeenCalledTimes(1);
       expect((await transport.shell("S", "next")).stdout).toBe("ol\u00e1\n");
       expect(spawn.mock.calls.map(([cmd]) => cmd)).toEqual([["sh"], ["sh"]]);
       expect(scripts).toHaveLength(2);
@@ -667,6 +684,24 @@ describe("TangoAdbTransport", () => {
         transportId: "13",
       },
     ]);
+  });
+
+  it("uses the injected PALMO_ADB_PATH instead of the host path for bootstrap", async () => {
+    vi.stubEnv("PALMO_ADB_PATH", "host-adb");
+    try {
+      const getDevices = vi.fn(async () => []).mockRejectedValueOnce(makeConnectionRefusedError());
+      const startServer = vi.fn(async () => undefined);
+      const transport = new TangoAdbTransport({
+        env: { PALMO_ADB_PATH: "  injected-adb  " },
+        client: { getDevices, createAdb: vi.fn() },
+        startServer,
+      });
+      await transport.listDevices();
+      expect(startServer).toHaveBeenCalledWith("injected-adb", expect.any(Number));
+      await transport.close();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("bootstraps ADB server once on ECONNREFUSED and retries cleanly", async () => {
