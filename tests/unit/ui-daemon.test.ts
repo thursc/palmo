@@ -56,13 +56,29 @@ describe("Android helper source contracts", () => {
     expect(java).toMatch(/root = activeRoot\(\);\s+if \(root == null\) root = windowRoot\(windows\)/);
     expect(java).toContain("CharSequence activePackage = root.getPackageName()");
     expect(java.match(/state\.rootPackage = /g)).toHaveLength(1);
-    expect(java).toContain("window.getLayer() <= active.getLayer()");
+    expect(java).toMatch(/for \(int i = windows.size\(\) - 1; i >= 0; i--\) \{\s+AccessibilityWindowInfo window = windows.get\(i\);\s+if \(window.getLayer\(\) <= active.getLayer\(\)\) continue;/);
     expect(java).toContain("window.getId() == active.getId()");
     expect(java).toContain("type != AccessibilityWindowInfo.TYPE_APPLICATION && type != AccessibilityWindowInfo.TYPE_SYSTEM");
-    expect(java).toContain("isSystemBar(window, bounds, display)");
+    expect(java).toContain("!isSystemBar(window, bounds, display, overlay.getPackageName())");
     expect(java).toContain("overlay.isVisibleToUser()");
     expect(java).toMatch(/finally \{\s+recycleNode\(overlay\)/);
     expect(java).toMatch(/finally \{\s+recycleNode\(root\);\s+recycleWindows\(windows\)/);
+  });
+
+  it("checks edge geometry for localized titles such as Barra de navegação only for SystemUI", () => {
+    const filter = java.slice(java.indexOf("private static boolean isSystemBar"), java.indexOf("private static final Pattern SYSTEM_BAR"));
+    expect(java).toContain('SYSTEM_UI_PACKAGE = "com.android.systemui"');
+    expect(filter).toContain("window.getType() != AccessibilityWindowInfo.TYPE_SYSTEM");
+    expect(filter).toContain("!SYSTEM_UI_PACKAGE.contentEquals(pkg)");
+    expect(filter).toMatch(/SYSTEM_BAR.matcher\(title\).matches\(\)\) return true;\s+return display.right/);
+    expect(filter).toContain("bounds.bottom == display.bottom");
+    expect(filter).toContain("bounds.right == display.right");
+  });
+
+  it("marks truncation when an eligible overlay exceeds the exact traversal cap", () => {
+    const capture = java.slice(java.indexOf("traverseNode(root, 0, state, viewport)"), java.indexOf("recycleNode(overlay)"));
+    expect(capture).not.toContain("DEFAULT_MAX_TRAVERSE_NODES) return state");
+    expect(capture).toMatch(/overlay.isVisibleToUser\(\)[^{}]+\{\s+if \(state.totalNodes >= DEFAULT_MAX_TRAVERSE_NODES\) \{\s+state.truncated = true;\s+break;/);
   });
 
   it("guards the only error read and resolves optional API 28 metadata", () => {

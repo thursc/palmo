@@ -720,12 +720,13 @@ public final class UiDaemon {
         return bounds;
     }
 
-    private static boolean isSystemBar(AccessibilityWindowInfo window, Rect bounds, Rect display) {
-        if (window.getType() != AccessibilityWindowInfo.TYPE_SYSTEM) return false;
+    private static boolean isSystemBar(AccessibilityWindowInfo window, Rect bounds, Rect display, CharSequence pkg) {
+        if (window.getType() != AccessibilityWindowInfo.TYPE_SYSTEM
+                || pkg == null || !SYSTEM_UI_PACKAGE.contentEquals(pkg)) return false;
+        // Titles may be localized, so always check edge geometry when the name doesn't match.
         CharSequence title = Build.VERSION.SDK_INT >= 24 ? window.getTitle() : null;
         if (title != null && SYSTEM_BAR.matcher(title).matches()) return true;
-        // Untitled system strips on older releases.
-        return (title == null || title.length() == 0) && display.right != Integer.MAX_VALUE
+        return display.right != Integer.MAX_VALUE
                 && display.bottom != Integer.MAX_VALUE
                 && ((bounds.width() == display.width() && bounds.height() <= display.height() / 10
                     && (bounds.top == 0 || bounds.bottom == display.bottom))
@@ -778,19 +779,25 @@ public final class UiDaemon {
             }
             traverseNode(root, 0, state, viewport);
             // Never infer stacking from unrelated windows if the active window disappeared.
-            if (active == null || state.totalNodes >= DEFAULT_MAX_TRAVERSE_NODES) return state;
-            for (AccessibilityWindowInfo window : windows) {
-                if (window.getLayer() <= active.getLayer() || state.totalNodes >= DEFAULT_MAX_TRAVERSE_NODES) break;
+            if (active == null) return state;
+            // Root selection needs highest first, but later snapshot entries cover earlier ones.
+            for (int i = windows.size() - 1; i >= 0; i--) {
+                AccessibilityWindowInfo window = windows.get(i);
+                if (window.getLayer() <= active.getLayer()) continue;
                 if (window.getId() == active.getId()) continue;
                 int type = window.getType();
                 if (type != AccessibilityWindowInfo.TYPE_APPLICATION && type != AccessibilityWindowInfo.TYPE_SYSTEM) continue;
                 Rect bounds = windowBounds(window, display);
-                if (bounds.isEmpty() || !Rect.intersects(viewport, bounds)
-                        || isSystemBar(window, bounds, display)) continue;
+                if (bounds.isEmpty() || !Rect.intersects(viewport, bounds)) continue;
                 AccessibilityNodeInfo overlay = window.getRoot();
                 try {
                     if (overlay != null && overlay.getWindowId() != root.getWindowId()
-                            && overlay.isVisibleToUser()) {
+                            && overlay.isVisibleToUser()
+                            && !isSystemBar(window, bounds, display, overlay.getPackageName())) {
+                        if (state.totalNodes >= DEFAULT_MAX_TRAVERSE_NODES) {
+                            state.truncated = true;
+                            break;
+                        }
                         traverseNode(overlay, 0, state, bounds);
                     }
                 } finally {
