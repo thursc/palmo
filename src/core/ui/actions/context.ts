@@ -7,7 +7,6 @@ import {
   captureUiSnapshotWithContextInQueue,
   resolveUiAccessOptions,
   type CaptureUiSnapshotOptions,
-  type UiElement,
   type UiGuardOptions,
   type UiSnapshot,
   type UiSnapshotWithContext,
@@ -40,7 +39,7 @@ export class BatchState {
   acquiredScrcpy = false;
   usedAdbForKey = false;
   readonly executedSteps: ExecutedUiActionStep[] = [];
-  lastKnownElements: readonly UiElement[] = [];
+  lastKnownSnapshot: UiSnapshot | null = null;
   lastKnownWindowContext: UiWindowContext | null = null;
 
   // Capture validated by a waitSettle step, reusable only by the step right after it.

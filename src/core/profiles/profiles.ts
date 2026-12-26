@@ -16,7 +16,7 @@ import {
   type ShellExecOptions,
   type ShellExecResult,
 } from "../adb/transport.js";
-import { isSystemApkPath, listAppsForSerial, type InstalledAppInfo } from "../apps/apps.js";
+import { invalidateAppResolveCache, isSystemApkPath, listAppsForSerial, type InstalledAppInfo } from "../apps/apps.js";
 import { loadUadCatalog, lookupUadPackage, type UadCatalog } from "../apps/uad.js";
 import { normalizeOem, type NormalizedOem } from "../diag/diagnostics.js";
 import {
@@ -1861,10 +1861,9 @@ export async function applyProfile(
         const step = inspection.steps[i]!;
         const entry = plannedEntries[i]!;
 
-        if (
-          step.change.kind === "package_disable" ||
-          step.change.kind === "package_uninstall_system"
-        ) {
+        const packageMutation = step.change.kind === "package_disable" ||
+          step.change.kind === "package_uninstall_system";
+        if (packageMutation) {
           const pkg = step.packageName ?? step.change.target;
           assertMutablePackage(pkg, inspection.oem ?? undefined, options.policyOptions);
           if (inspection.uadCatalog !== null) {
@@ -1884,7 +1883,12 @@ export async function applyProfile(
 
         inFlightEntry = entry;
         inFlightProvenNoEffect = false;
-        const res = await transport.shell(device.serial, step.change.command, shellOpts);
+        let res;
+        try {
+          res = await transport.shell(device.serial, step.change.command, shellOpts);
+        } finally {
+          if (packageMutation) invalidateAppResolveCache(transport, device.serial);
+        }
         const failureDetail = getMutationFailureDetail(step, res);
         if (failureDetail !== null) {
           inFlightProvenNoEffect = isProvenNoEffectFailure(step, res);

@@ -948,12 +948,14 @@ class PersistentShell {
     void Promise.allSettled([this.#proc.kill()]);
   };
 
-  async run(command: string, budget: OutputBudget, signal: AbortSignal): Promise<ShellExecResult | undefined> {
+  async run(command: string, maxOutputBytes: number, signal: AbortSignal): Promise<ShellExecResult | undefined> {
     clearTimeout(this.#idle);
     // Let already-closed writer/exited notifications run before committing to a write.
     await Promise.resolve();
     if (this.#closed || signal.aborted) return undefined;
     const nonce = randomBytes(16).toString("hex");
+    // Truncation closes this channel only. The signal remains reserved for the deadline.
+    const budget: OutputBudget = { remaining: maxOutputBytes, truncated: false, onLimitReached: this.close };
     const out = new ShellFrame(nonce, true);
     const err = new ShellFrame(nonce, false);
     // Parse user syntax only inside the child, with no access to protocol stdin.
@@ -986,9 +988,9 @@ class PersistentShell {
       this.#idle.unref();
     } catch {
       this.close();
+      // A deadline may expire while closing an oversized response.
+      signal.throwIfAborted();
       if (!budget.truncated) {
-        // Let the caller report the timeout with the device and deadline.
-        signal.throwIfAborted();
         throw new PalmoError({
           code: "ADB_COMMAND_FAILED",
           message: "Persistent shell lost synchronization. Command outcome unknown.",
@@ -1747,7 +1749,7 @@ export class TangoAdbTransport implements AdbTransport {
       if (shellProtocol?.isSupported) {
         if (persistent) {
           const channel = await this.#openShell(serial, adb, shellProtocol, abortController.signal);
-          const result = await channel?.run(commandString, budget, abortController.signal);
+          const result = await channel?.run(commandString, maxOutputBytes, abortController.signal);
           if (result) return result;
           this.#assertActiveSession(serial, adb);
           abortController.signal.throwIfAborted();

@@ -1,5 +1,6 @@
 import { buildShellCommand } from "../../adb/escape.js";
 import { PalmoError } from "../../types.js";
+import type { ControlDisplayHint } from "../scrcpy.js";
 import { type UiBounds, type UiElement, type UiSnapshot } from "../snapshot.js";
 import { type UiAction } from "./types.js";
 import { boundsArea } from "./targeting.js";
@@ -23,7 +24,7 @@ export async function scrollGesture(
   ctx: BatchContext,
   snapshot: UiSnapshot,
   direction: Extract<UiAction, { type: "scrollToText" }>["direction"],
-): Promise<[number, number, number, number]> {
+): Promise<{ coords: [number, number, number, number]; display?: ControlDisplayHint }> {
   const vertical = direction === "down" || direction === "up";
   let aligned: UiBounds | undefined;
   let largest: UiBounds | undefined;
@@ -41,6 +42,7 @@ export async function scrollGesture(
     if (!aligned || boundsArea(visible) > boundsArea(aligned)) aligned = visible;
   }
   const container = aligned ?? largest;
+  let display: ControlDisplayHint | undefined;
   if (!width || !height) {
     const result = await ctx.transport.shell(ctx.device.serial, buildShellCommand(["wm", "size"]), ctx.shellOpts);
     const size = /Override size:\s*(\d+)x(\d+)/.exec(result.stdout) ??
@@ -54,6 +56,7 @@ export async function scrollGesture(
     const rotated = snapshot.rotation === 1 || snapshot.rotation === 3;
     width = Number(size[rotated ? 2 : 1]);
     height = Number(size[rotated ? 1 : 2]);
+    if (snapshot.rotation !== null) display = { width, height, rotation: snapshot.rotation };
     // Reading display size introduces a gap after the snapshot's post-flight check.
     ctx.state.guardFresh = false;
   }
@@ -64,7 +67,8 @@ export async function scrollGesture(
   const x = (fraction: number) => Math.round(left + (right - left) * fraction);
   const y = (fraction: number) => Math.round(top + (bottom - top) * fraction);
   const start = direction === "down" || direction === "right" ? 0.75 : 0.25;
-  return direction === "down" || direction === "up"
+  const coords: [number, number, number, number] = direction === "down" || direction === "up"
     ? [x(0.5), y(start), x(0.5), y(1 - start)]
     : [x(start), y(0.5), x(1 - start), y(0.5)];
+  return display ? { coords, display } : { coords };
 }

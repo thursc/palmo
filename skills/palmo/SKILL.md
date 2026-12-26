@@ -84,6 +84,7 @@ palmo devices --json
 palmo diag --device <serial> --json
 palmo apps --device <serial> --user --query maps --json
 palmo launch --device <serial> --query maps --then-snapshot --json
+# Launch snapshot options: --mode strict|open --lock-ui --allow-ui --format compact|full --max-nodes <n>
 palmo debloat --device <serial> --dry-run --json
 palmo storage analyze --device <serial> --json
 palmo snap --device <serial> --compact --json

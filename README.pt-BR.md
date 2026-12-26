@@ -129,6 +129,7 @@ palmo apps --user --query maps      # Filtra pacotes instalados por substring (c
 palmo install ./app.apk             # Instala um APK local no aparelho
 palmo launch com.example.app        # Abre um aplicativo pelo nome do pacote
 palmo launch --query maps --then-snapshot  # Abre por nome + snapshot estabilizado (--settle-timeout-ms <ms>)
+# Opções de --then-snapshot: --mode strict|open --lock-ui --allow-ui --format compact|full --max-nodes <n>
 palmo stop com.example.app          # Fecha (force-stop) um aplicativo pelo nome do pacote
 palmo open-url https://example.com  # Abre uma URL http:// ou https://
 ```

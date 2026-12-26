@@ -557,6 +557,20 @@ describe("persistent shell", () => {
     await transport.close();
   });
 
+  it("prioritizes a deadline expiring during truncation cleanup", async () => {
+    vi.useFakeTimers();
+    try {
+      const { transport, kill } = fakePersistent(({ out }) => out.enqueue(encoder.encode("123456")));
+      kill.mockImplementationOnce(() => { vi.advanceTimersByTime(50); });
+      await expect(transport.shell("S", "echo test", { timeoutMs: 50, maxOutputBytes: 5 }))
+        .rejects.toMatchObject({ code: "SHELL_TIMEOUT" });
+      expect(kill).toHaveBeenCalledTimes(1);
+      await transport.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each(["EOF", "write", "duplicate out", "duplicate err", "split duplicate", "trailing", "invalid", "missing",
     "timeout", "blocked write", "truncated"])("discards on %s without replay", async (mode) => {
     vi.useFakeTimers();

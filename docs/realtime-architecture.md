@@ -6,7 +6,7 @@ This document records the Phase 1 latency and reliability improvements delivered
 
 ### Audit 2B Blocker Fixes
 
-- **B1 — Stale hash validation (`src/core/ui/actions.ts`):** When `expectedStateHash` is explicitly provided, `runUiActions` always bypasses `UiSnapshotCache` and performs a fresh `uiautomator` tree dump before accepting the hash. Ref-only batches (without `expectedStateHash`) continue to reuse the cache after a live `strict` guard and `UiWindowContext` check.
+- **B1 — Stale hash validation (`src/core/ui/actions.ts`, `src/core/ui/actions/`):** When `expectedStateHash` is explicitly provided, `runUiActions` always bypasses `UiSnapshotCache` and performs a fresh `uiautomator` tree dump before accepting the hash. Ref-only batches (without `expectedStateHash`) continue to reuse the cache after a live `strict` guard and `UiWindowContext` check.
 - **B2 — `listDevices` hang guard (`src/core/adb/transport.ts`):** `TangoAdbTransport.listDevices()` enforces `listDevicesTimeoutMs` (defaulting to `defaultShellTimeoutMs`) using an `AbortController`. Real/connector paths call `AdbServerClient.createConnection("host:devices-l", { signal })`, race both connect and `readString()`, dispose streams and late-resolving connections, and throw retryable `ADB_TIMEOUT` if the daemon accepts TCP and stalls.
 - **B3 — Temp XML cleanup visibility (`src/core/ui/snapshot.ts`):** `rm -f` failures (non-zero `exitCode`, `truncated: true`, or thrown/rejected transport error) are never swallowed. Failures emit a sanitized warning via `cleanupWarning` (on `UiSnapshot`, `CompactUiSnapshot`, and `UiSnapshotWithContext`) plus `onCleanupWarning` or `process.stderr`, without leaking XML/`stdout` content or masking primary errors such as `POLICY_BLOCKED`.
 
@@ -17,14 +17,14 @@ This document records the Phase 1 latency and reliability improvements delivered
 | **R1** Control-only `scrcpy` touch (`src/core/ui/scrcpy.ts`) | `10` `dumpsys window displays` calls per 10 `tap`/`swipe` gestures (`1`/gesture) | **`≤1`** call per 5 s TTL window (`1`/batch) | Per-session display cache (`DEFAULT_CONTROL_DISPLAY_CACHE_TTL_MS = 5_000`) with coalesced refresh and invalidation on TTL expiry, clock skew, `invalidateDisplayCache()`, `dumpsys`/control errors, disconnect, or reconnect. |
 | **R2** `device_diag` (`src/core/diag/diagnostics.ts`, `src/core/adb/transport.ts`) | `5` sequential ADB shell waves | **`1`** concurrent wave (peak = `5`) | `Promise.allSettled` + `{ allowConcurrent: true }` across `getprop`, `dumpsys battery`, `dumpsys power`, `cat /proc/meminfo`, and `df -k /data`, preserving schema and error priority. |
 | **R3** Open-mode `scrcpy` screenshots (`src/core/ui/scrcpy.ts`, `src/core/ui/screenshot.ts`) | `resetVideo()` triggered at GOP > `10` (300 ms timeout tears down session); `ffmpeg` spawned even for unchanged idle frames; caller/`ffmpeg` errors tore down warm sessions | GOP reset threshold raised to **`60`**; **`0`** `ffmpeg` spawns on unchanged idle frames; warm session preserved on `FFMPEG_UNAVAILABLE`, `INVALID_ARGUMENTS`, `POLICY_BLOCKED` | `#videoFrameVersion`-keyed PNG cache active **only** in `open` mode (`!requireFresh && retainIdleFrames && !beforeDecode`), cleared on any new packet, buffer clear, or disconnect. `strict` mode guarantees (`forceNewSession`, `requireFresh`, `resetVideo()`, `beforeDecode` before `ffmpeg`, wipe & close in `finally`) are unchanged. |
-| **R4** Smart wait / UI settle (`src/core/ui/actions.ts`, `src/mcp/server.ts`) | Fixed manual `wait` guesses before `thenSnapshot` | Optional adaptive `settleTimeoutMs` (`0..10_000`, omitted by default) | When `thenSnapshot: true` and `settleTimeoutMs > 0`, polls with adaptive delays (`100 → 150 → 200 ms`, capped to budget) until two consecutive snapshots share `stateHash` without context drift (or returns latest capture at budget ceiling; `POLICY_BLOCKED` propagates immediately). Fully backwards-compatible MCP schema. |
+| **R4** Smart wait / UI settle (`src/core/ui/actions.ts`, `src/core/ui/actions/`, `src/mcp/server.ts`) | Fixed manual `wait` guesses before `thenSnapshot` | Optional adaptive `settleTimeoutMs` (`0..10_000`, omitted by default) | When `thenSnapshot: true` and `settleTimeoutMs > 0`, polls with adaptive delays (`100 → 150 → 200 ms`, capped to budget) until two consecutive snapshots share `stateHash` without context drift (or returns latest capture at budget ceiling; `POLICY_BLOCKED` propagates immediately). Fully backwards-compatible MCP schema. |
 | **R5** Dead code & test determinism (`src/core/ui/snapshot.ts`, `tests/unit/adb-transport.test.ts`) | Unused `captureUiSnapshotInQueue` export; wall-clock `65 ms` / `90 ms` timeout test | Dead wrapper removed; deterministic fake timers | Verified zero callers before deletion; replaced real sleeps with `vi.useFakeTimers()`. |
 
 ---
 
 ## Phase 2 (Delivered & Verified on Android 17 / SDK 37)
 
-To move beyond the structural floor of `uiautomator dump` + `cat` + `rm` (~1–3 s per snapshot) and per-frame `ffmpeg` process spawns, Phase 2 delivers the minimal on-device daemon pattern popularized by [`hridaya423/phonedriver`](https://github.com/hridaya423/phonedriver) — with **no APK install** and **no root**:
+To move beyond the structural floor of `uiautomator dump` + `cat` + `rm` (~1–3 s per snapshot), Phase 2 delivers the minimal on-device daemon pattern popularized by [`hridaya423/phonedriver`](https://github.com/hridaya423/phonedriver) — with **no APK install** and **no root**:
 
 ```text
 Palmo MCP/CLI (Node.js)
@@ -39,11 +39,11 @@ Palmo MCP/CLI (Node.js)
 
 ### Delivered Components
 
-1. **Android Resident DEX Helper (`android-helper/src/dev/palmo/UiDaemon.java`, `android-helper/build-dex.ps1`, `android-helper/README.md`):**
+1. **Android Resident DEX Helper (`android-helper/src/dev/palmo/UiDaemon.java`, `android-helper/build-dex.ps1`, `android-helper/build-dex.sh`, `android-helper/README.md`):**
    - Zero external Java dependencies; Android 11–17 (SDK 30–37) compatible using runtime reflection for `UiAutomation`, `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES`, and `clearCache()`.
    - NDJSON protocol (`ping`, `window`, `tree`, `quit`) over `stdin`/`stdout` with `elapsedMs`, `id` echo, on-device password redaction, and clean teardown on `stdin` EOF.
    - Reproducible Windows build script generating `palmo-ui-daemon.dex` + `palmo-ui-daemon.dex.sha256` into `PALMO_DATA_DIR/bin/` (never downloaded implicitly at runtime).
-2. **Node.js Daemon Client & Manager (`src/core/ui/ui-daemon.ts`, `src/core/paths.ts`):**
+2. **Node.js Daemon Client & Manager (`src/core/ui/ui-daemon.ts`, `src/core/ui/daemon/`, `src/core/paths.ts`):**
    - Resolves `PALMO_UI_DAEMON` (`auto` default, `on`, `off`), `PALMO_UI_DAEMON_PATH`, and optional/pinned SHA-256 verification (`PALMO_UI_DAEMON_SHA256` or `.sha256` sidecar).
    - Idempotently pushes `/data/local/tmp/palmo-ui-daemon.dex` (checks remote `sha256sum` first, invalidates cached SHA on spawn/handshake failure), keeps one warm session per serial with automatic idle release (`DEFAULT_UI_DAEMON_IDLE_TIMEOUT_MS = 30_000`, `.unref()`), converts nodes into the exact `UiSnapshot` / `e1..eN` / `stateHash` schema with post-filter `maxNodes` + faithful `truncated` propagation and defense-in-depth `password` redaction (`text` and `contentDesc`), and enforces strict timeouts + EOF/kill teardown.
    - Integrated into `captureUiSnapshot`, `runUiActions`, CLI (`snap`/`act`), and MCP (`ui_snapshot`/`ui_act`) with transparent fallback to `uiautomator dump` on missing/corrupt/failing daemon — while keeping `strict` pre-flight and post-flight `assertUiAllowed` checks inviolable (never falling back on `POLICY_BLOCKED`).
@@ -61,9 +61,9 @@ Live verification on a Xiaomi POCO X7 Pro (Android 17, SDK 37) confirmed `Looper
 
 Building on Phase 2, **Phase 3 (`v0.3.0`)** eliminates multi-turn discovery overhead, blind waits, and banner-triggered `STALE_UI_STATE` aborts:
 
-1. **Protocol v2 `wait_settle` (`UiDaemon.java`, `src/core/ui/ui-daemon.ts`):** registers an `AccessibilityEvent` listener on-device and waits until window/content change events stay quiet for `quietMs` (capped by `timeoutMs`), falling back cleanly to adaptive snapshot polling on v1 daemons.
+1. **Protocol v2 `wait_settle` (`UiDaemon.java`, `src/core/ui/ui-daemon.ts`, `src/core/ui/daemon/`):** registers an `AccessibilityEvent` listener on-device and waits until window/content change events stay quiet for `quietMs` (capped by `timeoutMs`), falling back cleanly to adaptive snapshot polling on v1 daemons.
 2. **Fuzzy `app_manage` Launch + `thenSnapshot` (`src/core/apps/apps.ts`, `src/mcp/server.ts`):** `action: "launch"` accepts `query` (strict package/segment/token matching, 5-minute per-transport cache, fail-closed on ambiguity) plus `thenSnapshot: true` (`settleTimeoutMs` default `2500 ms`), turning 3-turn package lookup + launch + snapshot flows into 1 round-trip.
-3. **Banner-Resilient Semantic Actions (`src/core/ui/actions.ts`):** `tapText` taps matched text bounds directly (exact match outranking clickable substrings, live tree read); `typeInto` verifies post-tap editable focus (tracking unique `class` + `resourceId` across `adjustResize` keyboard shifts so bottom inputs work while wrong pre-focused fields are never cleared or typed into); `waitForText` waits for target text within budget.
+3. **Banner-Resilient Semantic Actions (`src/core/ui/actions.ts`, `src/core/ui/actions/`):** `tapText` taps matched text bounds directly (exact match outranking clickable substrings, live tree read); `typeInto` verifies post-tap editable focus (tracking unique `class` + `resourceId` across `adjustResize` keyboard shifts so bottom inputs work while wrong pre-focused fields are never cleared or typed into); `waitForText` waits for target text within budget.
 4. **Live End-to-End Result (cold-start search flow on Android 17, same agent model):** `110 s` (`v0.1.3`) → `44 s` device ops / `69 s` total (`v0.2.0` DEX v1) → **`38 s` device ops / `57 s` total with `0` `STALE_UI_STATE` errors and `0` screenshots (`v0.3.0`)**.
 
 ### Phase 4 (`v0.4.0` — Ultra-Fast Model-Agnostic Phone Use)

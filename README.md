@@ -129,6 +129,7 @@ palmo apps --user --query maps      # Filter installed packages by case-insensit
 palmo install ./app.apk             # Install a local APK onto the device
 palmo launch com.example.app        # Launch an app by package name
 palmo launch --query maps --then-snapshot  # Fuzzy launch + settled snapshot (--settle-timeout-ms <ms>)
+# Launch snapshot options: --mode strict|open --lock-ui --allow-ui --format compact|full --max-nodes <n>
 palmo stop com.example.app          # Force-stop an app by package name
 palmo open-url https://example.com  # Open an http:// or https:// URL
 ```

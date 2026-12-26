@@ -55,17 +55,20 @@ export function createGuards(ctx: BatchContext) {
     actionType: UiAction["type"],
     ref?: string,
     allowSamePackageTransition = false,
+    exactContext?: UiWindowContext,
   ): Promise<void> => {
     if (accessOptions.mode === "strict" && !state.guardFresh) {
       const access = await assertUiAllowed(transport, device.serial, accessOptions);
+      if (exactContext) {
+        if (!access.windowContext || !areUiWindowContextsEquivalent(exactContext, access.windowContext)) {
+          throw new PalmoError({
+            code: "STALE_UI_STATE", message: "Window changed while reading display size.", retryable: true,
+          });
+        }
+      } else {
+        assertWindowContextUnchanged(access.windowContext, stepIndex, actionType, ref, allowSamePackageTransition);
+      }
       state.guardFresh = true;
-      assertWindowContextUnchanged(
-        access.windowContext,
-        stepIndex,
-        actionType,
-        ref,
-        allowSamePackageTransition,
-      );
     }
   };
 
@@ -198,7 +201,7 @@ export function createGuards(ctx: BatchContext) {
       });
     }
 
-    state.lastKnownElements = refreshed.snapshot.elements;
+    state.lastKnownSnapshot = refreshed.snapshot;
     if (refreshed.windowContext !== undefined) {
       state.lastKnownWindowContext = refreshed.windowContext;
     }

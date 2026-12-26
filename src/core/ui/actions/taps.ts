@@ -1,4 +1,3 @@
-import { areUiWindowContextsEquivalent, assertUiAllowed } from "../../guard/guard.js";
 import { PalmoError } from "../../types.js";
 import { type UiBounds, type UiSnapshotWithContext } from "../snapshot.js";
 import { type UiAction } from "./types.js";
@@ -10,7 +9,7 @@ import { type Semantic } from "./semantic.js";
 import { viewportSignature, scrollGesture } from "./scroll.js";
 
 export function createTaps(ctx: BatchContext, guards: Guards, driver: Driver, semantic: Semantic) {
-  const { transport, device, options, expectedStateHash, accessOptions, sleepImpl, state } = ctx;
+  const { options, expectedStateHash, accessOptions, sleepImpl, state } = ctx;
   const { ensureGuardFresh, ensurePreMutationHashUnchanged, resolveRefElement } = guards;
   const { acquireScrcpySession, sendTap, sendSwipe } = driver;
   const { captureLiveSemanticSnapshot, waitForTapChange } = semantic;
@@ -125,17 +124,9 @@ export function createTaps(ctx: BatchContext, guards: Guards, driver: Driver, se
       }
       if (action.type === "scrollToText" && !target) {
         const previousSignature = viewportSignature(live.snapshot.elements);
-        const coords = await scrollGesture(ctx, live.snapshot, action.direction);
-        if (!state.guardFresh) {
-          const access = await assertUiAllowed(transport, device.serial, accessOptions);
-          if (accessOptions.mode === "strict" && (!access.windowContext || !live.windowContext ||
-              !areUiWindowContextsEquivalent(live.windowContext, access.windowContext))) {
-            throw new PalmoError({
-              code: "STALE_UI_STATE", message: "Window changed while reading display size.", retryable: true,
-            });
-          }
-        }
-        await sendSwipe(i, action.type, acquired.session, coords, action.swipeDurationMs);
+        const { coords, display } = await scrollGesture(ctx, live.snapshot, action.direction);
+        await ensureGuardFresh(i, action.type, undefined, false, live.windowContext);
+        await sendSwipe(i, action.type, acquired.session, coords, action.swipeDurationMs, display);
         state.mutated();
         swipes += 1;
         acquired.session?.invalidateDisplayCache?.();

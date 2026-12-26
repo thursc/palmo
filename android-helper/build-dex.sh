@@ -8,7 +8,7 @@ fail() {
 
 script_dir=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
-[ -d "$sdk/platforms" ] && [ -n "$sdk" ] || fail "Set ANDROID_HOME or ANDROID_SDK_ROOT to an Android SDK with platforms."
+[ -n "$sdk" ] && [ -d "$sdk/platforms" ] || fail "Set ANDROID_HOME or ANDROID_SDK_ROOT to an Android SDK with platforms."
 data_dir=${PALMO_DATA_DIR:-}
 data_dir=${data_dir#"${data_dir%%[![:space:]]*}"}
 data_dir=${data_dir%"${data_dir##*[![:space:]]}"}
@@ -42,6 +42,8 @@ tools=$(
         [ -f "$tool" ] && [ -x "$tool" ] || continue
         dir=${tool%/d8}
         name=${dir##*/}
+        # POSIX.1-2008 allows leading '(' here. Bash 3.2 needs balanced patterns
+        # inside command substitution or it treats the first ')' as its end.
         case "$name" in (*-*) stable=0 ;; (*) stable=1 ;; esac
         printf '%s %s %s\n' "${name%%-*}" "$stable" "$name"
     done | awk '{split($1,v,"."); print v[1]+0, v[2]+0, v[3]+0, $2, $3}' |
@@ -58,7 +60,7 @@ cleanup() {
     if [ -n "$sha_tmp" ]; then rm -f "$sha_tmp"; fi
     rm -rf "$work"
 }
-trap cleanup EXIT
+trap cleanup 0
 trap 'exit 1' HUP INT TERM
 mkdir -p "$work/classes" "$work/dex" "$out"
 "$javac" --release 11 -Xlint:deprecation -encoding UTF-8 -cp "$android_jar" \

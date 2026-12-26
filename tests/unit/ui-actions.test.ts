@@ -3529,7 +3529,7 @@ describe("semantic UI actions: tapText, typeInto, waitForText & daemon wait_sett
       type: "tapText",
       command: "scrcpy:tap(160,350)",
     });
-    expect(tapSpy).toHaveBeenCalledWith(160, 350);
+    expect(tapSpy).toHaveBeenCalledWith(160, 350, { rotation: 0 });
 
     // Adjustment #5: tapText in a batch with a cached ref action must still capture live XML.
     const cache = new UiSnapshotCache();
@@ -4035,7 +4035,7 @@ describe("semantic UI actions: tapText, typeInto, waitForText & daemon wait_sett
       sleep: async () => undefined,
     });
 
-    expect(tapSpy).toHaveBeenCalledWith(520, 560);
+    expect(tapSpy).toHaveBeenCalledWith(520, 560, { rotation: 0 });
     expect(typedTexts).toEqual([secretQuery]);
     expect(pressedKeys).toEqual(["ENTER"]);
     expect(cmds.some((c) => c.includes("KEYCODE_MOVE_END"))).toBe(true);
@@ -4228,6 +4228,7 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
     hooks: {
       readonly onInput?: (cmd: string) => FakeScreen | undefined;
       readonly wmSize?: string;
+      readonly afterSize?: FakeScreen;
       readonly onCat?: (read: number) => FakeScreen | undefined;
     } = {},
   ) {
@@ -4240,7 +4241,10 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
       truncated: false,
     });
     const { transport } = makeNonReentrantTransport((cmd) => {
-      if (cmd.includes("wm") && cmd.includes("size") && hooks.wmSize) return ok(hooks.wmSize);
+      if (cmd.includes("wm") && cmd.includes("size") && hooks.wmSize) {
+        state.screen = hooks.afterSize ?? state.screen;
+        return ok(hooks.wmSize);
+      }
       if (cmd.includes("dumpsys activity activities")) {
         state.guardChecks += 1;
         return ok(state.screen.activities);
@@ -4408,6 +4412,108 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
     expect(inputs).toEqual(["'input' 'swipe' '300' '1000' '300' '600' '300'"]);
   });
 
+  it("rejects same-package window drift during the display probe before scrolling", async () => {
+    const { transport, inputs } = makeDevice({ ...HOME, xml: '<hierarchy rotation="0"></hierarchy>' },
+      { afterSize: SEARCH, wmSize: "Physical size: 720x1280" });
+    await expect(runUiActions(transport, "PIX-001", {
+      actions: [{ type: "scrollToText", text: "Busca" }], sleep: noSleep,
+    })).rejects.toMatchObject({ code: "STALE_UI_STATE" });
+    expect(inputs).toEqual([]);
+  });
+
+  it("pins the display probe to the post-tap activity even when the original activity returns", async () => {
+    const emptySearch = { ...SEARCH, xml: '<hierarchy rotation="0"></hierarchy>' };
+    const { transport, inputs } = makeDevice(HOME, {
+      onInput: () => emptySearch, afterSize: HOME, wmSize: "Physical size: 720x1280",
+    });
+    await expect(runUiActions(transport, "PIX-001", {
+      actions: [{ type: "tapText", text: "Busca" }, { type: "scrollToText", text: "Resultado" }],
+      sleep: noSleep,
+    })).rejects.toMatchObject({ code: "STALE_UI_STATE", message: expect.stringContaining("display size") });
+    expect(inputs).toEqual(["'input' 'tap' '520' '560'"]);
+  });
+
+  function displaySession() {
+    const tap = vi.fn(async () => undefined);
+    const manager = new ScrcpySessionManager({
+      dataDir: createTempDataDir("palmo-hints-"), env: {},
+      sessionFactory: async () => ({
+        serial: "PIX-001", isOpen: true, tap, swipe: vi.fn(), type: vi.fn(), key: vi.fn(), close: vi.fn(),
+      }),
+    });
+    return { tap, manager };
+  }
+
+  it.each([false, true])("uses only unambiguous guard rotation without a tree (conflict=%s)", async conflict => {
+    const { transport, state } = makeDevice({
+      ...withRotation(HOME, 1),
+      activities: HOME.activities + (conflict ? "  mCurrentRotation=2\n" : ""),
+    });
+    const { tap, manager } = displaySession();
+    try {
+      await manager.getSession(transport, "PIX-001");
+      await runUiActions(transport, "PIX-001", {
+        actions: [{ type: "tap", x: 5, y: 6 }], driver: "scrcpy", scrcpyManager: manager,
+      });
+      expect(state.reads).toBe(0);
+      if (conflict) expect(tap).toHaveBeenCalledWith(5, 6);
+      else expect(tap).toHaveBeenCalledWith(5, 6, { rotation: 1 });
+    } finally {
+      await manager.closeAll();
+    }
+  });
+
+  it("prefers the latest rotated tree and replaces it on ref revalidation", async () => {
+    const landscape = { ...HOME, xml: HOME_XML.replace('rotation="0"', 'rotation="1"') };
+    const { transport } = makeDevice(HOME, { onCat: read => read === 1 ? landscape : HOME });
+    const { tap, manager } = displaySession();
+    try {
+      await manager.getSession(transport, "PIX-001");
+      await runUiActions(transport, "PIX-001", {
+        actions: [{ type: "waitSettle", timeoutMs: 0 }, { type: "tapText", text: "Busca" },
+          { type: "tap", ref: "e1" }],
+        driver: "scrcpy", scrcpyManager: manager, guardOptions: { mode: "open" }, sleep: noSleep,
+      });
+      expect(tap).toHaveBeenNthCalledWith(1, 520, 560, { rotation: 1 });
+      expect(tap).toHaveBeenNthCalledWith(2, 520, 560, { rotation: 0 });
+    } finally {
+      await manager.closeAll();
+    }
+  });
+
+  it("passes rotated display dimensions and the subsequent live rotation to scrcpy", async () => {
+    const { transport, state } = makeDevice({ ...HOME, xml: '<hierarchy rotation="1"></hierarchy>' },
+      { wmSize: "Override size: 720x1280" });
+    const swipe = vi.fn(async () => { state.screen = HOME; });
+    const tap = vi.fn(async () => undefined);
+    const scrcpyManager = new ScrcpySessionManager({
+      dataDir: createTempDataDir("palmo-display-"), env: {},
+      sessionFactory: async () => ({
+        serial: "PIX-001", isOpen: true, tap, swipe, type: vi.fn(), key: vi.fn(), close: vi.fn(),
+      }),
+    });
+    try {
+      await runUiActions(transport, "PIX-001", {
+        actions: [{ type: "scrollToText", text: "Busca", tapOnFound: true }],
+        driver: "scrcpy", scrcpyManager, guardOptions: { mode: "open" }, sleep: noSleep,
+      });
+      expect(swipe).toHaveBeenCalledWith(640, 540, 640, 180, 300, { width: 1280, height: 720, rotation: 1 });
+      expect(tap).toHaveBeenCalledWith(520, 560, { rotation: 0 });
+      expect(state.guardChecks).toBe(0);
+
+      state.screen = { ...SEARCH, xml: SEARCH_XML.replace('rotation="0"', 'rotation="3"') };
+      await runUiActions(transport, "PIX-001", {
+        actions: [{ type: "type", ref: "e1", text: "test" },
+          { type: "swipe", x1: 30, y1: 40, x2: 30, y2: 10, durationMs: 150 }],
+        driver: "scrcpy", scrcpyManager, guardOptions: { mode: "open" }, sleep: noSleep,
+      });
+      expect(tap).toHaveBeenLastCalledWith(520, 170, { rotation: 3 });
+      expect(swipe).toHaveBeenLastCalledWith(30, 40, 30, 10, 150, { rotation: 3 });
+    } finally {
+      await scrcpyManager.closeAll();
+    }
+  });
+
   it("uses the rotated display override when the snapshot has no bounds", async () => {
     const { transport, inputs } = makeDevice({ ...HOME, xml: '<hierarchy rotation="1"></hierarchy>' },
       { onInput: () => HOME, wmSize: "Physical size: 900x1600\nOverride size: 720x1280" });
@@ -4443,17 +4549,100 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
     expect(inputs).toHaveLength(1);
   });
 
-  it.each(["distinct", "overlap", "single"] as const)("checks anonymous focus geometry (%s)", async scenario => {
+  it.each([
+    { shift: 400, label: "Email" }, { shift: 400, label: "" },
+    { shift: -400, label: "Email" }, { shift: -400, label: "" },
+  ])("rejects a scrolled form with unchanged field count (shift=$shift, label='$label')", async ({ shift, label }) => {
+    const positions = shift > 0 ? [100, 500] : [100, 500, 900];
+    const form = (offset: number) => {
+      const trigger = HOME_XML.replace("[40,500][1000,620]", `[40,${500 + offset}][1000,${620 + offset}]`);
+      const fields = positions.map(y =>
+        `<node text="${label}" class="android.widget.EditText" editable="true" focused="${y === 500 - shift + offset}" bounds="[40,${y}][1000,${y + 120}]" />`);
+      return { ...HOME, xml: trigger.replace("</hierarchy>", fields.join("") + "</hierarchy>") };
+    };
+    const { transport, inputs } = makeDevice(form(0), { onInput: () => form(shift) });
+    await expect(runUiActions(transport, "PIX-001", {
+      actions: [{ type: "typeInto", textMatch: "Busca", text: "secret" }], sleep: noSleep,
+    })).rejects.toMatchObject({ code: "UI_ACTION_FAILED" });
+    expect(inputs).toEqual(["'input' 'tap' '520' '560'"]);
+  });
+
+  it.each(["textMatch", "ref"] as const)("rejects repeated row triggers after scrolling (%s)", async mode => {
+    const trigger = mode === "ref" ? 'class="android.widget.LinearLayout"' :
+      'class="android.widget.Button" text="Contato"';
+    const row = (y: number, focused: boolean) => {
+      const bounds = `[40,${y}][1000,${y + 120}]`;
+      return `<node ${trigger} clickable="true" bounds="${bounds}">
+        <node class="android.widget.EditText" text="Email" editable="true" focused="${focused}" bounds="${bounds}" />
+      </node>`;
+    };
+    // The second row moves under the tap and keeps focus while a new row enters below it.
+    const form = (scrolled: boolean) => ({
+      ...HOME, xml: `<hierarchy rotation="0">${row(100, scrolled)}${row(500, !scrolled)}</hierarchy>`,
+    });
+    const { transport, inputs } = makeDevice(form(false), { onInput: () => form(true) });
+    const target = mode === "ref" ? { ref: "e1" } : { textMatch: "Contato" };
+    await expect(runUiActions(transport, "PIX-001", {
+      actions: [{ type: "typeInto", ...target, text: "secret" }], sleep: noSleep,
+    })).rejects.toMatchObject({ code: "UI_ACTION_FAILED" });
+    expect(inputs).toEqual(["'input' 'tap' '520' '160'"]);
+  });
+
+  it.each(['text="Outro"', 'text="Busca" content-desc="Outro"'])(
+    "rejects a replacement trigger at the same coordinates (%s)", async replacement => {
+      const form = (after: boolean) => ({
+        ...HOME,
+        xml: HOME_XML.replace('text="Busca"', after ? replacement : 'text="Busca"').replace("</hierarchy>", `
+          <node class="android.widget.EditText" editable="true" focused="${!after}" bounds="[40,100][1000,220]" />
+          <node class="android.widget.EditText" editable="true" focused="${after}" bounds="[40,500][1000,620]" />
+        </hierarchy>`),
+      });
+      const { transport, inputs } = makeDevice(form(false), { onInput: () => form(true) });
+      await expect(runUiActions(transport, "PIX-001", {
+        actions: [{ type: "typeInto", textMatch: "Busca", text: "secret" }], sleep: noSleep,
+      })).rejects.toMatchObject({ code: "UI_ACTION_FAILED" });
+      expect(inputs).toEqual(["'input' 'tap' '520' '560'"]);
+    },
+  );
+
+  it.each(["inserted", "before overlap", "after overlap", "original label", "old label", "third focused",
+    "moved target", "missing old position", "two focused", "candidate outside tap"])(
+    "refuses ambiguous anonymous Email fields (%s)", async scenario => {
+      const field = (y: number, focused = false, text = "Email", height = 120) =>
+        `<node text="${text}" class="android.widget.EditText" editable="true" focused="${focused}" bounds="[40,${y}][1000,${y + height}]" />`;
+      const form = (...fields: string[]) => ({ ...HOME, xml: HOME_XML.replace("</hierarchy>", fields.join("") + "</hierarchy>") });
+      const outside = scenario === "candidate outside tap";
+      const before = form(field(100, true),
+        outside ? field(550, false, "Email", 20) :
+          field(500, false, scenario === "original label" ? "Other" : "Email", scenario === "moved target" ? 300 : 120),
+        scenario === "before overlap" ? field(505, false, "Other") : "",
+        scenario === "original label" || scenario === "third focused" ? field(900) : "");
+      const after = form(field(scenario === "missing old position" ? 300 : 100,
+        scenario === "two focused", scenario === "old label" ? "Other" : "Email"),
+        outside ? field(565, true, "Email", 20) + field(550, false, "Other", 20) : field(500, true),
+        scenario === "after overlap" ? field(505, false, "Other") : "",
+        scenario === "third focused" ? field(900, true) :
+          scenario === "inserted" || scenario === "old label" ? field(900) : "");
+      const { transport, inputs } = makeDevice(before, { onInput: () => after });
+      await expect(runUiActions(transport, "PIX-001", {
+        actions: [{ type: "typeInto", textMatch: "Busca", text: "secret" }], sleep: noSleep,
+      })).rejects.toMatchObject({ code: "UI_ACTION_FAILED" });
+      expect(inputs).toEqual(["'input' 'tap' '520' '560'"]);
+    },
+  );
+
+  it.each(["distinct", "overlap", "single", "placeholder", "ambiguous"] as const)("checks anonymous focus geometry (%s)", async scenario => {
+    const label = scenario === "placeholder" || scenario === "ambiguous" ? "Email" : "";
     const field = (y: number, focused: boolean) =>
-      `<node class="android.widget.EditText" editable="true" focused="${focused}" bounds="[40,${y}][1000,${y + 120}]" />`;
+      `<node text="${label}" class="android.widget.EditText" editable="true" focused="${focused}" bounds="[40,${y}][1000,${y + 120}]" />`;
     const form = (after: boolean) => ({ ...HOME, xml: HOME_XML.replace("</hierarchy>",
       (scenario === "single" ? "" : field(100, !after)) + field(500, after || scenario === "single") +
-      (scenario === "overlap" ? field(505, false) : "") + "</hierarchy>") });
+      (scenario === "overlap" || scenario === "ambiguous" ? field(505, false) : "") + "</hierarchy>") });
     const { transport, inputs } = makeDevice(form(false), { onInput: () => form(true) });
     const run = runUiActions(transport, "PIX-001", {
       actions: [{ type: "typeInto", textMatch: "Busca", text: "hello" }], sleep: noSleep,
     });
-    if (scenario === "distinct") {
+    if (scenario === "distinct" || scenario === "placeholder") {
       await run;
       expect(inputs.at(-1)).toContain("hello");
     } else {

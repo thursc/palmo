@@ -121,6 +121,9 @@ jobs:
       - name: Test
         run: npm test
 
+      - name: Verify package contents
+        run: npm run check:pack
+
       - name: Publish to npm
         env:
           NPM_DIST_TAG: ${{ steps.validate.outputs.dist_tag }}

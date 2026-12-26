@@ -19,6 +19,7 @@ import {
 } from "../history/history.js";
 import { PalmoError } from "../types.js";
 import {
+  invalidateAppResolveCache,
   isSystemApkPath,
   listAppsForSerial,
   type InstalledAppInfo,
@@ -800,7 +801,12 @@ export async function runDebloat(
 
         inFlightEntry = step.historyEntry;
         inFlightProvenNoEffect = false;
-        const res = await transport.shell(device.serial, step.command, shellOpts);
+        let res;
+        try {
+          res = await transport.shell(device.serial, step.command, shellOpts);
+        } finally {
+          invalidateAppResolveCache(transport, device.serial);
+        }
         const failureDetail = getMutationFailureDetail(
           step.candidate.action,
           step.candidate.packageName,

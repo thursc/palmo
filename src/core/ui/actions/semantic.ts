@@ -64,7 +64,7 @@ export function createSemantic(ctx: BatchContext, guards: Guards) {
     actionType: SemanticActionType,
   ): void => {
     assertSemanticWindowTransition(captured, stepIndex, actionType);
-    state.lastKnownElements = captured.snapshot.elements;
+    state.lastKnownSnapshot = captured.snapshot;
     if (captured.windowContext !== undefined) {
       state.baseWindowContext = captured.windowContext;
       state.lastKnownWindowContext = captured.windowContext;

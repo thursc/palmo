@@ -1150,7 +1150,10 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
     expect(helpRes.stdout).toContain("--actions <json|->");
     expect(helpRes.stdout).toContain("--actions-file <path>");
     expect(helpRes.stdout).toContain("--query");
-    for (const flag of ["--since-state-hash", "--delta", "--format", "--max-nodes", "--max-dimension", "PALMO_PERSISTENT_SHELL"]) {
+    for (const flag of ["--since-state-hash", "--delta", "--format", "--max-nodes", "--max-dimension",
+      "PALMO_DEVICE", "PALMO_FORCE_STRICT", "PALMO_UI_DAEMON", "PALMO_UI_DAEMON_PATH",
+      "PALMO_UI_DAEMON_SHA256", "PALMO_PERSISTENT_SHELL", "PALMO_DATA_DIR", "PALMO_ADB_PATH",
+      "PALMO_SCRCPY_SERVER_PATH", "PALMO_FFMPEG_PATH"]) {
       expect(helpRes.stdout).toContain(flag);
     }
   });
@@ -1181,6 +1184,24 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
     };
   }
 
+  it.each([
+    ["launch", "com.example.notes", "--compact"],
+    ["act", "--actions", '[{"type":"wait","ms":1}]', "--compact"],
+  ])("rejects %s --compact without a snapshot in text mode", async (...args) => {
+    const result = await runCli(args, snapshotDeps());
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("INVALID_ARGUMENTS");
+  });
+
+  it("keeps snap --compact textual unless JSON is requested", async () => {
+    const deps = snapshotDeps();
+    const text = await runCli(["snap", "--compact"], deps);
+    expect(text.exitCode).toBe(0);
+    expect(text.stdout).toContain("Snapshot: UI-001");
+    const json = await runCli(["snap", "--compact", "--json"], deps);
+    expect(JSON.parse(json.stdout).format).toBe("compact");
+  });
+
   it("resolves launch queries and settles on the launched package with strict privacy", async () => {
     const capture = vi.spyOn(uiSnapshot, "captureSettledUiSnapshot");
     try {
@@ -1198,6 +1219,19 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
       expect(capture.mock.calls[0]?.[2]).toMatchObject({
         expectedPackage: "com.example.notes", guardOptions: { mode: "strict" },
       });
+      const full = await runCli(["launch", "com.example.notes", "--then-snapshot", "--mode=open",
+        "--lock-ui", "--allow-ui", "--max-nodes=1", "--format=full", "--settle-timeout-ms=0"], deps);
+      expect(full.exitCode, full.stderr).toBe(0);
+      expect(JSON.parse(full.stdout).snapshot.elements).toHaveLength(1);
+      expect(capture.mock.calls.at(-1)?.[2]).toMatchObject({
+        maxNodes: 1, guardOptions: { mode: "open", lockUiByDefault: true, allowUi: true },
+      });
+      for (const flag of ["--compact", "--format=compact"]) {
+        const compact = await runCli(["launch", "com.example.notes", "--then-snapshot", flag, "--json",
+          "--settle-timeout-ms=0"], deps);
+        expect(compact.exitCode, compact.stderr).toBe(0);
+        expect(JSON.parse(compact.stdout).snapshot.format).toBe("compact");
+      }
     } finally {
       capture.mockRestore();
     }
@@ -1529,6 +1563,10 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
       ["launch", "com.example.notes", "--query=notes", "--json"],
       ["launch", "--query=", "--json"],
       ["launch", "--query=notes", "--settle-timeout-ms=1", "--json"],
+      ...["--mode=open", "--lock-ui", "--allow-ui", "--max-nodes=2", "--format=full", "--compact"].map(
+        flag => ["launch", "com.example.notes", flag, "--json"],
+      ),
+      ["act", "--actions", '[{"type":"waitSettle"}]', "--compact", "--json"],
       ["launch", "--query=notes", "--then-snapshot", "--settle-timeout-ms=10001", "--json"],
       ["launch", "com.example.notes", "--then-snapshot", "--settle-timeout-ms=1", "--settle-timeout-ms=2", "--json"],
       ["snap", "--format=xml", "--json"],
@@ -1551,6 +1589,9 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
       ["info", "--lock-ui", "--json"],
       ["screenshot", "--then-snapshot", "--json"],
       ["snap", "--settle-timeout-ms", "0", "--json"],
+      ["act", "--actions", '[{"type":"wait","ms":1}]', "--settle-timeout-ms=0", "--json"],
+      ...[["--delta", "--since-state-hash=abc"], ["--format=delta", "--since-state-hash=abc"],
+        ["--since-state-hash=abc"]].map(flags => ["launch", "com.example.notes", "--then-snapshot", ...flags, "--json"]),
       ...["", "-1", "1.5", "10001", "abc"].map(value =>
         ["act", "--actions", '[{"type":"waitSettle"}]', "--settle-timeout-ms=" + value, "--json"]),
     ];
@@ -2079,9 +2120,12 @@ describe("CLI mcp subcommand", () => {
     const fetchImpl = vi.fn<typeof fetch>();
     const env: NodeJS.ProcessEnv = { PALMO_DATA_DIR: dir };
     const runMcpServer = vi.fn(async () => undefined);
+    const createUiDaemonManager = vi.fn();
+    const snapshotCache = new uiSnapshot.UiSnapshotCache();
 
     const res = await runCli(["mcp"], {
       createTransport,
+      createUiDaemonManager, snapshotCache,
       dataDir: dir,
       env,
       fetchImpl,
@@ -2094,6 +2138,7 @@ describe("CLI mcp subcommand", () => {
     expect(runMcpServer).toHaveBeenCalledTimes(1);
     expect(runMcpServer).toHaveBeenCalledWith({
       createTransport,
+      createUiDaemonManager, snapshotCache,
       dataDir: dir,
       env,
       fetchImpl,

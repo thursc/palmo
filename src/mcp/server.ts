@@ -389,7 +389,9 @@ const UiSnapshotInputSchema = z
       "PNG driver (auto prefers configured scrcpy+ffmpeg).",
     ),
   })
-  .strict();
+  .strict()
+  .refine(args => args.format !== "full" || args.sinceStateHash === undefined,
+    "sinceStateHash requires compact format.");
 
 const UiActInputSchema = z
   .object({
@@ -397,7 +399,7 @@ const UiActInputSchema = z
       "Compact thenSnapshot diff vs expectedStateHash or last cached tree.",
     ),
     actions: UiActionBatchSchema.describe(
-      "1-50 steps: tapText, typeInto, scrollToText (off-screen), tapAndWaitChange (verify), waitForText, waitSettle.",
+      "1-50 steps: tap, type, swipe, key, wait, tapText, typeInto, scrollToText, tapAndWaitChange, waitForText, waitSettle.",
     ),
     expectedStateHash: OptionalNonEmptyStringSchema.describe(
       "Abort on STALE_UI_STATE for sensitive actions.",
@@ -442,7 +444,11 @@ const UiActInputSchema = z
       "Input driver (auto prefers configured scrcpy).",
     ),
   })
-  .strict();
+  .strict()
+  .refine(args => args.thenSnapshot === true || (!args.delta && args.format === undefined &&
+    args.settleTimeoutMs === undefined),
+    "delta, format and settleTimeoutMs require thenSnapshot=true.")
+  .refine(args => !args.delta || args.format !== "full", "delta requires compact format.");
 
 function sanitizeErrorMessage(raw: string): string {
   const firstSafeLine = raw
@@ -956,6 +962,11 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
           return formatJsonResult({ ...result, device: result.serial });
         }
         case "launch": {
+          if (!args.thenSnapshot) {
+            assertDisallowedFields('app_manage launch without thenSnapshot', {
+              guardMode: args.guardMode, format: args.format, settleTimeoutMs: args.settleTimeoutMs,
+            });
+          }
           assertDisallowedFields('app_manage action="launch"', {
             filter: args.filter,
             apkPath: args.apkPath,
@@ -1668,7 +1679,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
       }
 
       const transport = getTransport();
-      const delta = args.thenSnapshot === true && args.delta === true && args.format !== "full";
+      const delta = args.delta === true;
       const maxNodes = args.maxNodes ?? DEFAULT_MAX_UI_NODES;
       let serial = args.device;
       let sinceStateHash = args.expectedStateHash;

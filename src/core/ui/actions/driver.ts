@@ -1,6 +1,6 @@
 import { buildShellCommand } from "../../adb/escape.js";
 import { PalmoError } from "../../types.js";
-import { DEFAULT_SWIPE_DURATION_MS, type FastUiSession } from "../scrcpy.js";
+import { DEFAULT_SWIPE_DURATION_MS, type ControlDisplayHint, type FastUiSession } from "../scrcpy.js";
 import { type UiAction } from "./types.js";
 import { assertInputCommandSucceeded } from "./input.js";
 import { type BatchContext } from "./context.js";
@@ -118,11 +118,24 @@ export function createDriver(ctx: BatchContext, guards: Guards) {
     }
   };
 
+  const displayHint = (): ControlDisplayHint | undefined => {
+    const rotation = (state.lastKnownSnapshot ?? state.initialSnapshot)?.rotation;
+    if (rotation !== null && rotation !== undefined) return { rotation };
+    const context = state.baseWindowContext;
+    if (!context || context.hasConflictingRotations) return undefined;
+    for (const entry of context.displayRotations) {
+      const match = /:(?:default|0)#\d+=([0-3])$/.exec(entry);
+      if (match) return { rotation: Number(match[1]) };
+    }
+    return undefined;
+  };
+
   const sendTap = async (
     i: number, type: UiAction["type"], session: FastUiSession | null, x: number, y: number,
   ): Promise<string> => {
     if (session !== null) {
-      await runOnScrcpySession(session, i, type, active => active.tap(x, y));
+      const hint = displayHint();
+      await runOnScrcpySession(session, i, type, active => hint ? active.tap(x, y, hint) : active.tap(x, y));
       return `scrcpy:tap(${x},${y})`;
     }
     const cmd = buildShellCommand(["input", "tap", String(x), String(y)]);
@@ -133,10 +146,10 @@ export function createDriver(ctx: BatchContext, guards: Guards) {
 
   const sendSwipe = async (
     i: number, type: "swipe" | "scrollToText", session: FastUiSession | null,
-    coords: [number, number, number, number], durationMs?: number,
+    coords: [number, number, number, number], durationMs?: number, hint = displayHint(),
   ): Promise<string> => {
     if (session !== null) {
-      await runOnScrcpySession(session, i, type, active => active.swipe(...coords, durationMs));
+      await runOnScrcpySession(session, i, type, active => active.swipe(...coords, durationMs, hint));
       const [x1, y1, x2, y2] = coords;
       return `scrcpy:swipe(${x1},${y1}->${x2},${y2},${durationMs ?? DEFAULT_SWIPE_DURATION_MS}ms)`;
     }

@@ -611,7 +611,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       expect(act?.description).toMatch(/avoid fixed wait/i);
       expect(act?.description).toContain("auto-settle");
       expect(act?.inputSchema.properties).toMatchObject({
-        actions: { description: expect.stringMatching(/scrollToText.*tapAndWaitChange/) },
+        actions: { description: expect.stringMatching(/tap, type, swipe, key, wait, .*scrollToText.*tapAndWaitChange/) },
         settleTimeoutMs: { description: expect.stringMatching(/auto-settle.*0 to skip/) },
       });
       expect(inspect?.description).toContain("thenSnapshot=true");
@@ -1097,6 +1097,30 @@ describe("Palmo MCP server (stdio tools contract)", () => {
     }
   });
 
+  it("uses maxNodes to validate a ref and hash without returning a snapshot", async () => {
+    const { transport } = createMockTransport();
+    const { client, close } = await connectTestClient({ transport });
+    try {
+      const tree = await client.callTool({ name: "ui_snapshot", arguments: { maxNodes: 1 } });
+      const snapshot = getSingleTextJson(tree) as { stateHash: string };
+      expect(snapshot).toMatchObject({ truncated: true, elementCount: 1, stateHash: expect.any(String) });
+      const result = await client.callTool({
+        name: "ui_act",
+        arguments: {
+          actions: [{ type: "tap", ref: "e1" }],
+          maxNodes: 1,
+          expectedStateHash: snapshot.stateHash,
+        },
+      });
+      expect(result.isError).not.toBe(true);
+      const payload = getSingleTextJson(result);
+      expect(payload).toMatchObject({ executedCount: 1, initialStateHash: snapshot.stateHash });
+      expect(payload).not.toHaveProperty("snapshot");
+    } finally {
+      await close();
+    }
+  });
+
   it("executes ui_snapshot (snapshot + native image screenshot) and ui_act with strict guard and staleness checks", async () => {
     const { transport, state } = createMockTransport();
     const { client, close } = await connectTestClient({ transport });
@@ -1415,8 +1439,17 @@ describe("Palmo MCP server (stdio tools contract)", () => {
         { name: "ui_snapshot", arguments: { mode: "snapshot", maxDimension: 640 } },
         { name: "ui_snapshot", arguments: { mode: "screenshot", maxNodes: 10 } },
         { name: "ui_snapshot", arguments: { mode: "screenshot", format: "compact" } },
+        { name: "ui_snapshot", arguments: { format: "full", sinceStateHash: "hash" } },
+        { name: "ui_act", arguments: { actions: [{ type: "key", key: "HOME" }], delta: true } },
+        { name: "ui_act", arguments: { actions: [{ type: "key", key: "HOME" }], delta: true, thenSnapshot: true, format: "full" } },
         { name: "ui_snapshot", arguments: { mode: "screenshot", sinceStateHash: "hash" } },
         { name: "ui_snapshot", arguments: { sinceStateHash: "   " } },
+        ...[{ guardMode: "strict" }, { format: "compact" }, { settleTimeoutMs: 0 }].map(options => ({
+          name: "app_manage", arguments: { action: "launch", packageName: "com.example.user", ...options },
+        })),
+        ...[{ format: "compact" }, { settleTimeoutMs: 0 }].map(options => ({
+          name: "ui_act", arguments: { actions: [{ type: "wait", ms: 1 }], ...options },
+        })),
         { name: "ui_act", arguments: { actions: [] } },
         { name: "ui_act", arguments: { actions: [{ type: "tap" }] } },
       ];
@@ -2681,7 +2714,7 @@ describe("Phase 4 launch and snapshot deltas", () => {
     try {
       const launch = (thenSnapshot: boolean) => client.callTool({
         name: "app_manage",
-        arguments: { action: "launch", packageName: "com.example.user", thenSnapshot, settleTimeoutMs: 0 },
+        arguments: { action: "launch", packageName: "com.example.user", thenSnapshot, ...(thenSnapshot ? { settleTimeoutMs: 0 } : {}) },
       });
       const target = { serial: "EMU-001", device: "EMU-001", launched: true };
       expect(getSingleTextJson(await launch(false))).toMatchObject(target);
@@ -2749,7 +2782,7 @@ describe("Phase 4 launch and snapshot deltas", () => {
       expect(await snapshot({ sinceStateHash: stateHash })).toMatchObject(delta);
       expect(await snapshot({ sinceStateHash: "unknown" })).toMatchObject({ deltaFallback: "hash_mismatch" });
       expect(await snapshot({ sinceStateHash: stateHash, maxNodes: 5 })).toMatchObject({ deltaFallback: "cache_miss" });
-      expect(await snapshot({ sinceStateHash: stateHash, format: "full" })).toMatchObject({
+      expect(await snapshot({ format: "full" })).toMatchObject({
         elements: expect.arrayContaining([expect.objectContaining({ ref: "e1" })]),
       });
       state.uiXml = SAMPLE_UI_XML_AFTER;

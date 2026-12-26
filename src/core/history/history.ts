@@ -1,3 +1,4 @@
+import { invalidateAppResolveCache } from "../apps/apps.js";
 import { randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -1406,7 +1407,15 @@ export async function undoHistory(
         continue;
       }
 
-      const res = await transport.shell(targetSerial, step.command);
+      let res;
+      try {
+        res = await transport.shell(targetSerial, step.command);
+      } finally {
+        if (step.entry.type === "package_disable" || step.entry.type === "package_uninstall_system" ||
+            step.entry.type === "package_suspend") {
+          invalidateAppResolveCache(transport, targetSerial);
+        }
+      }
       if (res.truncated) {
         throw new PalmoError({
           code: "UNDO_STEP_FAILED",

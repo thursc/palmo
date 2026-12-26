@@ -11,6 +11,7 @@ import type {
 } from "../../src/core/adb/transport.js";
 import { runDebloat } from "../../src/core/apps/debloat.js";
 import type { UadCatalog } from "../../src/core/apps/uad.js";
+import { resolveAppPackageByQuery } from "../../src/core/apps/apps.js";
 import { HistoryStore, undoHistory } from "../../src/core/history/history.js";
 import { PalmoError } from "../../src/core/types.js";
 
@@ -373,6 +374,25 @@ describe("runDebloat (safety invariants & HistoryStore integration)", () => {
     expect(commands.some((c) => c.includes("unlisted"))).toBe(false);
   });
 
+  it.each(["disable", "undo"])("invalidates resolution when the first %s throws", async phase => {
+    const store = new HistoryStore({ dataDir: createTempDataDir() });
+    const { transport } = makeDebloatTransport({
+      oem: "google",
+      installedLines: ["package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1"],
+      onMutate: cmd => {
+        if (phase === "disable" || cmd.includes("'enable'")) throw new Error("first mutation failed");
+        return { stdout: "Package com.oem.bloat1 new state: disabled-user", stderr: "", exitCode: 0, truncated: false };
+      },
+    });
+    const apply = () => runDebloat(transport, SAMPLE_CATALOG, store, { dryRun: false });
+    const record = phase === "undo" ? await apply() : undefined;
+    const resolve = () => resolveAppPackageByQuery(transport, undefined, "com.oem.bloat1");
+    await resolve();
+    expect((await resolve()).cached).toBe(true);
+    await expect(record ? undoHistory(transport, store, record.historyId!) : apply()).rejects.toThrow("first mutation failed");
+    expect((await resolve()).cached).toBe(false);
+  });
+
   it("enforces system APK path for action=uninstall and integrates end-to-end with undoHistory", async () => {
     const dataDir = createTempDataDir();
     const store = new HistoryStore({ dataDir });
@@ -392,6 +412,9 @@ describe("runDebloat (safety invariants & HistoryStore integration)", () => {
       ],
     });
 
+    const resolve = () => resolveAppPackageByQuery(transport, undefined, "com.oem.bloat1");
+    await resolve();
+    expect((await resolve()).cached).toBe(true);
     const result = await runDebloat(transport, SAMPLE_CATALOG, store, {
       dryRun: false,
       action: "uninstall",
@@ -416,6 +439,8 @@ describe("runDebloat (safety invariants & HistoryStore integration)", () => {
     expect(commands.some((c) => c.includes("com.oem.updated.bloat"))).toBe(false);
     expect(commands.some((c) => c.includes("com.user.recommended"))).toBe(false);
 
+    expect((await resolve()).cached).toBe(false);
+    expect((await resolve()).cached).toBe(true);
     // Verify HistoryStore round-trip with undoHistory (reverse order!)
     commands.length = 0;
     const undoRes = await undoHistory(transport, store, result.historyId ?? "");
@@ -424,6 +449,34 @@ describe("runDebloat (safety invariants & HistoryStore integration)", () => {
       "'cmd' 'package' 'install-existing' '--user' '0' 'com.oem.bloat2'",
       "'cmd' 'package' 'install-existing' '--user' '0' 'com.oem.bloat1'",
     ]);
+    expect((await resolve()).cached).toBe(false);
+  });
+
+  it("invalidates package resolution when undo fails after a successful enable", async () => {
+    const store = new HistoryStore({ dataDir: createTempDataDir() });
+    const { transport, commands } = makeDebloatTransport({
+      oem: "google",
+      installedLines: [
+        "package:/system/app/Bloat1/Bloat1.apk=com.oem.bloat1",
+        "package:/system/app/Bloat2/Bloat2.apk=com.oem.bloat2",
+      ],
+      onMutate: cmd => {
+        const pkg = cmd.includes("bloat1") ? "com.oem.bloat1" : "com.oem.bloat2";
+        const enable = cmd.includes("'enable'");
+        if (enable && pkg === "com.oem.bloat1") throw new Error("enable failed");
+        return {
+          stdout: "Package " + pkg + " new state: " + (enable ? "enabled" : "disabled-user"),
+          stderr: "", exitCode: 0, truncated: false,
+        };
+      },
+    });
+    const result = await runDebloat(transport, SAMPLE_CATALOG, store, { dryRun: false });
+    const resolve = () => resolveAppPackageByQuery(transport, undefined, "com.oem.bloat1");
+    await resolve();
+    expect((await resolve()).cached).toBe(true);
+    await expect(undoHistory(transport, store, result.historyId!)).rejects.toThrow("enable failed");
+    expect(commands.filter(cmd => cmd.includes("'enable'"))).toHaveLength(2);
+    expect((await resolve()).cached).toBe(false);
   });
 
   it("allows explicit --packages to evaluate a UAD Recommended user app for disable while still blocking uninstall", async () => {
@@ -503,6 +556,7 @@ describe("runDebloat (safety invariants & HistoryStore integration)", () => {
         return { stdout: "", stderr: "", exitCode: 0, truncated: false };
       },
     });
+    await resolveAppPackageByQuery(transport, undefined, "com.oem.bloat1");
 
     let caughtMessage = "";
     try {
@@ -522,6 +576,7 @@ describe("runDebloat (safety invariants & HistoryStore integration)", () => {
     ]);
     expect(caughtMessage).toContain(partialRecord?.id ?? "");
 
+    expect((await resolveAppPackageByQuery(transport, undefined, "com.oem.bloat1")).cached).toBe(false);
     // Verify palmo undo reverts the partial change cleanly
     commands.length = 0;
     const undoRes = await undoHistory(transport, store, partialRecord?.id ?? "");
@@ -1004,6 +1059,9 @@ describe("runDebloat (safety invariants & HistoryStore integration)", () => {
       { type: "package_suspend", pkg: "com.oem.updated.bloat", previousState: "unsuspended" },
     ]);
 
+    const resolve = () => resolveAppPackageByQuery(transport, undefined, "com.oem.bloat1");
+    await resolve();
+    expect((await resolve()).cached).toBe(true);
     commands.length = 0;
     const undoRes = await undoHistory(transport, store, applyRes.historyId!);
     expect(undoRes.revertedCount).toBe(2);
@@ -1011,6 +1069,7 @@ describe("runDebloat (safety invariants & HistoryStore integration)", () => {
       "'pm' 'unsuspend' '--user' '0' 'com.oem.updated.bloat'",
       "'pm' 'unsuspend' '--user' '0' 'com.oem.bloat1'",
     ]);
+    expect((await resolve()).cached).toBe(false);
   });
 
   it("fails action=suspend when exitCode is 0 but HyperOS/Android prints new suspended state: false (proven no-effect, zero false history)", async () => {

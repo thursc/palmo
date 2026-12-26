@@ -1,3 +1,4 @@
+import { resolveAppPackageByQuery } from "../../src/core/apps/apps.js";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -1595,6 +1596,26 @@ describe("Security invariants, UAD Unsafe, pre-write history, & partial failure"
     ).rejects.toMatchObject({ code: "PROFILE_STEP_FAILED", retryable: false });
 
     expect(await store.list()).toEqual([]);
+  });
+
+  it.each([false, true])("invalidates resolution on first profile disable (throws=%s)", async fails => {
+    const store = new HistoryStore({ dataDir: createTempDir() });
+    const pkg = "com.example.enabled";
+    const { transport } = makeStatefulMockDevice({
+      installedPackages: { [pkg]: "/system/app/Enabled/Enabled.apk" },
+      onWriteCommand: () => {
+        if (fails) throw new Error("first disable failed");
+        return undefined;
+      },
+    });
+    const resolve = () => resolveAppPackageByQuery(transport, undefined, pkg);
+    await resolve();
+    expect((await resolve()).cached).toBe(true);
+    const result = applyProfile(transport, { name: "disable", packages: { disable: [pkg] } }, store,
+      { dryRun: false, uadCatalog: DEFAULT_TEST_UAD_CATALOG });
+    if (fails) await expect(result).rejects.toThrow("first disable failed");
+    else await result;
+    expect((await resolve()).cached).toBe(false);
   });
 
   it.each([

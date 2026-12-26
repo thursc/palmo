@@ -279,7 +279,7 @@ export function formatHelpText(version = getPackageVersion()): string {
     "  diag                     Show structured diagnostics (battery, wakelocks, RAM, storage)",
     "  apps                     List installed apps ([--user|--system|--disabled] [--query <text>])",
     "  install <apk>            Install a local .apk file onto the device",
-    "  launch <pkg> | --query <text>  Launch by package or unambiguous app search",
+    "  launch <pkg> | --query <text> [--then-snapshot] [--settle-timeout-ms <ms>]  Launch by package or search",
     "  stop <pkg>               Force-stop an app by package name",
     "  open-url <url>           Open an http:// or https:// URL on the device",
     "  uad sync                 Download/update UAD-ng catalog into local cache (outside Git)",
@@ -291,7 +291,7 @@ export function formatHelpText(version = getPackageVersion()): string {
     "  undo <id>                Revert recorded changes from history/<id>.json in reverse order",
     "  snap                     UI tree + stateHash (text; --json full; --json --compact concise)",
     "  screenshot               Capture an on-demand PNG screenshot ([--out <file.png>])",
-    "  act                      Execute a UI action batch (--actions '<json>|-' or --actions-file <path>)",
+    "  act [--then-snapshot]    Execute a UI action batch (--actions '<json>|-' or --actions-file <path>)",
     "  mcp                      Start the stdio-only MCP server (10 tools, JSON-RPC on stdio)",
     "",
     "Storage Subcommands (/sdcard sandbox, dry-run by default for mutations):",
@@ -307,7 +307,7 @@ export function formatHelpText(version = getPackageVersion()): string {
     "  --mode <strict|open>     Storage guard mode for trash|move (default: strict)",
     "",
     "UI Options (snap, screenshot, act, launch):",
-    "  --mode <strict|open>     Privacy guard for snap, screenshot and act (default: strict)",
+    "  --mode <strict|open>     Privacy guard for snap, screenshot, act and launch --then-snapshot (default: strict)",
     "  --driver <auto|adb|scrcpy> Fast-path driver for act/screenshot (default: auto)",
     "  --lock-ui                Block UI access in strict mode unless --allow-ui is also set",
     "  --allow-ui               Explicitly unlock UI access when --lock-ui is enabled",
@@ -318,12 +318,12 @@ export function formatHelpText(version = getPackageVersion()): string {
     "  --then-snapshot          Return a settled snapshot after launch or act",
     "  --settle-timeout-ms <ms> Set auto-settle budget for launch/act (0..10000, 0 disables)",
     "  --max-dimension <px>     Screenshot only: longest PNG edge (1..16384, default 1280)",
-    "  --max-nodes <n>          Tree node limit (snap, act; default 200)",
-    "  --format <compact|full|delta>  JSON tree format (snap, act --then-snapshot)",
+    "  --max-nodes <n>          Tree node limit (snap, act, launch --then-snapshot; default 200)",
+    "  --format <compact|full|delta>  JSON tree (snap, act --then-snapshot, launch --then-snapshot without delta)",
     "  --since-state-hash <hash>  Request JSON delta from in-memory history (snap, act --then-snapshot)",
     "  --delta                  Alias for --format delta; requires --since-state-hash",
     "                           A fresh process returns compact with deltaFallback=cache_miss",
-    "  --compact                Emit compact snapshot JSON when used with --json (snap, act)",
+    "  --compact                Compact tree with --json (snap, act or launch --then-snapshot)",
     "",
     "Profile Options (apply):",
     "  --dry-run                Preview profile diff without modifying the device",
@@ -345,6 +345,15 @@ export function formatHelpText(version = getPackageVersion()): string {
     "  -v, --version            Show the CLI version",
     "",
     "Environment:",
+    "  PALMO_DATA_DIR           Directory for history, catalogs and cached tools",
+    "  PALMO_ADB_PATH           ADB executable for server startup",
+    "  PALMO_SCRCPY_SERVER_PATH Local scrcpy server file",
+    "  PALMO_FFMPEG_PATH        FFmpeg executable for scrcpy screenshots",
+    "  PALMO_DEVICE             Default device serial when --device is omitted",
+    "  PALMO_FORCE_STRICT       Set 1 to enforce strict privacy mode",
+    "  PALMO_UI_DAEMON          Resident UI daemon (auto, on, off)",
+    "  PALMO_UI_DAEMON_PATH     Path to the UI daemon DEX",
+    "  PALMO_UI_DAEMON_SHA256   Expected SHA-256 of the daemon DEX",
     "  PALMO_PERSISTENT_SHELL   Set off, 0 or false to disable persistent ADB shell reuse",
     "",
   ].join("\n");
@@ -1257,20 +1266,21 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     });
   }
 
-  if (uiMode !== undefined && !UI_COMMANDS.has(command) && !isStorageMutation) {
+  const launchSnapshot = command === "launch" && thenSnapshot;
+  if (uiMode !== undefined && !UI_COMMANDS.has(command) && !isStorageMutation && !launchSnapshot) {
     throw new PalmoError({
       code: "INVALID_ARGUMENTS",
       message:
-        'Option "--mode" is only valid for "palmo snap", "palmo screenshot", "palmo act", "palmo storage trash", and "palmo storage move".',
+        'Option "--mode" requires snap, screenshot, act, launch --then-snapshot, storage trash or storage move.',
       retryable: false,
     });
   }
 
-  if ((lockUi || allowUi) && !UI_COMMANDS.has(command)) {
+  if ((lockUi || allowUi) && !UI_COMMANDS.has(command) && !launchSnapshot) {
     throw new PalmoError({
       code: "INVALID_ARGUMENTS",
       message:
-        'UI guard options (--lock-ui, --allow-ui) are only valid for "palmo snap", "palmo screenshot", and "palmo act".',
+        'UI guard options require snap, screenshot, act or launch --then-snapshot.',
       retryable: false,
     });
   }
@@ -1319,8 +1329,12 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 
   const wantsDelta = delta || uiFormat === "delta" || sinceStateHash !== undefined;
   const explicitFormat = wantsDelta || uiFormat !== undefined;
-  if ((uiCompact || explicitFormat || maxNodes !== undefined) && command !== "snap" && command !== "act") {
-    invalidOption("--compact, --format, --delta, --since-state-hash and --max-nodes require snap or act.");
+  const hasSnapshotFormatFlag = explicitFormat || uiCompact;
+  if ((hasSnapshotFormatFlag || maxNodes !== undefined) && command !== "snap" && command !== "act" && !launchSnapshot) {
+    invalidOption("Snapshot options require snap, act or launch --then-snapshot.");
+  }
+  if (launchSnapshot && wantsDelta) {
+    invalidOption("Delta snapshots require snap or act --then-snapshot.");
   }
   if (maxDimension !== undefined && command !== "screenshot") {
     invalidOption("--max-dimension requires screenshot.");
@@ -1332,14 +1346,14 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       (uiFormat === "full" && (uiCompact || wantsDelta))) {
     invalidOption("Conflicting snapshot formats.");
   }
-  if (explicitFormat && command === "act" && !thenSnapshot) {
+  if (hasSnapshotFormatFlag && command === "act" && !thenSnapshot) {
     invalidOption("An explicit act snapshot format requires --then-snapshot.");
   }
   if ((thenSnapshot || settleTimeoutMs !== undefined) && command !== "act" && command !== "launch") {
     invalidOption("--then-snapshot and --settle-timeout-ms require launch or act.");
   }
-  if (command === "launch" && settleTimeoutMs !== undefined && !thenSnapshot) {
-    invalidOption("launch --settle-timeout-ms requires --then-snapshot.");
+  if (settleTimeoutMs !== undefined && !thenSnapshot) {
+    invalidOption("--settle-timeout-ms requires --then-snapshot.");
   }
   const hasActOnlyFlags =
     actActionsJson !== undefined ||
@@ -1565,7 +1579,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   if (command === "scrcpy") {
     parsedResult.scrcpyForce = scrcpyForceFlag;
   }
-  if (UI_COMMANDS.has(command)) {
+  if (UI_COMMANDS.has(command) || launchSnapshot) {
     parsedResult.uiMode = uiMode ?? "strict";
     parsedResult.lockUi = lockUi;
     parsedResult.allowUi = allowUi;
@@ -1573,7 +1587,7 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   if ((command === "act" || command === "screenshot") && uiDriver !== undefined) {
     parsedResult.uiDriver = uiDriver;
   }
-  if (uiCompact || uiFormat === "compact") parsedResult.uiCompact = true;
+  if (uiCompact || uiFormat === "compact" || (launchSnapshot && !explicitFormat)) parsedResult.uiCompact = true;
   if (sinceStateHash !== undefined) parsedResult.sinceStateHash = sinceStateHash;
   if (maxNodes !== undefined) parsedResult.maxNodes = maxNodes;
   if (maxDimension !== undefined) parsedResult.maxDimension = maxDimension;
@@ -2616,6 +2630,8 @@ export async function runCli(
       const mcpOpts: {
         createTransport?: () => AdbTransport;
         createScrcpyManager?: () => ScrcpySessionManager;
+        createUiDaemonManager?: () => UiDaemonManager;
+        snapshotCache?: UiSnapshotCache;
         dataDir?: string;
         env?: NodeJS.ProcessEnv;
         fetchImpl?: typeof fetch;
@@ -2626,6 +2642,8 @@ export async function runCli(
       if (deps.createScrcpyManager !== undefined) {
         mcpOpts.createScrcpyManager = deps.createScrcpyManager;
       }
+      if (deps.createUiDaemonManager !== undefined) mcpOpts.createUiDaemonManager = deps.createUiDaemonManager;
+      if (deps.snapshotCache !== undefined) mcpOpts.snapshotCache = deps.snapshotCache;
       if (deps.dataDir !== undefined) {
         mcpOpts.dataDir = deps.dataDir;
       }
@@ -3072,6 +3090,7 @@ export async function runCli(
         snapshot = await captureSettledUiSnapshot(transport, result.serial, {
           ...options,
           expectedPackage: result.packageName,
+          ...(parsed.maxNodes !== undefined ? { maxNodes: parsed.maxNodes } : {}),
           settleTimeoutMs: parsed.settleTimeoutMs ?? DEFAULT_LAUNCH_SETTLE_TIMEOUT_MS,
           guardOptions: buildCliUiGuardOptions(parsed, deps.env),
           snapshotCache,
@@ -3081,7 +3100,7 @@ export async function runCli(
       const output = {
         ...result,
         ...(resolved ? { matchedQuery: resolved.query } : {}),
-        ...(snapshot ? { snapshot: formatCompactUiSnapshot(snapshot) } : {}),
+        ...(snapshot ? { snapshot: formatCliSnapshot(snapshot, parsed, snapshotCache) } : {}),
       };
       return {
         exitCode: 0,

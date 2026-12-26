@@ -191,7 +191,24 @@ function isSamePreFocusedEditable(
   // both positions to remain distinct and a unique field under the tap in both trees.
   if (prev.resourceId.length === 0 && candidate.resourceId.length === 0) {
     if (prev.text === candidate.text && prev.contentDesc === candidate.contentDesc) {
-      if (prev.text || prev.contentDesc) return true;
+      const sameField = (el: UiElement) => el.editable && el.class === prev.class && !el.resourceId &&
+        el.text === prev.text && el.contentDesc === prev.contentDesc;
+      if (preTapElements.filter(sameField).length !== postTapElements.filter(sameField).length) {
+        return true;
+      }
+      // Scrolling can replace a row while preserving the field count and positions.
+      const triggerStayed = postTapElements.some(el =>
+        el.text === tappedTarget.text && el.contentDesc === tappedTarget.contentDesc &&
+        areEditableElementsWithinGeometry(tappedTarget, el));
+      if (!triggerStayed) return true;
+      const sameTrigger = (el: UiElement) =>
+        el.class === tappedTarget.class && el.resourceId === tappedTarget.resourceId &&
+        el.text === tappedTarget.text && el.contentDesc === tappedTarget.contentDesc;
+      if ((prev.text || prev.contentDesc) &&
+          (preTapElements.filter(sameTrigger).length !== 1 ||
+           postTapElements.filter(sameTrigger).length !== 1)) {
+        return true;
+      }
       const underTap = (el: UiElement) =>
         el.editable && el.bounds.left <= tappedTarget.center.x && tappedTarget.center.x < el.bounds.right &&
         el.bounds.top <= tappedTarget.center.y && tappedTarget.center.y < el.bounds.bottom;
@@ -200,10 +217,10 @@ function isSamePreFocusedEditable(
       const original = before[0];
       const oldFields = postTapElements.filter(el => el.editable && areEditableElementsWithinGeometry(prev, el));
       return !(
-        before.length === 1 && original && !original.focused && !original.text && !original.contentDesc &&
+        before.length === 1 && original && !original.focused && sameField(original) &&
         areEditableElementsWithinGeometry(original, candidate) &&
         after.length === 1 && after[0] === candidate &&
-        oldFields.length === 1 && !oldFields[0]!.focused &&
+        oldFields.length === 1 && sameField(oldFields[0]!) && !oldFields[0]!.focused &&
         postTapElements.filter(el => el.editable && el.focused).length === 1
       );
     }

@@ -27,7 +27,7 @@ import { type Semantic } from "./semantic.js";
 export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, semantic: Semantic) {
   const { transport, device, options, expectedStateHash, requestedDriver, sleepImpl, shellOpts, snapshotOpts, state } = ctx;
   const { ensureGuardFresh, ensurePreMutationHashUnchanged, resolveRefElement } = guards;
-  const { acquireScrcpySession, runOnScrcpySession } = driver;
+  const { acquireScrcpySession, runOnScrcpySession, sendTap } = driver;
   const { captureLiveSemanticSnapshot } = semantic;
 
   const TYPE_INTO_EDITABLE_FOCUS_TIMEOUT_MS = 600;
@@ -107,7 +107,7 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
           });
           attempt += 1;
           assertFocusWaitWindowContext(settled.windowContext, preTapWindowContext, stepIndex);
-          state.lastKnownElements = settled.snapshot.elements;
+          state.lastKnownSnapshot = settled.snapshot;
           state.guardFresh = !settled.contextChangedDuringCapture;
           const focusedEditable = findValidFocusedEditable(
             settled.snapshot.elements,
@@ -170,7 +170,7 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
         return null;
       }
       assertFocusWaitWindowContext(polled.windowContext, preTapWindowContext, stepIndex);
-      state.lastKnownElements = polled.snapshot.elements;
+      state.lastKnownSnapshot = polled.snapshot;
       state.guardFresh = !polled.contextChangedDuringCapture;
       const focusedEditable = findValidFocusedEditable(
         polled.snapshot.elements,
@@ -236,7 +236,7 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
       target = (await resolveRefElement(action.ref, i, "typeInto")).element;
       await ensureGuardFresh(i, "typeInto", action.ref);
       preTapElements =
-        state.lastKnownElements.length > 0 ? state.lastKnownElements : state.initialSnapshot?.elements ?? [];
+        state.lastKnownSnapshot?.elements ?? state.initialSnapshot?.elements ?? [];
       preTapFocusedEditables = preTapElements.filter((el) => el.editable && el.focused);
       preTapWindowContext = state.lastKnownWindowContext ?? state.baseWindowContext;
     } else {
@@ -271,7 +271,7 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
       if (action.ref !== undefined) {
         target = (await resolveRefElement(action.ref, i, "typeInto")).element;
         preTapElements =
-          state.lastKnownElements.length > 0 ? state.lastKnownElements : state.initialSnapshot?.elements ?? [];
+          state.lastKnownSnapshot?.elements ?? state.initialSnapshot?.elements ?? [];
         preTapFocusedEditables = preTapElements.filter((el) => el.editable && el.focused);
         preTapWindowContext = state.lastKnownWindowContext ?? state.baseWindowContext;
       } else {
@@ -297,20 +297,7 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
       await ensureGuardFresh(i, "typeInto", action.ref ?? target.ref, state.hasMutated);
     }
 
-    if (focusSessionResult.session !== null) {
-      await runOnScrcpySession(focusSessionResult.session, i, "typeInto", (session) =>
-        session.tap(target.center.x, target.center.y),
-      );
-    } else {
-      const focusCmd = buildShellCommand([
-        "input",
-        "tap",
-        String(target.center.x),
-        String(target.center.y),
-      ]);
-      const focusRes = await transport.shell(device.serial, focusCmd, shellOpts);
-      assertInputCommandSucceeded(focusRes, i, "typeInto", state.executedSteps.length);
-    }
+    await sendTap(i, "typeInto", focusSessionResult.session, target.center.x, target.center.y);
 
     state.mutated();
 
@@ -416,20 +403,7 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
         await ensureGuardFresh(i, "type", action.ref);
       }
 
-      if (focusResult.session !== null) {
-        await runOnScrcpySession(focusResult.session, i, "type", (session) =>
-          session.tap(element.center.x, element.center.y),
-        );
-      } else {
-        const focusCmd = buildShellCommand([
-          "input",
-          "tap",
-          String(element.center.x),
-          String(element.center.y),
-        ]);
-        const focusRes = await transport.shell(device.serial, focusCmd, shellOpts);
-        assertInputCommandSucceeded(focusRes, i, "type", state.executedSteps.length);
-      }
+      await sendTap(i, "type", focusResult.session, element.center.x, element.center.y);
 
       state.mutated();
     } else {
