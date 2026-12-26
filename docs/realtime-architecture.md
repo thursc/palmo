@@ -94,7 +94,7 @@ bash android-helper/build-dex.sh
 - The experimental persistent H.264 decoder from Phase 2 (`src/core/ui/video-decoder.ts`, `PALMO_PERSISTENT_DECODER`) was removed. It was opt-in and was never validated against a live `scrcpy` + `ffmpeg` pipe. `scrcpy` screenshots use one-shot decoding.
 - The UI daemon client (`ui-daemon.ts`) and UI actions (`actions.ts`) were split into submodules without changing their public signatures.
 - `android-helper/build-dex.sh` builds the DEX on Linux and macOS, alongside `build-dex.ps1` on Windows. The npm package ships `android-helper/` sources and scripts, never a built DEX.
-- The MCP `tools/list` payload was trimmed to stay under 15,000 bytes, and the CLI gained matching `launch`, `snap` and `act` options.
+- The MCP `tools/list` payload was trimmed from 19,599 to 14,042 bytes, and the CLI gained matching `launch`, `snap` and `act` options.
 
 ### Smart settle
 

@@ -14,13 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scrollToText` searches beyond the visible screen. `tapAndWaitChange` checks for a change after a tap. Both keep strict guard checks at each step.
 - Sequential ADB shell commands can reuse a persistent channel. Set `PALMO_PERSISTENT_SHELL=off` to disable it. Sent commands are never replayed automatically.
 - `android-helper/build-dex.sh` builds `palmo-ui-daemon.dex` on Linux and macOS.
-- CLI parity with MCP: `palmo launch` (`--query`, `--then-snapshot`, `--settle-timeout-ms`) and `palmo snap` / `palmo act` (`--since-state-hash`, `--delta`, `--format`, `--max-nodes`, `--max-dimension`).
+- CLI parity with MCP: `palmo launch` (`--query`, `--then-snapshot`, `--settle-timeout-ms`) and `palmo snap` / `palmo act` (`--since-state-hash`, `--delta`, `--format`, `--max-nodes`; on `act`, `--format` and `--since-state-hash` require `--then-snapshot`). `--max-dimension` stays exclusive to `palmo screenshot`. The CLI delta cache is in memory per process, so a new invocation can return `deltaFallback: "cache_miss"`.
 - The npm package ships `android-helper/` sources, build scripts and README (no built DEX). CI validates packaging with `npm pack --dry-run`.
 
 ### Changed
 - MCP guidance now starts single-device flows with one launch call. With `thenSnapshot: true`, launch waits up to 5 seconds and `ui_act` automatically settles after navigation, taps or submit for up to 2.5 seconds. Set `settleTimeoutMs: 0` or use `palmo act --settle-timeout-ms 0` to opt out.
 - `waitSettle` can follow a guarded package transition after `tapText` or a submitted `typeInto`. Previous references expire.
-- The MCP `tools/list` payload is trimmed to stay under 15,000 bytes; the `undo` description now includes `batteryWhitelist` (Doze).
+- The MCP `tools/list` payload shrinks from 19,599 to 14,042 bytes (-28.35%); the `undo` description now includes `batteryWhitelist` (Doze).
 - The UI daemon client and UI actions are split into submodules; public signatures are unchanged.
 
 ### Removed
