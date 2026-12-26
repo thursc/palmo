@@ -3,7 +3,7 @@ name: palmo
 description: Local control, diagnostics, safe debloat, sandboxed storage cleanup, YAML profiles, and lightweight UI automation for any Android device via stdio MCP (10 tools) or the palmo CLI, with no root and no paid services.
 ---
 
-# Palmo v0.5.0 — Android Control & Optimization
+# Palmo v0.5.1 — Android Control & Optimization
 
 Use **Palmo** whenever you need to diagnose, manage apps, optimize, or operate Android phones and tablets over local ADB (`palmo mcp` over `stdio` or the `palmo` CLI).
 

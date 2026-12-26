@@ -7,24 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-25
+
+### Added
+- `android-helper/build-dex.sh` builds `palmo-ui-daemon.dex` on Linux and macOS (Bash 3.2 / POSIX safe) alongside hardened `build-dex.ps1` (numeric `build-tools` sort and atomic swap).
+- CLI parity with MCP: `palmo launch` (`--query`, `--then-snapshot`, `--settle-timeout-ms`, `--mode`, `--lock-ui`, `--allow-ui`, `--format compact|full`, `--max-nodes`), `palmo snap` / `palmo act` (`--since-state-hash`, `--delta`, `--format`, `--max-nodes`), and `palmo screenshot --max-dimension`.
+- The npm package ships `android-helper/` sources, build scripts and README (no built `.dex`/`.sha256` artifacts). CI and publishing run `npm run check:pack` to verify required files and reject build artifacts in `npm pack --dry-run`.
+
+### Changed
+- Reduced the MCP `tools/list` payload from `19,599` to `14,049` bytes (-28.3%), tightened strict argument validation (zero silent ignores on conflicting snapshot/delta flags), and updated the `undo` description to include `batteryWhitelist` (Doze).
+- Modularized `src/core/ui/daemon/*` and `src/core/ui/actions/*` behind stable public facades, wired `ControlDisplayHint` from UI actions to `scrcpy`, and invalidated the fuzzy app cache in `debloat`, `profiles`, and `undo`.
+- Calibrated `assessUiReadiness` (preventing decorative spinners or lone `ScrollView`s from misclassifying screen readiness and keeping loading indicators out of `e1..eN`/`stateHash`), raised the coalesced `strict` guard buffer to `8 MiB` with granular error reporting, and improved `formatDeltaUiSnapshot` spatial/class matching.
+
+### Fixed
+- **Live Android 17 / HyperOS 4:** `guard` ignores `AccessibilityWindowsPopulator` `Display #N: [...]` window-handle lists so connecting `UiDaemon` never triggers false `STALE_UI_STATE`, and cold `UiDaemon` sessions retry brief empty `[0,0,0,0]` stub roots within timeout budget.
+- Preserved `SHELL_TIMEOUT` in `PersistentShell.run()` (with injectable `env` on `TangoAdbTransport`), fixed `NdjsonLineReader` framing and `close()` race, removed `TAB` from `NAVIGATION_KEY`, aligned `navigationStep` and orientation-aware `scrollGesture`, and hardened `isSamePreFocusedEditable` against scrolled repeated row triggers.
+
+### Removed
+- The experimental, unvalidated persistent H.264 decoder (`src/core/ui/video-decoder.ts`, `PALMO_PERSISTENT_DECODER`).
+
 ## [0.5.0] - 2026-12-25
 
 ### Added
 - `UiDaemon` v3 and `assessUiReadiness` check for empty, splash and loading screens before returning settled snapshots.
 - `scrollToText` searches beyond the visible screen. `tapAndWaitChange` checks for a change after a tap. Both keep strict guard checks at each step.
 - Sequential ADB shell commands can reuse a persistent channel. Set `PALMO_PERSISTENT_SHELL=off` to disable it. Sent commands are never replayed automatically.
-- `android-helper/build-dex.sh` builds `palmo-ui-daemon.dex` on Linux and macOS.
-- CLI parity with MCP: `palmo launch` (`--query`, `--then-snapshot`, `--settle-timeout-ms`, `--mode`, `--lock-ui`, `--allow-ui`, `--format compact|full`, `--max-nodes`) and `palmo snap` / `palmo act` (`--since-state-hash`, `--delta`, `--format`, `--max-nodes`; on `act`, `--format` and `--since-state-hash` require `--then-snapshot`). `--max-dimension` stays exclusive to `palmo screenshot`. The CLI delta cache is in memory per process, so a new invocation can return `deltaFallback: "cache_miss"`.
-- The npm package ships `android-helper/` sources, build scripts and README (no built DEX). CI and publishing run `npm run check:pack` to verify required files and reject build artifacts in `npm pack --dry-run`.
 
 ### Changed
 - MCP guidance now starts single-device flows with one launch call. With `thenSnapshot: true`, launch waits up to 5 seconds and `ui_act` automatically settles after navigation, taps or submit for up to 2.5 seconds. Set `settleTimeoutMs: 0` or use `palmo act --settle-timeout-ms 0` to opt out.
 - `waitSettle` can follow a guarded package transition after `tapText` or a submitted `typeInto`. Previous references expire.
-- The MCP `tools/list` payload shrinks from 19,599 to 14,042 bytes (-28.35%); the `undo` description now includes `batteryWhitelist` (Doze).
-- The UI daemon client and UI actions are split into submodules; public signatures are unchanged.
-
-### Removed
-- The experimental, unvalidated persistent H.264 decoder (`src/core/ui/video-decoder.ts`, `PALMO_PERSISTENT_DECODER`).
 
 ## [0.4.0] - 2026-12-25
 
@@ -121,7 +132,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Android 16/17 compatibility for activity/window focus metadata parsing, Toybox `du` per-directory sizing, OEM `settings list` keys, `appops` `Default` mode, and benign `am start` warnings.
 - Automatic fallback to standard ADB when `scrcpy` startup fails under `--driver auto`.
 
-[Unreleased]: https://github.com/thursc/palmo/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/thursc/palmo/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/thursc/palmo/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/thursc/palmo/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/thursc/palmo/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/thursc/palmo/compare/v0.2.0...v0.3.0

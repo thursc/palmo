@@ -1,4 +1,4 @@
-# Palmo v0.5.0
+# Palmo v0.5.1
 
 > Safe, fast, reversible local Android control, diagnostics, safe debloat, sandboxed storage cleanup, declarative YAML profiles, and lightweight UI automation over USB or Wi-Fi ADB — via CLI or `stdio`-only MCP server (10 tools), MIT-licensed, with no root and no companion Android app.
 
