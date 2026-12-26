@@ -33,4 +33,5 @@ jobs:
       - run: npm run lint
       - run: npm run typecheck
       - run: npm run build
+      - run: npm pack --dry-run --ignore-scripts
       - run: npm test

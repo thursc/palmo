@@ -24,6 +24,9 @@
   ],
   "files": [
     "dist",
+    "android-helper",
+    "!android-helper/dist/**",
+    "!android-helper/**/*.dex",
     "docs",
     "policies",
     "profiles/examples",

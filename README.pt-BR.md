@@ -18,14 +18,14 @@ CLI local, servidor MCP `stdio` (10 ferramentas) e skill portável para diagnost
 Dar `adb shell` livre para um agente de IA funciona para comandos pontuais de desenvolvimento (`adb logcat`), mas traz riscos e gargalos reais em aparelhos do dia a dia:
 
 1. **Limites de segurança fora do prompt.** Com `adb shell` solto, um agente confuso ou enganado por texto na tela pode ler códigos 2FA nas notificações, tirar print de apps bancários, rodar `rm -rf /sdcard/DCIM`, abrir links `tel:` ou desativar pacotes críticos de fabricante causando bootloop. O Palmo aplica guarda `strict` *fail-closed* (travável no host via `PALMO_FORCE_STRICT=1`), listas anti-bootloop por OEM, URLs restritas a `http(s)` e quarentena reversível em `/sdcard/.palmo-trash/`, sem `rm -rf`.
-2. **Menor latência e menos tokens na automação de tela.** Um `uiautomator dump` cru devolve `100–250 KB` de XML que estoura o limite de resposta do MCP e obriga scripts extras de parsing, enquanto `adb shell input` leva `~400–800 ms` por ação e quebra acentos. O Palmo devolve árvores compactas `< 4 KB` (`e1..eN`) direto na resposta, reaproveita cache verificado pelo guarda entre ações consecutivas, executa lotes multi-passo e injeta toques/texto Unicode em `< 50 ms` no canal aquecido do `scrcpy`.
+2. **Menor latência e menos tokens na automação de tela.** Um `uiautomator dump` cru devolve `100–250 KB` de XML que estoura o limite de resposta do MCP e obriga scripts extras de parsing, enquanto `adb shell input` leva `~400–800 ms` por ação e quebra acentos. O Palmo devolve árvores compactas `< 4 KB` (`e1..eN`) direto na resposta, reaproveita cache verificado pelo guarda entre ações consecutivas, executa lotes multi-passo e injeta toques/texto Unicode no canal aquecido do `scrcpy`, normalmente em `< 50 ms` (a atualização periódica da geometria da tela soma uma ida e volta ao ADB).
 3. **Alterações reversíveis e verificação pós-reboot.** Comandos shell avulsos não deixam rastro para desfazer. O Palmo simula antes com `--dry-run`, grava histórico pré-mutação antes de alterar, reverte na ordem inversa exata com `palmo undo <historyId>` e verifica aderência após reiniciar com `palmo verify`.
 4. **Pegadinhas reais de Android 11–17 e OEMs resolvidas uma única vez.** Escopo `--user 0` (evitando `SecurityException` de Pasta Segura / perfil de trabalho), parser de foco do Android 16/17, contorno do `du` do Toybox sob `Permission denied` e análise híbrida de armazenamento via `MediaStore` + `dumpsys diskstats` que termina em segundos em vez de dar timeout no FUSE em aparelhos de 256–512 GB.
 
 | Tarefa | `adb` puro | `palmo` |
 | :--- | :--- | :--- |
 | **Ler a tela (UI)** | `100–250 KB` de XML cru + scripts de parsing | **`< 4 KB`** compacto (`e1..eN`) inline + cache verificado |
-| **Toques, texto e lotes** | `~400–800 ms`/ação via `adb input`, limitado a ASCII | **`< 50 ms`** no canal `scrcpy`, Unicode completo e lotes multi-passo |
+| **Toques, texto e lotes** | `~400–800 ms`/ação via `adb input`, limitado a ASCII | Normalmente **`< 50 ms`** no canal `scrcpy` aquecido, Unicode completo e lotes multi-passo |
 | **Privacidade e segurança** | Nenhuma — depende de o modelo não errar | **Guarda `strict` *fail-closed***, `PALMO_FORCE_STRICT=1`, zero `rm -rf` |
 | **Debloat e perfis YAML** | Chute manual de pacotes, sem rollback | **UAD-ng + listas anti-bootloop por OEM**, `--dry-run`, `undo` e `verify` |
 | **Análise de espaço (aparelhos grandes)** | `du`/`find` no FUSE pode estourar timeout (`> 60 s`) em `Android/` | **`~3–10 s`** híbrido `MediaStore` + `diskstats` + `du` (`< 8 KB` inline) |
@@ -39,12 +39,12 @@ Dar `adb shell` livre para um agente de IA funciona para comandos pontuais de de
 | :--- | :--- | :--- | :--- |
 | **Node.js `>= 24` LTS** | **Obrigatório** | Executa a CLI `palmo` e o servidor MCP | [nodejs.org](https://nodejs.org/) ou gerenciador de pacotes |
 | **`adb` (Android Platform Tools)** | **Obrigatório** | Ponte ADB local oficial (`127.0.0.1:5037`) via USB ou Wi-Fi | `winget` / `brew` / `apt` (Passo 1 abaixo) |
-| **`scrcpy-server` v3.3.4** *(89 KB)* | Opcional *(recomendado)* | Ativa entrada de UI ~10× mais rápida (`< 50 ms` por ação no canal binário aquecido do `scrcpy`; depende de `palmo scrcpy sync` ou `PALMO_SCRCPY_SERVER_PATH`); binário oficial Apache-2.0 verificado por SHA-256 pinado e auto-detectado | `palmo scrcpy sync` |
+| **`scrcpy-server` v3.3.4** *(89 KB)* | Opcional *(recomendado)* | Ativa entrada de UI ~10× mais rápida (entrada normalmente em `< 50 ms` no canal binário aquecido do `scrcpy`, sem contar as atualizações periódicas da tela e as checagens do guarda; depende de `palmo scrcpy sync` ou `PALMO_SCRCPY_SERVER_PATH`); binário oficial Apache-2.0 verificado por SHA-256 pinado e auto-detectado | `palmo scrcpy sync` |
 | **Catálogo UAD-ng** | Opcional *(obrigatório para `debloat`)* | Lista comunitária curada exigida por `palmo debloat` para limpeza segura de pacotes de sistema (salva fora do Git) | `palmo uad sync` |
 | **`ffmpeg`** | Opcional | Decodificação mais rápida de screenshots via `scrcpy`; em `--driver auto`, screenshots fazem fallback automático para o `screencap` padrão do Android quando ausente (`--driver scrcpy` exige `scrcpy-server` + `ffmpeg`) | Instalar no `PATH` ou definir `PALMO_FFMPEG_PATH` |
-| **`palmo-ui-daemon.dex`** *(~24 KB)* | Opcional | Helper residente via `app_process` + `UiAutomation` (sem APK e sem root) para snapshots rápidos e `wait_settle` orientado a eventos mesmo em telas animadas onde `uiautomator dump` dá timeout; auto-detectado em `PALMO_DATA_DIR/bin/` com fallback transparente para `uiautomator dump` | Compilar com [`android-helper/build-dex.ps1`](./android-helper/README.md) |
+| **`palmo-ui-daemon.dex`** *(~24 KB)* | Opcional | Helper residente via `app_process` + `UiAutomation` (sem APK e sem root) para snapshots rápidos e `wait_settle` orientado a eventos mesmo em telas animadas onde `uiautomator dump` dá timeout; auto-detectado em `PALMO_DATA_DIR/bin/` com fallback transparente para `uiautomator dump` | Compilar com `android-helper/build-dex.ps1` (Windows) ou `android-helper/build-dex.sh` (Linux/macOS); veja [`android-helper/README.md`](./android-helper/README.md) |
 
-Diagnóstico, gerenciamento de apps, perfis de configurações e controle de tela via ADB padrão funcionam apenas com **Node.js 24+** e **`adb`** (`palmo debloat` requer o catálogo sincronizado via `palmo uad sync`, e o canal rápido `< 50 ms` do `scrcpy` depende de `palmo scrcpy sync` ou `PALMO_SCRCPY_SERVER_PATH`). Nenhum binário de terceiros nem catálogo GPLv3 é incluído no repositório.
+Diagnóstico, gerenciamento de apps, perfis de configurações e controle de tela via ADB padrão funcionam apenas com **Node.js 24+** e **`adb`** (`palmo debloat` requer o catálogo sincronizado via `palmo uad sync`, e o canal de baixa latência do `scrcpy` depende de `palmo scrcpy sync` ou `PALMO_SCRCPY_SERVER_PATH`). Nenhum binário de terceiros nem catálogo GPLv3 é incluído no repositório.
 
 ---
 
@@ -102,7 +102,7 @@ palmo devices
 ### 4. Extras opcionais (1 comando cada)
 
 ```bash
-# Controle de UI rápido (< 50 ms por ação no canal binário aquecido do scrcpy) com scrcpy-server v3.3.4 oficial (SHA-256 verificado e auto-detectado):
+# Entrada de UI rápida (normalmente < 50 ms no canal aquecido do scrcpy) com scrcpy-server v3.3.4 oficial (SHA-256 verificado e auto-detectado):
 palmo scrcpy sync
 
 # Obrigatório para palmo debloat: catálogo comunitário UAD-ng para debloat seguro de sistema (simulação por padrão):
@@ -128,6 +128,7 @@ palmo apps                          # Lista apps do usuário primário (--user, 
 palmo apps --user --query maps      # Filtra pacotes instalados por substring (case-insensitive)
 palmo install ./app.apk             # Instala um APK local no aparelho
 palmo launch com.example.app        # Abre um aplicativo pelo nome do pacote
+palmo launch --query maps --then-snapshot  # Abre por nome + snapshot estabilizado (--settle-timeout-ms <ms>)
 palmo stop com.example.app          # Fecha (force-stop) um aplicativo pelo nome do pacote
 palmo open-url https://example.com  # Abre uma URL http:// ou https://
 ```
@@ -149,7 +150,7 @@ Exemplos prontos em [`profiles/examples/`](./profiles/examples/) (`personal-safe
 palmo apply profiles/examples/personal-safe.yaml --dry-run   # Mostra o diff sem alterar o aparelho
 palmo apply profiles/examples/personal-safe.yaml             # Aplica de forma idempotente e gera <historyId>
 palmo verify profiles/examples/personal-safe.yaml            # Confere aderência ao perfil (exit 0/1)
-palmo undo <historyId>                                       # Reverte pacotes, settings, appops e standby buckets
+palmo undo <historyId>                                       # Reverte pacotes, settings, appops, standby buckets e batteryWhitelist (Doze)
 ```
 
 > **Nota:** Aplicar um perfil altera apenas o estado do aparelho (`packages`, `settings`, `appops`, `standbyBuckets`, `batteryWhitelist` (Doze)). Os campos `guardMode` e `lockUiByDefault` são metadados declarativos e **não** ficam persistidos para chamadas futuras — informe `--mode` (`guardMode`) e `--lock-ui` (`lockUiByDefault`) explicitamente em cada chamada CLI ou MCP de UI.
@@ -178,15 +179,18 @@ palmo undo <historyId>                                             # Restaura ar
 palmo scrcpy sync                                            # Opcional: baixa e verifica scrcpy-server v3.3.4 (--force para refazer)
 palmo snap                                                   # Árvore compacta de elementos clicáveis (e1..eN) + stateHash (--compact com --json)
 palmo act --actions '[{"type":"tap","ref":"e1"}]' \
-  --expected-hash <stateHash> --then-snapshot                # Executa lote de tap/type/swipe/key/wait
+  --expected-hash <stateHash> --then-snapshot                # Executa um lote (tap/type/swipe/key/wait, scrollToText, tapAndWaitChange, ...)
 palmo act --actions-file actions.json --then-snapshot        # Lote shell-safe via arquivo JSON UTF-8 (máx. 64 KiB; PowerShell/Linux/macOS)
 palmo act --actions - --json < actions.json                  # Ou via stdin (máx. 64 KiB; no PowerShell: Get-Content -Raw actions.json | palmo act --actions -)
+palmo act --actions-file actions.json --then-snapshot --settle-timeout-ms 0  # Desliga a estabilização automática
 palmo screenshot --out screen.png                            # Screenshot PNG redimensionado sob demanda
 ```
 
+- **Opções de snapshot:** `snap` e `act` também aceitam `--since-state-hash`, `--delta`, `--format <compact|full|delta>`, `--max-nodes` e `--max-dimension`; veja em `palmo help` quais combinações valem.
+
 - **Driver (`--driver auto|adb|scrcpy`):** o padrão `auto` usa `scrcpy` automaticamente quando disponível (`palmo scrcpy sync` e, para screenshots, também `ffmpeg`) e faz fallback para o ADB padrão (`input` / `screencap`) quando ausente. Usar `--driver scrcpy` explicitamente desativa o fallback e exige `scrcpy-server` (e `ffmpeg` em `screenshot`).
-- **Ações semânticas de UI e abertura rápida (MCP):** `ui_act` suporta `tapText`, `typeInto` (com confirmação de foco pós-toque mesmo quando o teclado desloca o campo), `waitForText` e `waitSettle` (lotes multi-tela dentro do mesmo app em 1 único turno), além de `tap`/`type`/`swipe`/`key`/`wait`. `app_manage` (`action: "launch"`) aceita `query` por nome (ex.: `"maps"`, cache de 5 min, *fail-closed* em ambiguidade) com `thenSnapshot: true` para abrir, pré-aquecer `UiDaemon` + `scrcpy` em paralelo, estabilizar e devolver `device` + snapshot numa única chamada.
-- **Formato de snapshot, deltas e estabilização:** na CLI, `palmo snap --json` mantém o schema completo `UiElement[]` por padrão (use `--compact` para linhas concisas por elemento). No MCP, `ui_snapshot` (`mode: "snapshot"`) e `ui_act` (`thenSnapshot: true`) aceitam `format: "compact" | "full"` (padrão `"compact"`, `< 4 KB` em telas típicas), diffs opcionais via `sinceStateHash` / `delta: true` para economizar tokens e `settleTimeoutMs` (`0..10000 ms`) com espera orientada a eventos (`UiDaemon` v2 `wait_settle`) ou adaptativa. O guarda `strict` coalesce as leituras `dumpsys` em 1 único comando shell com nonce criptográfico preservando todas as travas *fail-closed*; quando `palmo-ui-daemon.dex` está em `PALMO_DATA_DIR/bin/`, os snapshots usam o daemon `app_process` residente automaticamente com fallback transparente para `uiautomator dump`.
+- **Ações semânticas de UI e abertura rápida (MCP):** `ui_act` suporta `tapText`, `typeInto` (com confirmação de foco pós-toque mesmo quando o teclado desloca o campo), `scrollToText` (busca além da área visível), `tapAndWaitChange` (toca e confere se a tela mudou), `waitForText` e `waitSettle` (lotes multi-tela dentro do mesmo app em 1 único turno), além de `tap`/`type`/`swipe`/`key`/`wait`. `app_manage` (`action: "launch"`) aceita `query` por nome (ex.: `"maps"`, cache de 5 min, *fail-closed* em ambiguidade) com `thenSnapshot: true` para abrir, pré-aquecer `UiDaemon` + `scrcpy` em paralelo, estabilizar e devolver `device` + snapshot numa única chamada.
+- **Formato de snapshot, deltas e estabilização:** na CLI, `palmo snap --json` mantém o schema completo `UiElement[]` por padrão (use `--compact` para linhas concisas por elemento). No MCP, `ui_snapshot` (`mode: "snapshot"`) e `ui_act` (`thenSnapshot: true`) aceitam `format: "compact" | "full"` (padrão `"compact"`, `< 4 KB` em telas típicas), diffs opcionais via `sinceStateHash` / `delta: true` para economizar tokens e `settleTimeoutMs` (`0..10000 ms`) com espera orientada a eventos (`UiDaemon` v3 `wait_settle`) ou adaptativa. A estabilização automática vem ligada com `thenSnapshot: true` (até 5 s na abertura; 2,5 s no `ui_act` após navegação, toques ou envio); passe `settleTimeoutMs: 0` para desativar. O guarda `strict` coalesce as leituras `dumpsys` em 1 único comando shell com nonce criptográfico preservando todas as travas *fail-closed*; quando `palmo-ui-daemon.dex` está em `PALMO_DATA_DIR/bin/`, os snapshots usam o daemon `app_process` residente automaticamente com fallback transparente para `uiautomator dump`.
 - **Modo de guarda (`--mode strict|open`):** o padrão é `strict` e é informado por chamada CLI ou MCP (nunca persistido por `palmo apply`). Use `--mode open` apenas em aparelhos dedicados sem contas pessoais. Use `--lock-ui` (`lockUiByDefault`) / `--allow-ui` (`allowUi`) por chamada para restringir o acesso de tela em modo `strict`.
 
 ---
@@ -259,7 +263,8 @@ Veja [`SECURITY.md`](./SECURITY.md) para o modelo de ameaças completo e o canal
 | `PALMO_ADB_PATH` | `adb` no `PATH` | Caminho explícito para o binário `adb` |
 | `PALMO_SCRCPY_SERVER_PATH` | Auto-detectado em `PALMO_DATA_DIR/bin/scrcpy-server-v3.3.4` | Override manual para um binário local `scrcpy-server` v3.x |
 | `PALMO_FFMPEG_PATH` | `ffmpeg` no `PATH` | Override manual do `ffmpeg` para decodificação de frames via `scrcpy` |
-| `PALMO_UI_DAEMON` | `auto` | Controla o daemon residente opcional de UI (`auto`: usa se o `.dex` existir com fallback para `uiautomator dump`; `on`: exige daemon; `off`: desativa) |
+| `PALMO_UI_DAEMON` | `auto` | Controla o daemon residente opcional de UI (`auto`: usa se o `.dex` existir; `on`: habilita explicitamente; ambos fazem fallback seguro para `uiautomator dump` se ele faltar ou falhar; `off`: desativa) |
+| `PALMO_PERSISTENT_SHELL` | ligado | Reaproveita um canal de shell ADB para comandos sequenciais; defina `off` (ou `0` / `false`) para desativar |
 | `PALMO_UI_DAEMON_PATH` / `PALMO_UI_DAEMON_SHA256` | Auto-detectado em `PALMO_DATA_DIR/bin/palmo-ui-daemon.dex` (+ sidecar `.sha256`) | Override manual de caminho e verificação SHA-256 opcional para `palmo-ui-daemon.dex` |
 | `PALMO_FORCE_STRICT` | *(não definida)* | Defina como `1` ou `true` para travar o modo `strict` no host e recusar `--mode open` / `guardMode: "open"` |
 
@@ -279,8 +284,8 @@ npm test
 ## Aprofunde-se
 
 - [`docs/architecture.md`](./docs/architecture.md) — Camadas do sistema, transporte ADB/scrcpy, guarda de privacidade, sandbox de armazenamento, debloat, perfis e contrato MCP
-- [`docs/realtime-architecture.md`](./docs/realtime-architecture.md) — Otimizações de phone-use em tempo real, daemon residente `app_process` e notas do decodificador streaming opt-in
-- [`android-helper/README.md`](./android-helper/README.md) — Como compilar e verificar `palmo-ui-daemon.dex` localmente com JDK 17+ e Android `d8`
+- [`docs/realtime-architecture.md`](./docs/realtime-architecture.md) — Otimizações de phone-use em tempo real, daemon residente `app_process`, estabilização inteligente e shell persistente
+- [`android-helper/README.md`](./android-helper/README.md) — Como compilar (Windows, Linux, macOS) e verificar `palmo-ui-daemon.dex` localmente com JDK 17+ e Android `d8`
 - [`SECURITY.md`](./SECURITY.md) — Modelo de ameaças, modo `strict`, `PALMO_FORCE_STRICT=1`, exceções HTTPS e reporte de vulnerabilidades
 - [`skills/palmo/SKILL.md`](./skills/palmo/SKILL.md) — Skill portável em 3 níveis pronta para qualquer cliente MCP
 - [`docs/linux-server-24x7.md`](./docs/linux-server-24x7.md) — Guia opcional para host Linux 24/7 com `systemd` e isolamento de usuário/rede
