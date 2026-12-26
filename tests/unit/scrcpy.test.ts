@@ -972,6 +972,161 @@ describe("ScrcpySessionManager warmUp", () => {
     }
   });
 
+  it("handles wm size fallback with benign stderr (exitCode 0/null) and rejects real errors", async () => {
+    const serverPath = path.join(createTempDir(), "scrcpy-server-v3.3.4");
+    writeFileSync(serverPath, "mock");
+    const pending = new Promise<void>(() => {});
+    const injectTouch = vi.fn(async () => undefined);
+    const push = vi.spyOn(AdbScrcpyClient, "pushServer").mockResolvedValue(undefined);
+    const start = vi.spyOn(AdbScrcpyClient, "start").mockResolvedValue({
+      controller: { injectTouch },
+      output: new ReadableStream<string>(),
+      exited: pending,
+      close: async () => undefined,
+    } as unknown as AdbScrcpyClient);
+
+    const runConnect = async (opts: {
+      readonly protocol: "shell" | "legacy" | "mock";
+      readonly stdout: string;
+      readonly stderr: string;
+      readonly exitCode: number | null;
+    }) => {
+      const spawnWaitText = vi.fn(async () =>
+        opts.protocol === "legacy"
+          ? opts.stdout
+          : { stdout: opts.stdout, stderr: opts.stderr, exitCode: opts.exitCode },
+      );
+      const adb = {
+        sync: vi.fn(),
+        createSocket: vi.fn(),
+        reverse: {},
+        disconnected: pending,
+        subprocess: {
+          shellProtocol:
+            opts.protocol === "shell"
+              ? { isSupported: true, spawnWaitText }
+              : {
+                  isSupported: false,
+                  spawnWaitText: async () => {
+                    throw new Error("unsupported");
+                  },
+                },
+          noneProtocol: opts.protocol === "legacy" ? { spawnWaitText } : {},
+        },
+        close: vi.fn(async () => undefined),
+      } as unknown as AdbSessionLike;
+      const transport = new TangoAdbTransport({
+        client: { createAdb: async () => adb, getDevices: async () => [] },
+      });
+      const shellSpy = vi.spyOn(transport, "shell").mockImplementation(async (_serial, cmd) => {
+        if (cmd[0] === "wm") {
+          return { stdout: opts.stdout, stderr: opts.stderr, exitCode: opts.exitCode, truncated: false };
+        }
+        // Omit cur= so #refreshControlDisplay rotates the parsed wm size directly.
+        return {
+          stdout: "Display: mDisplayId=0\n  mCurrentRotation=ROTATION_0",
+          stderr: "",
+          exitCode: 0,
+          truncated: false,
+        };
+      });
+      try {
+        const session = await TangoScrcpySession.connect({
+          transport,
+          serial: "FAST-001",
+          serverPath,
+          video: false,
+          sleep: async () => undefined,
+        });
+        try {
+          await session.tap(100, 120);
+        } finally {
+          await session.close();
+        }
+      } finally {
+        shellSpy.mockRestore();
+        await transport.close();
+      }
+    };
+
+    try {
+      // 1. Benign stderr with exitCode 0 prefers Override size over Physical size
+      await runConnect({
+        protocol: "shell",
+        stdout: "Physical size: 1080x1920\nOverride size: 720x1280",
+        stderr: "Warning: optional diagnostics unavailable",
+        exitCode: 0,
+      });
+      expect(injectTouch).toHaveBeenLastCalledWith(
+        expect.objectContaining({ videoWidth: 720, videoHeight: 1280 }),
+      );
+
+      // 2. Benign stderr with exitCode null (shell protocol) succeeds
+      await runConnect({
+        protocol: "shell",
+        stdout: "Physical size: 1080x1920",
+        stderr: "Warning: optional diagnostics unavailable",
+        exitCode: null,
+      });
+      expect(injectTouch).toHaveBeenLastCalledWith(
+        expect.objectContaining({ videoWidth: 1080, videoHeight: 1920 }),
+      );
+
+      // 3. Benign stderr with exitCode null (transport.shell fallback) succeeds
+      await runConnect({
+        protocol: "mock",
+        stdout: "Physical size: 1080x2400",
+        stderr: "Warning: optional diagnostics unavailable",
+        exitCode: null,
+      });
+      expect(injectTouch).toHaveBeenLastCalledWith(
+        expect.objectContaining({ videoWidth: 1080, videoHeight: 2400 }),
+      );
+
+      // 4. Real failure: non-zero exitCode rejects even if stdout contains valid dimensions
+      await expect(
+        runConnect({
+          protocol: "shell",
+          stdout: "Physical size: 1080x1920",
+          stderr: "Error: wm service unavailable",
+          exitCode: 1,
+        }),
+      ).rejects.toMatchObject({
+        code: "SCRCPY_SESSION_ERROR",
+        message: expect.stringContaining("exit code 1"),
+      });
+
+      // 5. Real failure: exitCode null with error stderr and empty stdout fails parsing
+      await expect(
+        runConnect({
+          protocol: "shell",
+          stdout: "",
+          stderr: "Error: wm service unavailable",
+          exitCode: null,
+        }),
+      ).rejects.toMatchObject({
+        code: "SCRCPY_SESSION_ERROR",
+        message: expect.stringContaining('Unable to parse display dimensions from "wm size"'),
+      });
+
+      // 6. Real failure: legacy noneProtocol returning error output fails parsing
+      await expect(
+        runConnect({
+          protocol: "legacy",
+          stdout: "Error: wm service unavailable",
+          stderr: "",
+          exitCode: null,
+        }),
+      ).rejects.toMatchObject({
+        code: "SCRCPY_SESSION_ERROR",
+        message: expect.stringContaining('Unable to parse display dimensions from "wm size"'),
+      });
+    } finally {
+      start.mockRestore();
+      push.mockRestore();
+    }
+  });
+
   it("skips missing servers, retries connection failures and closes a late session", async () => {
     const { transport } = makeMockTransport();
     const started = Promise.withResolvers<void>();
@@ -1340,6 +1495,187 @@ describe("ScrcpySessionManager lifecycle (reuse, reconnect, video upgrade, close
     );
 
     await session.close();
+  });
+
+  it("invalidates the 5s control display cache immediately on divergent displayHint even inside min(W,H) x min(W,H)", async () => {
+    const injectTouch = vi.fn(async () => undefined);
+    const { transport } = makeMockTransport();
+    const fixedNow = () => 60_000;
+    let display = "init=1080x2400 cur=1080x2400 mCurrentRotation=ROTATION_0";
+    vi.mocked(transport.shell).mockImplementation(async () => ({
+      stdout: `Display: mDisplayId=0\n  ${display}`,
+      stderr: "",
+      exitCode: 0,
+      truncated: false,
+    }));
+
+    const session = TangoScrcpySession.fromClient({
+      serial: "FAST-001",
+      transport,
+      screenSize: { width: 1080, height: 2400 },
+      controller: { injectTouch } as unknown as ScrcpyControlMessageWriter,
+      exited: new Promise<void>(() => {}),
+      closeClient: async () => undefined,
+      sleep: async () => undefined,
+      now: fixedNow,
+      controlDisplayCacheTtlMs: 5_000,
+    });
+
+    // Warm cache in portrait 1080x2400 ROTATION_0
+    await session.tap(400, 400);
+    expect(transport.shell).toHaveBeenCalledTimes(1);
+
+    // Matching hints reuse the 5s cache (still only 1 dumpsys)
+    await session.tap(400, 400, { width: 1080, height: 2400, rotation: 0 });
+    await session.swipe(200, 200, 600, 600, 10, { width: 1080, height: 2400 });
+    await session.tap(300, 300, {});
+    expect(transport.shell).toHaveBeenCalledTimes(1);
+
+    // Rotate to landscape 2400x1080 ROTATION_90; tap inside 1080x1080 intersection with divergent rotation hint
+    display = "init=1080x2400 cur=2400x1080 mCurrentRotation=ROTATION_90";
+    await session.tap(300, 400, { rotation: 1 });
+    expect(transport.shell).toHaveBeenCalledTimes(2);
+    expect(injectTouch).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        pointerX: 300,
+        pointerY: 400,
+        videoWidth: 2400,
+        videoHeight: 1080,
+      }),
+    );
+
+    // Degree notation matching ROTATION_90 still hits the 5s cache
+    await session.tap(300, 400, { rotation: 90, width: 2400, height: 1080 });
+    expect(transport.shell).toHaveBeenCalledTimes(2);
+
+    // Same-dimension 180-degree flip (ROTATION_90 -> ROTATION_270) inside intersection invalidates cache immediately
+    display = "init=1080x2400 cur=2400x1080 mCurrentRotation=ROTATION_270";
+    await session.swipe(200, 200, 500, 500, 10, { rotation: 270 });
+    expect(transport.shell).toHaveBeenCalledTimes(3);
+
+    // Divergent width/height hint inside 1080x1080 intersection invalidates cache immediately
+    display = "init=1080x2400 cur=1080x2400 mCurrentRotation=ROTATION_0";
+    await session.tap(400, 400, { width: 1080, height: 2400 });
+    expect(transport.shell).toHaveBeenCalledTimes(4);
+    expect(injectTouch).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        pointerX: 400,
+        pointerY: 400,
+        videoWidth: 1080,
+        videoHeight: 2400,
+      }),
+    );
+
+    // When cached display has cur= without rotation metadata, a rotation hint refreshes fail-safely
+    display = "init=1080x2400 cur=1080x2400";
+    session.invalidateDisplayCache();
+    await session.tap(200, 200);
+    expect(transport.shell).toHaveBeenCalledTimes(5);
+    await session.tap(200, 200, { rotation: 0 });
+    expect(transport.shell).toHaveBeenCalledTimes(6);
+
+    await session.close();
+  });
+
+  it("handles exitCode: null with benign stderr vs real failures in control display refresh and ffmpeg decode", async () => {
+    const injectTouch = vi.fn(async () => undefined);
+    const { transport } = makeMockTransport();
+    const fixedNow = () => 70_000;
+    const responses: Array<{
+      stdout: string;
+      stderr: string;
+      exitCode: number | null;
+      truncated: boolean;
+    }> = [
+      {
+        stdout: "Display: mDisplayId=0\n  init=1080x2400 cur=1920x1200 mCurrentRotation=ROTATION_90",
+        stderr: "Warning: optional diagnostics unavailable",
+        exitCode: null,
+        truncated: false,
+      },
+      {
+        stdout: "Display: mDisplayId=0\n  init=1080x2400 cur=1080x2400 mCurrentRotation=ROTATION_0",
+        stderr: "Warning: optional diagnostics unavailable",
+        exitCode: null,
+        truncated: true,
+      },
+      {
+        stdout: "",
+        stderr: "Error: window service unavailable",
+        exitCode: null,
+        truncated: false,
+      },
+      {
+        stdout: "Display: mDisplayId=0\n  init=1080x2400 cur=1080x2400 mCurrentRotation=ROTATION_0",
+        stderr: "Warning: optional diagnostics unavailable",
+        exitCode: 1,
+        truncated: false,
+      },
+    ];
+    let idx = 0;
+    vi.mocked(transport.shell).mockImplementation(async () => responses[idx++]!);
+
+    const session = TangoScrcpySession.fromClient({
+      serial: "FAST-001",
+      transport,
+      screenSize: { width: 1080, height: 2400 },
+      controller: { injectTouch } as unknown as ScrcpyControlMessageWriter,
+      exited: new Promise<void>(() => {}),
+      closeClient: async () => undefined,
+      sleep: async () => undefined,
+      now: fixedNow,
+      controlDisplayCacheTtlMs: 5_000,
+    });
+
+    // exitCode: null with benign stderr and valid display stdout succeeds
+    await session.tap(200, 300);
+    expect(injectTouch).toHaveBeenCalledTimes(2);
+    expect(injectTouch).toHaveBeenLastCalledWith(
+      expect.objectContaining({ videoWidth: 1920, videoHeight: 1200 }),
+    );
+
+    // Real failures (truncated with exitCode: null, error stderr with empty stdout, non-zero exitCode with benign stderr) reject without touching
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      session.invalidateDisplayCache();
+      injectTouch.mockClear();
+      await expect(session.tap(200, 300)).rejects.toMatchObject({ code: "SCRCPY_SESSION_ERROR" });
+      expect(injectTouch).not.toHaveBeenCalled();
+    }
+    await session.close();
+
+    // ffmpeg decode: benign stderr with null error succeeds; killed/null-code error surfaces stderr line
+    const validPng = makePng(8, 8, 0x42);
+    const benignFfmpeg: ExecFileLike = (_file, _args, _opts, cb) => {
+      const { child } = createFakeChildProcess({
+        onStdinEnd: () =>
+          cb(null, Buffer.from(validPng), Buffer.from("Warning: benign decoder notice\n")),
+      });
+      return child;
+    };
+    const decoded = await decodeVideoBufferToPngWithFfmpeg(new Uint8Array([0, 0, 0, 1, 0x65]), {
+      execFileImpl: benignFfmpeg,
+    });
+    expect(Buffer.from(decoded)).toEqual(Buffer.from(validPng));
+
+    const killedFfmpeg: ExecFileLike = (_file, _args, _opts, cb) => {
+      const { child } = createFakeChildProcess({
+        onStdinEnd: () => {
+          const err = Object.assign(new Error("ffmpeg killed"), {
+            code: null,
+          }) as unknown as ExecFileException;
+          cb(err, Buffer.alloc(0), Buffer.from("Invalid data found when processing input\nsecond line"));
+        },
+      });
+      return child;
+    };
+    await expect(
+      decodeVideoBufferToPngWithFfmpeg(new Uint8Array([0, 0, 0, 1, 0x65]), {
+        execFileImpl: killedFfmpeg,
+      }),
+    ).rejects.toMatchObject({
+      code: "SCRCPY_SESSION_ERROR",
+      message: expect.stringContaining("Invalid data found when processing input"),
+    });
   });
 
   it("opens dedicated ADB sessions via TangoAdbTransport.openAdbSession without touching shell cache", async () => {
@@ -1846,6 +2182,57 @@ describe("captureScreenshot with scrcpy driver, fallback, reconnect, and strict 
     expect(recovered.driver).toBe("scrcpy");
     expect(closeSpy).not.toHaveBeenCalled();
     await manager.closeAll();
+  });
+
+  it("triggers resetVideo when open-mode GOP exceeds 60 packets and decodes with one-shot ffmpeg", async () => {
+    const validPng = makePng(16, 16, 0x55);
+    let videoCtrl!: ReadableStreamDefaultController<ScrcpyMediaStreamPacket>;
+    const stream = new ReadableStream<ScrcpyMediaStreamPacket>({
+      start(c) {
+        videoCtrl = c;
+        c.enqueue({ type: "configuration", data: new Uint8Array([0, 0, 0, 1, 0x67]) });
+        c.enqueue({ type: "data", keyframe: true, data: new Uint8Array([0, 0, 0, 1, 0x65]) });
+        // 1 keyframe + 60 delta packets = 61 packets (> RESET_VIDEO_GOP_THRESHOLD = 60)
+        for (let i = 0; i < 60; i += 1) {
+          c.enqueue({ type: "data", keyframe: false, data: new Uint8Array([0, 0, 0, 1, 0x41, i]) });
+        }
+      },
+    });
+    const resetVideoSpy = vi.fn(async () => {
+      setTimeout(() => {
+        videoCtrl.enqueue({ type: "data", keyframe: true, data: new Uint8Array([0, 0, 0, 1, 0x65, 0x01]) });
+      }, 1);
+    });
+    const ffmpegSpy = vi.fn<ExecFileLike>((_file, _args, _opts, cb) => {
+      const { child } = createFakeChildProcess({
+        onStdinEnd: () => cb(null, Buffer.from(validPng), Buffer.alloc(0)),
+      });
+      return child;
+    });
+
+    const session = TangoScrcpySession.fromClient({
+      serial: "FAST-001",
+      controller: { resetVideo: resetVideoSpy } as unknown as ScrcpyControlMessageWriter,
+      exited: new Promise<void>(() => {}),
+      videoStream: {
+        metadata: { codec: ScrcpyVideoCodecId.H264, width: 1080, height: 2400 },
+        width: 1080,
+        height: 2400,
+        stream,
+      },
+      screenSize: { width: 1080, height: 2400 },
+      closeClient: async () => undefined,
+      execFileImpl: ffmpegSpy,
+      retainIdleFrames: true,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const png = await session.captureFramePng!({ timeoutMs: 1_000 });
+    expect(Buffer.from(png)).toEqual(Buffer.from(validPng));
+    expect(resetVideoSpy).toHaveBeenCalledTimes(1);
+    expect(ffmpegSpy).toHaveBeenCalledTimes(1);
+
+    await session.close();
   });
 });
 
