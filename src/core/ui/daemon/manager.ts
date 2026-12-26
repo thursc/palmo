@@ -54,7 +54,7 @@ function isEmptyStartupTree(tree: UiDaemonTreeResponse): boolean {
   const root = tree.nodes[0];
   if (!root) return true;
   const [left, top, right, bottom] = root.bounds;
-  return !root.text && !root.contentDesc && !root.resourceId &&
+  return !root.text && !root.contentDesc && !root.errorText && !root.paneTitle && !root.heading && !root.resourceId &&
     tree.interactiveNodes === 0 && tree.textNodes === 0 && (left === right || top === bottom);
 }
 
@@ -307,10 +307,10 @@ export class UiDaemonManager {
       // UiAutomation can connect before the accessibility tree has synchronized.
       if (coldStart) {
         for (const delay of [150, 250]) {
-          if (!isEmptyStartupTree(result) || deadline - performance.now() <= delay) break;
+          if (!isEmptyStartupTree(result) || deadline - performance.now() <= delay + 100) break;
           await this.#sleep(delay);
           const remaining = Math.floor(deadline - performance.now());
-          if (remaining <= 0 || !session.isOpen) break;
+          if (remaining <= 0) break;
           result = await session.tree({ ...treeOpts, timeoutMs: remaining });
         }
       }

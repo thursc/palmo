@@ -4,6 +4,7 @@ import {
   computeUiStateHash,
   isUiLoadingIndicator,
   simplifyAndroidClassName,
+  uiSemantics,
   type UiBounds,
   type UiElement,
   type UiPoint,
@@ -61,6 +62,7 @@ export function convertDaemonTreeToUiSnapshot(
       : typeof node.contentDesc === "string"
         ? node.contentDesc
         : "";
+    const semantics = uiSemantics(isPassword ? undefined : node.errorText, node.paneTitle, node.heading);
     const resourceId = typeof node.resourceId === "string" ? node.resourceId : "";
     const clickable = node.clickable === true;
     const longClickable = node.longClickable === true;
@@ -81,6 +83,7 @@ export function convertDaemonTreeToUiSnapshot(
       checkable ||
       text.trim().length > 0 ||
       contentDesc.trim().length > 0 ||
+      semantics.errorText || semantics.paneTitle || semantics.heading ||
       (enabled && isUiLoadingIndicator(rawClass, resourceId, text));
 
     if (!isUseful) {
@@ -103,6 +106,7 @@ export function convertDaemonTreeToUiSnapshot(
       class: simplifyAndroidClassName(rawClass),
       text,
       contentDesc,
+      ...semantics,
       resourceId,
       bounds,
       center,
@@ -168,28 +172,11 @@ export function parseDaemonNode(raw: unknown): UiDaemonNode {
   }
 
   const password = raw.password === true;
-  const node: {
-    class: string;
-    text: string;
-    contentDesc: string;
-    resourceId: string;
-    package?: string;
-    bounds: readonly [number, number, number, number];
-    clickable: boolean;
-    longClickable: boolean;
-    scrollable: boolean;
-    editable: boolean;
-    focused: boolean;
-    enabled: boolean;
-    selected: boolean;
-    password: boolean;
-    checkable: boolean;
-    checked: boolean;
-    visible?: boolean;
-  } = {
+  return {
     class: typeof raw.class === "string" ? raw.class : "",
     text: password ? "" : typeof raw.text === "string" ? raw.text : "",
     contentDesc: password ? "" : typeof raw.contentDesc === "string" ? raw.contentDesc : "",
+    ...uiSemantics(password ? undefined : raw.errorText, raw.paneTitle, raw.heading),
     resourceId: typeof raw.resourceId === "string" ? raw.resourceId : "",
     bounds: [rawBounds[0], rawBounds[1], rawBounds[2], rawBounds[3]],
     clickable: raw.clickable === true,
@@ -202,12 +189,7 @@ export function parseDaemonNode(raw: unknown): UiDaemonNode {
     password,
     checkable: raw.checkable === true,
     checked: raw.checked === true,
+    ...(typeof raw.package === "string" ? { package: raw.package } : {}),
+    ...(typeof raw.visible === "boolean" ? { visible: raw.visible } : {}),
   };
-  if (typeof raw.package === "string") {
-    node.package = raw.package;
-  }
-  if (typeof raw.visible === "boolean") {
-    node.visible = raw.visible;
-  }
-  return node;
 }

@@ -67,6 +67,9 @@ export interface UiElement {
   readonly class: string;
   readonly text: string;
   readonly contentDesc: string;
+  readonly errorText?: string;
+  readonly paneTitle?: string;
+  readonly heading?: boolean;
   readonly resourceId: string;
   readonly bounds: UiBounds;
   readonly center: UiPoint;
@@ -503,7 +506,7 @@ function daemonSnapshot(
   const snapshot = convertDaemonTreeToUiSnapshot(serial, tree, { maxNodes: Math.max(1, tree.nodes.length) });
   const useful = snapshot.elements.filter(el =>
     isActionableUiElement(el) || el.text.trim() || el.contentDesc.trim() ||
-    !isUiLoadingIndicator(el.class, el.resourceId, el.text));
+    el.errorText || el.paneTitle || el.heading || !isUiLoadingIndicator(el.class, el.resourceId, el.text));
   const loading = useful.length !== snapshot.elements.length;
   if (!loading && useful.length <= maxNodes) return snapshot;
   const elements = useful.slice(0, maxNodes).map((el, i) => ({ ...el, ref: `e${i + 1}` }));
@@ -537,6 +540,14 @@ export function assessUiReadiness({ elements }: Pick<UiSnapshot, "elements">): {
   return { ready: true, reason: "ok" };
 }
 
+export function uiSemantics(errorText: unknown, paneTitle: unknown, heading: unknown) {
+  return {
+    ...(typeof errorText === "string" && errorText.trim() ? { errorText } : {}),
+    ...(typeof paneTitle === "string" && paneTitle.trim() ? { paneTitle } : {}),
+    ...(heading === true ? { heading: true } : {}),
+  };
+}
+
 function uiLabelKey(el: UiElement): string {
   const { left, top, right, bottom } = el.bounds;
   return JSON.stringify([left, top, right, bottom, el.text.trim(), el.contentDesc.trim(), el.enabled]);
@@ -548,7 +559,8 @@ function uiLabelKey(el: UiElement): string {
  */
 function selectCompactUiElements(elements: readonly UiElement[]): UiElement[] {
   const mustKeep = (el: UiElement): boolean =>
-    isActionableUiElement(el) || el.focused || el.checked || el.selected;
+    isActionableUiElement(el) || el.focused || el.checked || el.selected ||
+    Boolean(el.errorText || el.paneTitle || el.heading);
   const shownLabels = new Set(elements.filter(mustKeep).map(uiLabelKey));
 
   return elements.filter((el) => {
@@ -577,6 +589,9 @@ export function formatCompactUiElement(el: UiElement): string {
   if (trimmedDesc.length > 0 && trimmedDesc !== el.text.trim()) {
     parts.push(`desc=${JSON.stringify(el.contentDesc)}`);
   }
+  if (el.errorText?.trim()) parts.push(`err=${JSON.stringify(el.errorText)}`);
+  if (el.paneTitle?.trim()) parts.push(`pane=${JSON.stringify(el.paneTitle)}`);
+  if (el.heading) parts.push("h");
   const shortId = isActionableUiElement(el) ? shortenResourceId(el.resourceId) : "";
   if (shortId.length > 0) {
     parts.push(`#${shortId}`);
@@ -840,6 +855,8 @@ export function computeUiStateHash(elements: readonly UiElement[]): string {
     el.selected,
     el.checkable,
     el.longClickable,
+    ...(el.errorText || el.paneTitle || el.heading
+      ? [el.errorText ?? "", el.paneTitle ?? "", el.heading === true] : []),
   ]);
 
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 16);
@@ -1157,8 +1174,14 @@ export function parseUiHierarchyXml(
       }
 
       const rawClass = tag.attributes.class ?? "";
-      const text = tag.attributes.text ?? "";
-      const contentDesc = tag.attributes["content-desc"] ?? "";
+      const password = tag.attributes.password === "true";
+      const text = password ? "" : tag.attributes.text ?? "";
+      const contentDesc = password ? "" : tag.attributes["content-desc"] ?? "";
+      const semantics = uiSemantics(
+        password ? undefined : tag.attributes["error-text"] ?? tag.attributes.errorText ?? tag.attributes.error,
+        tag.attributes["pane-title"] ?? tag.attributes.paneTitle,
+        tag.attributes.heading === "true",
+      );
       const resourceId = tag.attributes["resource-id"] ?? "";
       const clickable = tag.attributes.clickable === "true";
       const longClickable = tag.attributes["long-clickable"] === "true";
@@ -1178,7 +1201,8 @@ export function parseUiHierarchyXml(
         scrollable ||
         checkable ||
         text.trim().length > 0 ||
-        contentDesc.trim().length > 0;
+        contentDesc.trim().length > 0 ||
+        semantics.errorText || semantics.paneTitle || semantics.heading;
 
       if (!isUseful) {
         if (enabled && isUiLoadingIndicator(rawClass, resourceId, text)) loadingTrees.add(elements);
@@ -1201,6 +1225,7 @@ export function parseUiHierarchyXml(
         class: simplifyAndroidClassName(rawClass),
         text,
         contentDesc,
+        ...semantics,
         resourceId,
         bounds,
         center,

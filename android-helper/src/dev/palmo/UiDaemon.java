@@ -2,7 +2,9 @@ package dev.palmo;
 
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.UiAutomation;
+import android.graphics.Point;
 import android.graphics.Rect;
+import android.view.Display;
 import android.os.Build;
 import android.os.HandlerThread;
 import android.os.Looper;
@@ -20,6 +22,8 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.regex.Pattern;
 
@@ -172,7 +176,7 @@ public final class UiDaemon {
     private static Method findZeroArgMethod(Class<?> type, String name) {
         try {
             return type.getMethod(name);
-        } catch (NoSuchMethodException ignored) {
+        } catch (NoSuchMethodException | SecurityException ignored) {
             return null;
         }
     }
@@ -335,56 +339,65 @@ public final class UiDaemon {
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private AccessibilityNodeInfo getActiveRoot() {
-        if (this.getRootMethod != null) {
-            try {
-                Object root = this.getRootMethod.invoke(this.uiAutomation);
-                if (root instanceof AccessibilityNodeInfo) {
-                    return (AccessibilityNodeInfo) root;
+    private AccessibilityNodeInfo activeRoot() {
+        if (getRootMethod == null) return null;
+        try {
+            return (AccessibilityNodeInfo) getRootMethod.invoke(uiAutomation);
+        } catch (ReflectiveOperationException | SecurityException unavailable) {
+            return null; // Try the interactive windows instead.
+        }
+    }
+
+    private List<AccessibilityWindowInfo> interactiveWindows() {
+        List<AccessibilityWindowInfo> windows = new ArrayList<>();
+        if (getWindowsMethod == null) return windows;
+        try {
+            Object raw = getWindowsMethod.invoke(uiAutomation);
+            if (raw instanceof List<?>) {
+                for (Object entry : (List<?>) raw) {
+                    if (entry instanceof AccessibilityWindowInfo) windows.add((AccessibilityWindowInfo) entry);
                 }
-            } catch (Throwable ignored) {
-                // Fall through to getWindows() lookup.
+            }
+        } catch (ReflectiveOperationException | SecurityException unavailable) {
+            return windows; // Active-root-only capture on unsupported frameworks.
+        }
+        return windows;
+    }
+
+    private static void recycleWindows(List<AccessibilityWindowInfo> windows) {
+        if (Build.VERSION.SDK_INT < 33) {
+            for (AccessibilityWindowInfo window : windows) window.recycle();
+        }
+    }
+
+    private static AccessibilityNodeInfo windowRoot(List<AccessibilityWindowInfo> windows) {
+        for (AccessibilityWindowInfo window : windows) {
+            if (window.isActive() || window.isFocused()) {
+                AccessibilityNodeInfo root = window.getRoot();
+                if (root != null) return root;
             }
         }
-
-        if (this.getWindowsMethod != null) {
-            try {
-                Object rawWindows = this.getWindowsMethod.invoke(this.uiAutomation);
-                if (rawWindows instanceof List<?>) {
-                    List<AccessibilityWindowInfo> windows = (List<AccessibilityWindowInfo>) rawWindows;
-                    AccessibilityNodeInfo fallback = null;
-                    for (AccessibilityWindowInfo win : windows) {
-                        if (win == null) {
-                            continue;
-                        }
-                        AccessibilityNodeInfo root = win.getRoot();
-                        if (root == null) {
-                            continue;
-                        }
-                        if (win.isActive() || win.isFocused()) {
-                            if (fallback != null) {
-                                recycleNode(fallback);
-                            }
-                            return root;
-                        }
-                        if (fallback == null) {
-                            fallback = root;
-                        } else {
-                            recycleNode(root);
-                        }
-                    }
-                    return fallback;
-                }
-            } catch (Throwable ignored) {
-                // No accessible window root available.
+        for (AccessibilityWindowInfo window : windows) {
+            if (window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                AccessibilityNodeInfo root = window.getRoot();
+                if (root != null) return root;
             }
         }
-
         return null;
     }
 
-    private static Integer queryDisplayRotation() {
+    private AccessibilityNodeInfo getActiveRoot() {
+        AccessibilityNodeInfo root = activeRoot();
+        if (root != null) return root;
+        List<AccessibilityWindowInfo> windows = interactiveWindows();
+        try {
+            return windowRoot(windows);
+        } finally {
+            recycleWindows(windows);
+        }
+    }
+
+    private static Display defaultDisplay() {
         try {
             Class<?> dmgClass = Class.forName("android.hardware.display.DisplayManagerGlobal");
             Method getInstance = dmgClass.getMethod("getInstance");
@@ -393,19 +406,24 @@ public final class UiDaemon {
                 return null;
             }
             Method getRealDisplay = dmgClass.getMethod("getRealDisplay", int.class);
-            Object display = getRealDisplay.invoke(dmg, 0);
-            if (display == null) {
-                return null;
-            }
-            Method getRotation = display.getClass().getMethod("getRotation");
-            Object rot = getRotation.invoke(display);
-            if (rot instanceof Integer) {
-                return (Integer) rot;
-            }
-        } catch (Throwable ignored) {
-            // Rotation is optional metadata.
+            return (Display) getRealDisplay.invoke(dmg, 0);
+        } catch (ReflectiveOperationException | SecurityException unavailable) {
+            return null;
         }
-        return null;
+    }
+
+    private static Integer queryDisplayRotation() {
+        Display display = defaultDisplay();
+        return display == null ? null : display.getRotation();
+    }
+
+    private static Rect displayBounds() {
+        Display display = defaultDisplay();
+        Point size = new Point();
+        if (display != null) display.getRealSize(size);
+        // Even if the display service is unavailable, exclude negative screen coordinates.
+        return new Rect(0, 0, size.x > 0 ? size.x : Integer.MAX_VALUE,
+                size.y > 0 ? size.y : Integer.MAX_VALUE);
     }
 
     private static void recycleNode(AccessibilityNodeInfo node) {
@@ -487,7 +505,59 @@ public final class UiDaemon {
         }
     }
 
-    private void traverseNode(AccessibilityNodeInfo node, int depth, TraverseState state) {
+    private static final Method PREFETCH_CHILD = Build.VERSION.SDK_INT >= 33 ? findPrefetchChild() : null;
+    private static final Method PANE_TITLE = Build.VERSION.SDK_INT >= 28
+            ? findZeroArgMethod(AccessibilityNodeInfo.class, "getPaneTitle") : null;
+    private static final Method HEADING = Build.VERSION.SDK_INT >= 28
+            ? findZeroArgMethod(AccessibilityNodeInfo.class, "isHeading") : null;
+
+    private static Method findPrefetchChild() {
+        try {
+            return AccessibilityNodeInfo.class.getMethod("getChild", int.class, int.class);
+        } catch (NoSuchMethodException | SecurityException unavailable) {
+            return null;
+        }
+    }
+
+    private static int hybridPrefetchFlag() {
+        if (PREFETCH_CHILD == null) return 0;
+        try {
+            return AccessibilityNodeInfo.class.getField("FLAG_PREFETCH_DESCENDANTS_HYBRID").getInt(null);
+        } catch (ReflectiveOperationException | SecurityException unavailable) {
+            return 0;
+        }
+    }
+
+    private static final int HYBRID = hybridPrefetchFlag();
+
+    private static AccessibilityNodeInfo childAt(AccessibilityNodeInfo node, int index) {
+        if (HYBRID != 0) {
+            try {
+                return (AccessibilityNodeInfo) PREFETCH_CHILD.invoke(node, index, HYBRID);
+            } catch (ReflectiveOperationException unavailable) {
+                return node.getChild(index);
+            }
+        }
+        return node.getChild(index);
+    }
+
+    private static Object optionalMetadata(Method method, AccessibilityNodeInfo node) {
+        if (method == null) return null;
+        try {
+            return method.invoke(node);
+        } catch (ReflectiveOperationException unavailable) {
+            return null; // Older implementations may not expose this attribute.
+        }
+    }
+
+    private static void appendOptionalText(StringBuilder json, String key, CharSequence value) {
+        if (value != null && !value.toString().trim().isEmpty()) {
+            json.append(",\"").append(key).append("\":");
+            appendJsonString(json, value.toString());
+        }
+    }
+
+    private void traverseNode(AccessibilityNodeInfo node, int depth, TraverseState state, Rect clip) {
         if (node == null) {
             return;
         }
@@ -505,12 +575,15 @@ public final class UiDaemon {
 
         CharSequence pkgCs = node.getPackageName();
         String pkg = pkgCs != null ? pkgCs.toString() : "";
-        if (state.rootPackage.isEmpty() && !pkg.isEmpty()) {
-            state.rootPackage = pkg;
-        }
 
         Rect bounds = new Rect();
         node.getBoundsInScreen(bounds);
+        if (!bounds.intersect(clip) || bounds.isEmpty()) {
+            bounds.setEmpty();
+            visible = false;
+            // A non-scrolling container can have visible children outside its own bounds.
+            if (!state.includeInvisible && node.isScrollable()) return;
+        }
 
         boolean isPassword = node.isPassword();
         CharSequence clsCs = node.getClassName();
@@ -533,7 +606,8 @@ public final class UiDaemon {
             }
         }
 
-        if (state.emittedNodes < state.maxNodes) {
+        boolean emit = visible || state.includeInvisible;
+        if (emit && state.emittedNodes < state.maxNodes) {
             if (state.emittedNodes > 0) {
                 state.nodesJson.append(',');
             }
@@ -543,6 +617,9 @@ public final class UiDaemon {
             appendJsonString(state.nodesJson, text);
             state.nodesJson.append(",\"contentDesc\":");
             appendJsonString(state.nodesJson, desc);
+            if (!isPassword) appendOptionalText(state.nodesJson, "errorText", node.getError());
+            appendOptionalText(state.nodesJson, "paneTitle", (CharSequence) optionalMetadata(PANE_TITLE, node));
+            if (Boolean.TRUE.equals(optionalMetadata(HEADING, node))) state.nodesJson.append(",\"heading\":true");
             state.nodesJson.append(",\"resourceId\":");
             appendJsonString(state.nodesJson, resId != null ? resId : "");
             state.nodesJson.append(",\"package\":");
@@ -565,7 +642,7 @@ public final class UiDaemon {
             state.nodesJson.append(",\"visible\":").append(visible);
             state.nodesJson.append('}');
             state.emittedNodes += 1;
-        } else {
+        } else if (emit) {
             state.truncated = true;
         }
 
@@ -575,12 +652,12 @@ public final class UiDaemon {
                 state.truncated = true;
                 break;
             }
-            AccessibilityNodeInfo child = node.getChild(i);
+            AccessibilityNodeInfo child = childAt(node, i);
             if (child == null) {
                 continue;
             }
             try {
-                traverseNode(child, depth + 1, state);
+                traverseNode(child, depth + 1, state, node.isScrollable() ? bounds : clip);
             } finally {
                 recycleNode(child);
             }
@@ -636,16 +713,94 @@ public final class UiDaemon {
         return LOADING.matcher(identity).find();
     }
 
+    private static Rect windowBounds(AccessibilityWindowInfo window, Rect display) {
+        Rect bounds = new Rect();
+        window.getBoundsInScreen(bounds);
+        if (!bounds.intersect(display)) bounds.setEmpty();
+        return bounds;
+    }
+
+    private static boolean isSystemBar(AccessibilityWindowInfo window, Rect bounds, Rect display) {
+        if (window.getType() != AccessibilityWindowInfo.TYPE_SYSTEM) return false;
+        CharSequence title = Build.VERSION.SDK_INT >= 24 ? window.getTitle() : null;
+        if (title != null && SYSTEM_BAR.matcher(title).matches()) return true;
+        // Untitled system strips on older releases.
+        return (title == null || title.length() == 0) && display.right != Integer.MAX_VALUE
+                && display.bottom != Integer.MAX_VALUE
+                && ((bounds.width() == display.width() && bounds.height() <= display.height() / 10
+                    && (bounds.top == 0 || bounds.bottom == display.bottom))
+                || (bounds.height() == display.height() && bounds.width() <= display.width() / 10
+                    && (bounds.left == 0 || bounds.right == display.right)));
+    }
+
+    private static final Pattern SYSTEM_BAR = Pattern.compile(
+            "(?:status|navigation|nav)[ _-]?bar.*", Pattern.CASE_INSENSITIVE);
+
     private TraverseState readTree(Request req) {
         clearCacheSafe();
-        AccessibilityNodeInfo root = getActiveRoot();
-        if (root == null) return null;
-        TraverseState state = new TraverseState(req.includeInvisible, req.maxNodes);
+        List<AccessibilityWindowInfo> windows = interactiveWindows();
+        AccessibilityNodeInfo root = null;
         try {
-            traverseNode(root, 0, state);
+            Collections.sort(windows, (a, b) -> Integer.compare(b.getLayer(), a.getLayer()));
+            root = activeRoot();
+            if (root == null) root = windowRoot(windows);
+            if (root == null) return null;
+            TraverseState state = new TraverseState(req.includeInvisible, req.maxNodes);
+            // Overlay packages must never satisfy the active-package guard.
+            CharSequence activePackage = root.getPackageName();
+            state.rootPackage = activePackage == null ? "" : activePackage.toString();
+            Rect display = displayBounds();
+            AccessibilityWindowInfo active = null;
+            for (AccessibilityWindowInfo window : windows) {
+                if (window.getId() == root.getWindowId()) {
+                    active = window;
+                    break;
+                }
+            }
+            Rect viewport = display;
+            if (active != null) {
+                viewport = windowBounds(active, display);
+            } else {
+                AccessibilityWindowInfo owner = null;
+                try {
+                    owner = root.getWindow();
+                } catch (SecurityException unavailable) {
+                    // Active-root access can be granted without interactive-window access.
+                    viewport = display;
+                }
+                if (owner != null) {
+                    try {
+                        viewport = windowBounds(owner, display);
+                    } finally {
+                        if (Build.VERSION.SDK_INT < 33) owner.recycle();
+                    }
+                }
+            }
+            traverseNode(root, 0, state, viewport);
+            // Never infer stacking from unrelated windows if the active window disappeared.
+            if (active == null || state.totalNodes >= DEFAULT_MAX_TRAVERSE_NODES) return state;
+            for (AccessibilityWindowInfo window : windows) {
+                if (window.getLayer() <= active.getLayer() || state.totalNodes >= DEFAULT_MAX_TRAVERSE_NODES) break;
+                if (window.getId() == active.getId()) continue;
+                int type = window.getType();
+                if (type != AccessibilityWindowInfo.TYPE_APPLICATION && type != AccessibilityWindowInfo.TYPE_SYSTEM) continue;
+                Rect bounds = windowBounds(window, display);
+                if (bounds.isEmpty() || !Rect.intersects(viewport, bounds)
+                        || isSystemBar(window, bounds, display)) continue;
+                AccessibilityNodeInfo overlay = window.getRoot();
+                try {
+                    if (overlay != null && overlay.getWindowId() != root.getWindowId()
+                            && overlay.isVisibleToUser()) {
+                        traverseNode(overlay, 0, state, bounds);
+                    }
+                } finally {
+                    recycleNode(overlay);
+                }
+            }
             return state;
         } finally {
             recycleNode(root);
+            recycleWindows(windows);
         }
     }
 

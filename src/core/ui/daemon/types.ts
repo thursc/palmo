@@ -22,6 +22,9 @@ export interface UiDaemonNode {
   readonly class: string;
   readonly text: string;
   readonly contentDesc: string;
+  readonly errorText?: string;
+  readonly paneTitle?: string;
+  readonly heading?: boolean;
   readonly resourceId: string;
   readonly package?: string;
   readonly bounds: readonly [number, number, number, number];

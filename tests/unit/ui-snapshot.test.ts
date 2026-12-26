@@ -229,6 +229,29 @@ describe("XML parsing, pruning, entities, bounds, and stateHash", () => {
     expect(simplifyAndroidClassName("")).toBe("");
   });
 
+  it("preserves legacy hash and delta and tracks each semantic attribute", () => {
+    const parse = (attrs: string) => makeSnapshot(parseUiHierarchyXml(
+      `<hierarchy><node text="Name" bounds="[0,0][40,40]" ${attrs}/></hierarchy>`,
+    ).elements);
+    const plain = parse("");
+    const blank = parse('error-text="" pane-title=" " heading="false"');
+    expect(blank.elements).toStrictEqual(plain.elements);
+    expect(plain.stateHash).toBe("f7ee6e1b8a5a5b21");
+    expect(blank.stateHash).toBe(plain.stateHash);
+    expect(formatDeltaUiSnapshot(plain, blank).changed).toEqual([]);
+    for (const [attrs, token] of [
+      ['error="Invalid"', 'err="Invalid"'], ['pane-title="Name"', 'pane="Name"'], ['heading="true"', " h "],
+    ] as const) {
+      const current = parse(attrs);
+      expect(current.stateHash).not.toBe(plain.stateHash);
+      expect(formatCompactUiSnapshot(current).elements[0]).toContain(token);
+      expect(formatDeltaUiSnapshot(plain, current).changed).toEqual([expect.stringContaining(token)]);
+    }
+    const password = parse('editable="true" password="true" error-text="secret"');
+    expect(password.elements[0]).not.toHaveProperty("errorText");
+    expect(password.elements[0]?.text).toBe("");
+  });
+
   it("prunes non-useful containers and invalid bounds while assigning compact e1..eN refs", () => {
     const parsed = parseUiHierarchyXml(SAMPLE_XML);
 

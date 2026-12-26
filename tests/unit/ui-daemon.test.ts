@@ -1,6 +1,6 @@
 import { withGuardDumps } from "../helpers/guard-mock.js";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from "node:fs";
+import { readFileSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -27,6 +27,81 @@ import {
   type UiDaemonProcessLike,
   type UiDaemonTreeResponse,
 } from "../../src/core/ui/ui-daemon.js";
+
+import { parseDaemonNode } from "../../src/core/ui/daemon/tree-mapper.js";
+
+describe("Android helper source contracts", () => {
+  const java = readFileSync(new URL("../../android-helper/src/dev/palmo/UiDaemon.java", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+
+  it("resolves hybrid prefetch only on API 33+ with legacy child lookup", () => {
+    expect(java).toContain("Build.VERSION.SDK_INT >= 33 ? findPrefetchChild() : null");
+    expect(java).toContain('getMethod("getChild", int.class, int.class)');
+    expect(java).toContain('getField("FLAG_PREFETCH_DESCENDANTS_HYBRID")');
+    expect(java).toContain("PREFETCH_CHILD.invoke(node, index, HYBRID)");
+    expect(java).toContain("return node.getChild(index)");
+    expect(java).toContain("childAt(node, i)");
+  });
+
+  it("intersects a fresh node rect and passes the scroll viewport to children", () => {
+    expect(java).toMatch(/Rect bounds = new Rect\(\);\s+node.getBoundsInScreen\(bounds\);\s+if \(!bounds.intersect\(clip\)/);
+    expect(java).toContain("boolean emit = visible || state.includeInvisible");
+    expect(java).toContain("traverseNode(child, depth + 1, state, node.isScrollable() ? bounds : clip)");
+    expect(java).toContain("display.getRealSize(size)");
+    expect(java).toContain("window.getBoundsInScreen(bounds)");
+    expect(java).toContain("!bounds.intersect(display)");
+  });
+
+  it("anchors capture to the active root and recycles filtered windows and overlay roots", () => {
+    expect(java).toContain("Integer.compare(b.getLayer(), a.getLayer())");
+    expect(java).toMatch(/root = activeRoot\(\);\s+if \(root == null\) root = windowRoot\(windows\)/);
+    expect(java).toContain("CharSequence activePackage = root.getPackageName()");
+    expect(java.match(/state\.rootPackage = /g)).toHaveLength(1);
+    expect(java).toContain("window.getLayer() <= active.getLayer()");
+    expect(java).toContain("window.getId() == active.getId()");
+    expect(java).toContain("type != AccessibilityWindowInfo.TYPE_APPLICATION && type != AccessibilityWindowInfo.TYPE_SYSTEM");
+    expect(java).toContain("isSystemBar(window, bounds, display)");
+    expect(java).toContain("overlay.isVisibleToUser()");
+    expect(java).toMatch(/finally \{\s+recycleNode\(overlay\)/);
+    expect(java).toMatch(/finally \{\s+recycleNode\(root\);\s+recycleWindows\(windows\)/);
+  });
+
+  it("guards the only error read and resolves optional API 28 metadata", () => {
+    expect(java.match(/node\.getError\(\)/g)).toHaveLength(1);
+    expect(java).toContain('if (!isPassword) appendOptionalText(state.nodesJson, "errorText", node.getError())');
+    for (const method of ["getPaneTitle", "isHeading"]) {
+      expect(java).toContain(`Build.VERSION.SDK_INT >= 28\n            ? findZeroArgMethod(AccessibilityNodeInfo.class, "${method}")`);
+    }
+  });
+});
+
+describe("daemon metadata", () => {
+  const tree: UiDaemonTreeResponse = {
+    ok: true, op: "tree", package: "mock", activity: "", rotation: 0,
+    totalNodes: 1, elapsedMs: 1, nodes: [],
+  };
+  const base = { bounds: [0, 0, 100, 80], editable: true };
+  const meta = { errorText: "Invalid", paneTitle: "Form", heading: true };
+  it("preserves useful semantic nodes and omits empty values", () => {
+    const node = parseDaemonNode({ ...base, editable: false, ...meta });
+    expect(node).toMatchObject(meta);
+    const snap = convertDaemonTreeToUiSnapshot("mock", { ...tree, nodes: [node] });
+    expect(snap.elements[0]).toMatchObject(meta);
+    expect(formatCompactUiSnapshot(snap).elements[0]).toContain('err="Invalid" pane="Form" h');
+    const blank = { errorText: " ", paneTitle: "", heading: false };
+    expect(parseDaemonNode({ ...base, ...blank })).toStrictEqual(parseDaemonNode(base));
+    const plain = parseDaemonNode(base);
+    const convert = (n: typeof plain) => convertDaemonTreeToUiSnapshot("mock", { ...tree, nodes: [n] }).elements;
+    expect(convert({ ...plain, ...blank })).toStrictEqual(convert(plain));
+  });
+  it("masks errors independently at both daemon boundaries", () => {
+    const secret = { password: true, errorText: "secret", text: "secret", contentDesc: "secret" };
+    const node = parseDaemonNode({ ...base, ...secret });
+    expect(node).not.toHaveProperty("errorText");
+    const snap = convertDaemonTreeToUiSnapshot("mock", { ...tree, nodes: [{ ...node, ...secret }] });
+    expect(snap.elements[0]).not.toHaveProperty("errorText");
+    expect(JSON.stringify(snap)).not.toContain("secret");
+  });
+});
 
 const tempDirs: string[] = [];
 
@@ -715,7 +790,7 @@ describe("UiDaemonManager warmUp", () => {
     vi.useFakeTimers({ toFake: ["performance"] });
     const sleep = vi.fn(async (ms: number) => { vi.advanceTimersByTime(ms); });
     const manager = new UiDaemonManager({ dataDir, sessionFactory: async () => session, pushDex: vi.fn(), sleep });
-    return { tree, sleep, manager, capture: (timeoutMs = 1000) =>
+    return { session, tree, sleep, manager, capture: (timeoutMs = 1000) =>
       manager.captureTree(transport, "MOCK-001", { timeoutMs, maxNodes: 20 }) };
   }
 
@@ -746,7 +821,24 @@ describe("UiDaemonManager warmUp", () => {
     }
   });
 
-  it.each([[1000, [150, 250]], [400, [150]], [100, []]] as const)(
+  it("invalidates a session closed during cold retry sleep", async () => {
+    const { session, tree, sleep, manager, capture } = setupCapture();
+    const invalidate = vi.spyOn(manager, "invalidateSession");
+    try {
+      tree.mockResolvedValueOnce(stub);
+      sleep.mockImplementationOnce(async () => {
+        tree.mockRestore();
+        await session.close();
+      });
+      await expect(capture()).rejects.toThrow(/closed/i);
+      expect(invalidate).toHaveBeenCalledWith("MOCK-001", session);
+    } finally {
+      vi.useRealTimers();
+      await manager.closeAll();
+    }
+  });
+
+  it.each([[1000, [150, 250]], [500, [150]], [400, [150]], [250, []], [100, []]] as const)(
     "bounds empty cold tree retries within %i ms", async (budget, delays) => {
       const { tree, sleep, manager, capture } = setupCapture();
       try {
