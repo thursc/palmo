@@ -10,7 +10,7 @@ import { viewportSignature, scrollGesture } from "./scroll.js";
 
 export function createTaps(ctx: BatchContext, guards: Guards, driver: Driver, semantic: Semantic) {
   const { options, expectedStateHash, accessOptions, sleepImpl, state } = ctx;
-  const { ensureGuardFresh, ensurePreMutationHashUnchanged, resolveRefElement } = guards;
+  const { ensureGuardFresh, ensurePreMutationHashUnchanged, resolveRefElement, assertTapTargetNotOccupied } = guards;
   const { acquireScrcpySession, sendTap, sendSwipe } = driver;
   const { captureLiveSemanticSnapshot, waitForTapChange } = semantic;
 
@@ -144,6 +144,7 @@ export function createTaps(ctx: BatchContext, guards: Guards, driver: Driver, se
         continue;
       }
 
+      assertTapTargetNotOccupied(target!, live.snapshot.elements, i, action.type);
       const { x, y } = target!.center;
       const command = await sendTap(i, action.type, acquired.session, x, y);
       state.mutated();

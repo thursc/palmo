@@ -5315,6 +5315,7 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
       ["survivor of two initial twins", [node(AT, SAVE), node("[100,700][300,800]", SAVE)], [node(MOVED, SAVE)], 1],
       ["anonymous target", [node(AT)], [node(MOVED)], 1],
       ["blank label only", [node(AT, { text: " " })], [node(MOVED, { text: " " })], 1],
+      ["blank resourceId only", [node(AT, { id: " " })], [node(MOVED, { id: " " })], 1],
       ["size beyond tolerance", [node(AT, SAVE)], [node("[100,520][360,620]", SAVE)], 1],
       ["disabled and displaced", [node(AT, SAVE)], [node(MOVED, { ...SAVE, enabled: false })], 1],
       ["disabled in place", [node(AT, SAVE)], [node(AT, { ...SAVE, enabled: false })], 1],
@@ -5397,14 +5398,13 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
       const error = await failSecondTap([OPEN, node(AT, SAVE)], screen([OPEN, ...target, dialog]));
       expect(error.details).toEqual({
         reason: "target_occupied", ref: "e2", stepIndex: 1, actionType: "tap",
-        occupierClass: "FrameLayout", occupierResourceId: "app:id/dialog",
       });
     });
 
     it("refuses recovery under a non-clickable overlay", async () => {
       const error = await failSecondTap([OPEN, node(AT, SAVE)], screen([OPEN, node(MOVED, SAVE),
         node(MOVED, { cls: "TextView", text: "Private snackbar", clickable: false })]));
-      expect(error.details).toMatchObject({ reason: "target_occupied", occupierClass: "TextView" });
+      expect(error.details).toMatchObject({ reason: "target_occupied" });
     });
 
     it.each([
@@ -5423,6 +5423,172 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
         reason: "target_disappeared", stepIndex: 0, actionType: action.type,
         ...("ref" in action ? { ref: action.ref } : {}),
       });
+    });
+
+    /** Taps e1 and then e2, expecting both taps to be sent. */
+    async function secondTap(
+      before: readonly string[],
+      after: readonly string[],
+      options: Partial<Parameters<typeof runUiActions>[2]> = {},
+    ): Promise<string | undefined> {
+      const { transport, inputs } = makeDevice(screen(before), { onInput: () => screen(after) });
+      await runUiActions(transport, "PIX-001", { actions: [...tapBoth], ...options });
+      expect(inputs).toHaveLength(2);
+      return inputs[1];
+    }
+
+    it("recovers a unique target displaced by 300px", async () => {
+      expect(await secondTap([OPEN, node(AT, SAVE)], [OPEN, node("[100,700][300,800]", SAVE)]))
+        .toBe("'input' 'tap' '200' '750'");
+    });
+
+    it("accepts 24px without recovery and requires recovery from 25px", async () => {
+      // Open mode never recovers, which isolates the plain center tolerance.
+      const open = { guardOptions: { mode: "open" } } as const;
+      const before = [OPEN, node(AT, SAVE)];
+      expect(await secondTap(before, [OPEN, node("[100,424][300,524]", SAVE)], open))
+        .toBe("'input' 'tap' '200' '474'");
+      const past = [OPEN, node("[100,425][300,525]", SAVE)];
+      const error = await failSecondTap(before, screen(past), open);
+      expect(error.details).toMatchObject({ reason: "target_shifted" });
+      expect(await secondTap(before, past)).toBe("'input' 'tap' '200' '475'");
+    });
+
+    it.each([["in place", 400], ["displaced", 520]] as const)(
+      "accepts exactly 25%% size drift and rejects more (%s)", async (_label, top) => {
+        const before = [OPEN, node(AT, SAVE)];
+        const resized = (right: number, height: number) =>
+          [OPEN, node(`[75,${top}][${right},${top + height}]`, SAVE)];
+        expect(await secondTap(before, resized(325, 125))).toBe(`'input' 'tap' '200' '${top + 62}'`);
+        for (const after of [resized(326, 100), resized(325, 126)]) {
+          const error = await failSecondTap(before, screen(after));
+          expect(error.details).toMatchObject({ reason: "target_shifted", candidateCount: 1 });
+        }
+      },
+    );
+
+    it("keeps preferring the only nearby match over a distant twin", async () => {
+      expect(await secondTap([OPEN, node(AT, SAVE)],
+        [OPEN, node("[100,410][300,510]", SAVE), node("[100,700][300,800]", SAVE)]))
+        .toBe("'input' 'tap' '200' '460'");
+    });
+
+    const WIDE = "[50,300][900,700]";
+    const PARTIAL = "[150,300][900,700]";
+    const DIALOG = { id: "app:id/dialog", cls: "FrameLayout" };
+
+    it.each([
+      ["after it, enclosing it", [], [node(AT, SAVE), node(WIDE, DIALOG)]],
+      ["after it, inside it", [], [node(AT, SAVE), node("[180,430][220,470]", DIALOG)]],
+      ["before it, enclosing it", [], [node(WIDE, DIALOG), node(AT, SAVE)]],
+      ["before it, partially covering it", [], [node(PARTIAL, DIALOG), node(AT, SAVE)]],
+      ["as a second copy of its container", [node(WIDE, DIALOG)],
+        [node(WIDE, DIALOG), node(WIDE, DIALOG), node(AT, SAVE)]],
+      ["as a layer that became clickable", [node(PARTIAL, { ...DIALOG, text: "Private", clickable: false })],
+        [node(PARTIAL, { ...DIALOG, text: "Private" }), node(AT, SAVE)]],
+      ["as a layer that became clickable over a missing target",
+        [node(PARTIAL, { ...DIALOG, text: "Private", clickable: false })],
+        [node(PARTIAL, { ...DIALOG, text: "Private" })]],
+    ] as const)("sends no tap when a control covers the unmoved target: %s", async (_label, layers, after) => {
+      // e1 is always the trigger, so look the target up by its position in the initial tree.
+      const ref = `e${layers.length + 2}`;
+      const error = await failSecondTap([OPEN, ...layers, node(AT, SAVE)], screen([OPEN, ...after]), {
+        actions: [{ type: "tap", ref: "e1" }, { type: "tap", ref }],
+      });
+      expect(error.details).toEqual({
+        reason: "target_occupied", ref, stepIndex: 1, actionType: "tap",
+      });
+    });
+
+    it("does not mistake the target's own container, label, or child for an occupier", async () => {
+      const row = (desc: string) => node(WIDE, { cls: "LinearLayout", desc });
+      const label = node(AT, { cls: "TextView", text: "Label", clickable: false });
+      const child = node("[180,430][220,470]", { id: "app:id/child" });
+      const { transport, inputs } = makeDevice(screen([OPEN, row("1 item"), node(AT, SAVE), label, child]), {
+        onInput: () => screen([OPEN, row("2 items"), node(AT, SAVE), label, child]),
+      });
+      await runUiActions(transport, "PIX-001", {
+        actions: [{ type: "tap", ref: "e1" }, { type: "tap", ref: "e3" }],
+      });
+      expect(inputs).toEqual([FIRST_TAP, "'input' 'tap' '200' '450'"]);
+    });
+
+    it("never exposes raw UI identifiers or classes in details", async () => {
+      const secret = "PRIVATE-SERIAL-123";
+      const dialog = node(WIDE, { id: secret, cls: secret, text: secret, desc: secret });
+      for (const after of [[dialog], [node(AT, SAVE), dialog], [node(MOVED, SAVE), dialog]]) {
+        const error = await failSecondTap([OPEN, node(AT, SAVE)], screen([OPEN, ...after]));
+        expect(error.details).toMatchObject({ reason: "target_occupied" });
+        expect(JSON.stringify(error)).not.toContain(secret);
+      }
+    });
+
+    const semanticActions = [
+      { type: "tapText", text: "Target" },
+      { type: "tapAndWaitChange", text: "Target" },
+      { type: "scrollToText", text: "Target", tapOnFound: true },
+      { type: "typeInto", textMatch: "Target", text: "typed" },
+    ] as const;
+    const LABEL = node(AT, { cls: "TextView", text: "Target", clickable: false });
+
+    describe.each(semanticActions)("semantic $type", (action) => {
+      it.each([
+        ["enclosing dialog", [LABEL, node(WIDE, DIALOG)]],
+        ["dialog listed first", [node(PARTIAL, DIALOG), LABEL]],
+        ["smaller control", [LABEL, node("[180,430][220,470]", DIALOG)]],
+      ] as const)("sends no tap under another control (%s)", async (_label, nodes) => {
+        const { transport, inputs } = makeDevice(screen(nodes));
+        const error: unknown = await runUiActions(transport, "PIX-001", {
+          actions: [action], sleep: noSleep,
+        }).catch((reason: unknown) => reason);
+        expect(error).toMatchObject({ code: "STALE_UI_STATE", retryable: true });
+        expect((error as PalmoError).details).toEqual({
+          reason: "target_occupied", stepIndex: 0, actionType: action.type,
+        });
+        expect((error as PalmoError).message).not.toContain("Target");
+        expect(inputs).toEqual([]);
+      });
+
+      it("sends no tap when a control appears while scrcpy connects", async () => {
+        const { transport, state } = makeDevice(screen([LABEL]));
+        const tap = vi.fn(async () => undefined);
+        const manager = new ScrcpySessionManager({
+          dataDir: createTempDataDir(),
+          env: {},
+          sessionFactory: async ({ serial }) => {
+            state.screen = screen([LABEL, node(WIDE, DIALOG)]);
+            return {
+              serial, isOpen: true, tap,
+              swipe: async () => undefined, type: async () => undefined,
+              key: async () => undefined, close: async () => undefined,
+            };
+          },
+        });
+        await expect(runUiActions(transport, "PIX-001", {
+          actions: [action], driver: "scrcpy", scrcpyManager: manager, sleep: noSleep,
+        })).rejects.toMatchObject({ code: "STALE_UI_STATE", details: { reason: "target_occupied" } });
+        expect(tap).not.toHaveBeenCalled();
+        await manager.closeAll();
+      });
+
+      it("taps through its own clickable container and plain children", async () => {
+        const { transport, inputs } = makeDevice(screen([
+          node(WIDE, { cls: "LinearLayout" }), LABEL,
+          node("[180,430][220,470]", { cls: "TextView", text: "Hint", clickable: false }),
+        ]), {
+          onInput: () => screen([node(AT, { cls: "EditText", text: "Changed", extra: 'focused="true"' })]),
+        });
+        await runUiActions(transport, "PIX-001", { actions: [action], sleep: noSleep });
+        expect(inputs[0]).toBe("'input' 'tap' '200' '450'");
+      });
+    });
+
+    it("treats a wrapper and its same-label clickable child as one control", async () => {
+      const { transport, inputs } = makeDevice(screen([
+        node(AT, { cls: "ViewGroup", desc: "Home", clickable: false }), node(AT, { desc: "Home" }),
+      ]));
+      await runUiActions(transport, "PIX-001", { actions: [{ type: "tapText", text: "Home" }] });
+      expect(inputs).toEqual(["'input' 'tap' '200' '450'"]);
     });
 
     it("serializes details only when defined", () => {

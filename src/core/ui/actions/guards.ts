@@ -11,7 +11,7 @@ import {
   type UiElement,
 } from "../snapshot.js";
 import { type UiAction } from "./types.js";
-import { resolveRefTarget, type TargetFailureDetails } from "./targeting.js";
+import { isTapTargetOccupied, resolveRefTarget, type TargetFailureDetails } from "./targeting.js";
 import { type BatchContext } from "./context.js";
 
 export function createGuards(ctx: BatchContext) {
@@ -202,6 +202,7 @@ export function createGuards(ctx: BatchContext) {
       original,
       initialSnapshot,
       refreshed.snapshot,
+      actionType,
       sameWindowVerified,
     );
 
@@ -222,7 +223,27 @@ export function createGuards(ctx: BatchContext) {
     return { element: resolution.element, hash: refreshed.snapshot.stateHash };
   };
 
-  return { assertWindowContextUnchanged, ensureGuardFresh, ensurePreMutationHashUnchanged, resolveRefElement };
+  /** For targets found by text in a live tree, which have no earlier tree to compare against. */
+  const assertTapTargetNotOccupied = (
+    target: UiElement,
+    elements: readonly UiElement[],
+    stepIndex: number,
+    actionType: UiAction["type"],
+  ): void => {
+    if (isTapTargetOccupied(target, elements, actionType)) {
+      throw new PalmoError({
+        code: "STALE_UI_STATE",
+        message: `UI target is covered by another control in step ${stepIndex + 1} (${actionType}) after ${state.executedSteps.length} executed step(s). No tap was sent to it. Re-capture snapshot and retry.`,
+        retryable: true,
+        details: { reason: "target_occupied", stepIndex, actionType } satisfies TargetFailureDetails,
+      });
+    }
+  };
+
+  return {
+    assertWindowContextUnchanged, ensureGuardFresh, ensurePreMutationHashUnchanged,
+    resolveRefElement, assertTapTargetNotOccupied,
+  };
 }
 
 export type Guards = ReturnType<typeof createGuards>;

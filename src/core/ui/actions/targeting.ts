@@ -7,15 +7,13 @@ const ANCESTOR_CONTAIN_TOLERANCE_PX = 2;
 
 export type TargetFailureReason = "target_disappeared" | "target_shifted" | "target_occupied";
 
-/** `PalmoError.details` for target failures. Must never carry text, contentDesc, or serials. */
+/** `PalmoError.details` for target failures. Must never carry raw strings from the UI tree. */
 export type TargetFailureDetails = {
   readonly reason: TargetFailureReason;
   readonly stepIndex: number;
   readonly actionType: UiAction["type"];
   readonly ref?: string;
   readonly candidateCount?: number;
-  readonly occupierClass?: string;
-  readonly occupierResourceId?: string;
 };
 
 export function normalizeUiMatchText(raw: string): string {
@@ -338,7 +336,7 @@ function hasSameIdentity(a: UiElement, b: UiElement): boolean {
 
 /** Same field as `original` for diagnosis: identified editables keep their identity as text changes. */
 function isSameTarget(original: UiElement, candidate: UiElement): boolean {
-  if (original.editable && candidate.editable && original.resourceId.length > 0) {
+  if (original.editable && candidate.editable && original.resourceId.trim().length > 0) {
     return original.class === candidate.class && original.resourceId === candidate.resourceId;
   }
   return hasSameIdentity(original, candidate);
@@ -349,51 +347,101 @@ function coversPoint(element: UiElement, point: UiPoint): boolean {
   return left <= point.x && point.x < right && top <= point.y && point.y < bottom;
 }
 
-/**
- * Frontmost element drawn after `target` that covers its center. Children and labels that
- * already covered the original target in the initial tree are part of it, not occupiers.
- */
-function findTargetOccupier(
-  original: UiElement,
-  target: UiElement,
-  before: readonly UiElement[],
-  after: readonly UiElement[],
-): UiElement | undefined {
-  const ownLayers = before
-    .slice(before.indexOf(original) + 1)
-    .filter((el) => coversPoint(el, original.center));
-  return after
-    .slice(after.indexOf(target) + 1)
-    .findLast(
-      (el) => coversPoint(el, target.center) && !ownLayers.some((own) => hasSameIdentity(own, el)),
-    );
+function isInteractive(element: UiElement): boolean {
+  return element.clickable || element.longClickable || element.editable;
 }
 
-/** Interactive element now under the original tap point that was not already there before. */
-function findReplacementOccupier(
+/** typeInto on a label or fake search bar expects an input there; its focus check validates it. */
+function isExpectedInput(target: UiElement, layer: UiElement, actionType: UiAction["type"]): boolean {
+  return actionType === "typeInto" && !target.editable && layer.editable;
+}
+
+/**
+ * Whether a different interactive control covers the center of a target found in a single tree.
+ * Dump order is not z-order, but ancestors always precede their descendants: only an earlier
+ * element enclosing the target can be its container.
+ */
+export function isTapTargetOccupied(
+  target: UiElement,
+  elements: readonly UiElement[],
+  actionType: UiAction["type"],
+): boolean {
+  const targetIndex = elements.indexOf(target);
+  return elements.some((el, index) => {
+    if (
+      el === target ||
+      !isInteractive(el) ||
+      !coversPoint(el, target.center) ||
+      isExpectedInput(target, el, actionType)
+    ) {
+      return false;
+    }
+    if (index < targetIndex) {
+      return !boundsContainWithTolerance(el.bounds, target.bounds);
+    }
+    // A wrapper and its clickable child can expose the same label for a single control.
+    const sharesLabel =
+      (target.text.trim().length > 0 && el.text === target.text) ||
+      (target.contentDesc.trim().length > 0 && el.contentDesc === target.contentDesc);
+    return !(sharesLabel && boundsContainWithTolerance(target.bounds, el.bounds));
+  });
+}
+
+/**
+ * Whether a layer that was not already over (or around) the original target now covers `target`.
+ * Each initial layer accounts for one unchanged layer, so new, duplicated, or newly interactive
+ * ones count as occupiers wherever they appear in the dump. `target` is `original` itself when
+ * it no longer exists in `after`.
+ */
+function hasNewLayerOver(
   original: UiElement,
   before: readonly UiElement[],
+  target: UiElement,
   after: readonly UiElement[],
-): UiElement | undefined {
-  return after.findLast(
-    (el) =>
-      (el.clickable || el.editable) &&
-      coversPoint(el, original.center) &&
-      !before.some(
-        (prev) =>
-          prev !== original && coversPoint(prev, original.center) && hasSameIdentity(prev, el),
-      ),
+  actionType: UiAction["type"],
+  includeNonInteractive: boolean,
+): boolean {
+  const originalIndex = before.indexOf(original);
+  const targetIndex = after.indexOf(target);
+  const known = before.flatMap((element, index) =>
+    element !== original && coversPoint(element, original.center)
+      ? [{ element, precedes: index < originalIndex }]
+      : [],
   );
+  return after.some((el, index) => {
+    if (el === target || !coversPoint(el, target.center)) {
+      return false;
+    }
+    const encloses = boundsContainWithTolerance(el.bounds, target.bounds);
+    const enclosed = boundsContainWithTolerance(target.bounds, el.bounds);
+    const knownIndex = known.findIndex(
+      ({ element: prev, precedes }) =>
+        prev.class === el.class &&
+        prev.resourceId === el.resourceId &&
+        prev.clickable === el.clickable &&
+        prev.longClickable === el.longClickable &&
+        prev.editable === el.editable &&
+        (targetIndex === -1 || precedes === index < targetIndex) &&
+        encloses === boundsContainWithTolerance(prev.bounds, original.bounds) &&
+        enclosed === boundsContainWithTolerance(original.bounds, prev.bounds) &&
+        // Containers and identified layers may update their own label (counters, state).
+        (encloses || el.resourceId.trim().length > 0 || hasSameIdentity(prev, el)),
+    );
+    if (knownIndex !== -1) {
+      known.splice(knownIndex, 1);
+      return false;
+    }
+    return (
+      (includeNonInteractive || isInteractive(el)) && !isExpectedInput(target, el, actionType)
+    );
+  });
 }
 
 export type RefTargetResolution =
   | { readonly element: UiElement }
   | {
       readonly element?: undefined;
-      readonly failure: Pick<
-        TargetFailureDetails,
-        "reason" | "candidateCount" | "occupierClass" | "occupierResourceId"
-      >;
+      readonly failure: Pick<TargetFailureDetails, "reason" | "candidateCount">;
     };
 
 /**
@@ -405,41 +453,37 @@ export function resolveRefTarget(
   original: UiElement,
   before: Pick<UiSnapshot, "elements" | "truncated">,
   after: Pick<UiSnapshot, "elements" | "truncated">,
+  actionType: UiAction["type"],
   allowRecovery: boolean,
 ): RefTargetResolution {
+  const isOccupied = (target: UiElement, includeNonInteractive: boolean): boolean =>
+    hasNewLayerOver(
+      original, before.elements, target, after.elements, actionType, includeNonInteractive,
+    );
+  const occupied: RefTargetResolution = { failure: { reason: "target_occupied" } };
+
   const compatible = after.elements.filter((el) => isCompatibleRefTarget(original, el));
   if (compatible.length === 1) {
-    return { element: compatible[0]! };
+    const element = compatible[0]!;
+    return isOccupied(element, false) ? occupied : { element };
   }
   if (compatible.length > 1) {
     return { failure: { reason: "target_shifted", candidateCount: compatible.length } };
   }
 
-  const occupied = (occupier: UiElement): RefTargetResolution => ({
-    failure: {
-      reason: "target_occupied",
-      occupierClass: occupier.class,
-      occupierResourceId: occupier.resourceId,
-    },
-  });
-
   const candidates = after.elements.filter((el) => isSameTarget(original, el));
   const candidate = candidates[0];
   if (candidate === undefined) {
-    const occupier = findReplacementOccupier(original, before.elements, after.elements);
-    return occupier !== undefined
-      ? occupied(occupier)
-      : { failure: { reason: "target_disappeared" } };
+    return isOccupied(original, false) ? occupied : { failure: { reason: "target_disappeared" } };
   }
   if (candidates.length === 1) {
-    const occupier = findTargetOccupier(original, candidate, before.elements, after.elements);
-    if (occupier !== undefined) {
-      return occupied(occupier);
+    // Displaced targets are held to a stricter bar: any new layer over them blocks recovery.
+    if (isOccupied(candidate, true)) {
+      return occupied;
     }
-    const isIdentified =
-      original.resourceId.length > 0 ||
-      original.text.trim().length > 0 ||
-      original.contentDesc.trim().length > 0;
+    const isIdentified = [original.resourceId, original.text, original.contentDesc].some(
+      (value) => value.trim().length > 0,
+    );
     if (
       allowRecovery &&
       isIdentified &&

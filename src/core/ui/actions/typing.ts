@@ -26,7 +26,7 @@ import { type Semantic } from "./semantic.js";
 
 export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, semantic: Semantic) {
   const { transport, device, options, expectedStateHash, requestedDriver, sleepImpl, shellOpts, snapshotOpts, state } = ctx;
-  const { ensureGuardFresh, ensurePreMutationHashUnchanged, resolveRefElement } = guards;
+  const { ensureGuardFresh, ensurePreMutationHashUnchanged, resolveRefElement, assertTapTargetNotOccupied } = guards;
   const { acquireScrcpySession, runOnScrcpySession, sendTap } = driver;
   const { captureLiveSemanticSnapshot } = semantic;
 
@@ -303,6 +303,9 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
       await ensureGuardFresh(i, "typeInto", action.ref ?? target.ref, state.hasMutated);
     }
 
+    if (action.ref === undefined) {
+      assertTapTargetNotOccupied(target, preTapElements, i, "typeInto");
+    }
     await sendTap(i, "typeInto", focusSessionResult.session, target.center.x, target.center.y);
 
     state.mutated();
