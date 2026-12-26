@@ -11,7 +11,7 @@ import {
   type UiElement,
 } from "../snapshot.js";
 import { type UiAction } from "./types.js";
-import { isCompatibleRefTarget } from "./targeting.js";
+import { resolveRefTarget, type TargetFailureDetails } from "./targeting.js";
 import { type BatchContext } from "./context.js";
 
 export function createGuards(ctx: BatchContext) {
@@ -134,17 +134,21 @@ export function createGuards(ctx: BatchContext) {
         retryable: true,
       });
     }
-    const original = state.initialSnapshot?.elements.find((element) => element.ref === ref);
-    if (original === undefined) {
+    const initialSnapshot = state.initialSnapshot;
+    const original = initialSnapshot?.elements.find((element) => element.ref === ref);
+    if (initialSnapshot === null || original === undefined) {
       throw new PalmoError({
         code: "ELEMENT_NOT_FOUND",
         message: `UI element "${ref}" was not found in the current snapshot (step ${stepIndex + 1}, after ${state.executedSteps.length} executed step(s)).`,
         retryable: false,
+        details: {
+          reason: "target_disappeared", ref, stepIndex, actionType,
+        } satisfies TargetFailureDetails,
       });
     }
 
-    if (!state.snapshotDirty && state.initialSnapshot !== null) {
-      return { element: original, hash: state.initialSnapshot.stateHash };
+    if (!state.snapshotDirty) {
+      return { element: original, hash: initialSnapshot.stateHash };
     }
 
     const refreshed = await captureUiSnapshotWithContextInQueue(
@@ -175,29 +179,38 @@ export function createGuards(ctx: BatchContext) {
       });
     }
 
-    if (
-      state.initialSnapshot !== null &&
-      refreshed.snapshot.rotation !== state.initialSnapshot.rotation
-    ) {
+    if (refreshed.snapshot.rotation !== initialSnapshot.rotation) {
       throw new PalmoError({
         code: "STALE_UI_STATE",
-        message: `UI rotation changed from ${String(state.initialSnapshot.rotation)} to ${String(refreshed.snapshot.rotation)} before step ${stepIndex + 1} (${actionType} ref=${ref}) after ${state.executedSteps.length} executed step(s). Re-capture snapshot and retry.`,
+        message: `UI rotation changed from ${String(initialSnapshot.rotation)} to ${String(refreshed.snapshot.rotation)} before step ${stepIndex + 1} (${actionType} ref=${ref}) after ${state.executedSteps.length} executed step(s). Re-capture snapshot and retry.`,
         retryable: true,
+        details: {
+          reason: "target_shifted", ref, stepIndex, actionType,
+        } satisfies TargetFailureDetails,
       });
     }
 
     // Always require a single unambiguous compatible candidate (even when the same ref index exists)
     // so an inserted sibling within center tolerance cannot hijack the original target.
-    const compatible = refreshed.snapshot.elements.filter((element) =>
-      isCompatibleRefTarget(original, element),
+    // Recovering a displaced target also needs proof that this is still the same window, which
+    // assertWindowContextUnchanged only provides in strict mode with both contexts available.
+    const sameWindowVerified =
+      accessOptions.mode === "strict" &&
+      state.initialWindowContext !== null &&
+      refreshed.windowContext !== undefined;
+    const resolution = resolveRefTarget(
+      original,
+      initialSnapshot,
+      refreshed.snapshot,
+      sameWindowVerified,
     );
-    const resolved = compatible.length === 1 ? compatible[0] : undefined;
 
-    if (resolved === undefined) {
+    if (resolution.element === undefined) {
       throw new PalmoError({
         code: "STALE_UI_STATE",
         message: `UI target "${ref}" is no longer uniquely compatible or present on screen before step ${stepIndex + 1} (${actionType} ref=${ref}) after ${state.executedSteps.length} executed step(s). Re-capture snapshot and retry.`,
         retryable: true,
+        details: { ...resolution.failure, ref, stepIndex, actionType } satisfies TargetFailureDetails,
       });
     }
 
@@ -206,7 +219,7 @@ export function createGuards(ctx: BatchContext) {
       state.lastKnownWindowContext = refreshed.windowContext;
     }
     state.snapshotDirty = false;
-    return { element: resolved, hash: refreshed.snapshot.stateHash };
+    return { element: resolution.element, hash: refreshed.snapshot.stateHash };
   };
 
   return { assertWindowContextUnchanged, ensureGuardFresh, ensurePreMutationHashUnchanged, resolveRefElement };

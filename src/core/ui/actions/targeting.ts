@@ -1,8 +1,22 @@
-import { type UiBounds, type UiElement } from "../snapshot.js";
+import { type UiBounds, type UiElement, type UiPoint, type UiSnapshot } from "../snapshot.js";
+import { type UiAction } from "./types.js";
 
 const MAX_REF_CENTER_DRIFT_PX = 24;
 const MAX_REF_SIZE_DRIFT_RATIO = 0.25;
 const ANCESTOR_CONTAIN_TOLERANCE_PX = 2;
+
+export type TargetFailureReason = "target_disappeared" | "target_shifted" | "target_occupied";
+
+/** `PalmoError.details` for target failures. Must never carry text, contentDesc, or serials. */
+export type TargetFailureDetails = {
+  readonly reason: TargetFailureReason;
+  readonly stepIndex: number;
+  readonly actionType: UiAction["type"];
+  readonly ref?: string;
+  readonly candidateCount?: number;
+  readonly occupierClass?: string;
+  readonly occupierResourceId?: string;
+};
 
 export function normalizeUiMatchText(raw: string): string {
   return raw.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().trim();
@@ -146,6 +160,17 @@ function hasUniqueClassAndResourceId(
   return count === 1;
 }
 
+function isSizeWithinDrift(original: UiElement, candidate: UiElement): boolean {
+  const origWidth = original.bounds.right - original.bounds.left;
+  const origHeight = original.bounds.bottom - original.bounds.top;
+  const candWidth = candidate.bounds.right - candidate.bounds.left;
+  const candHeight = candidate.bounds.bottom - candidate.bounds.top;
+  return (
+    Math.abs(origWidth - candWidth) <= origWidth * MAX_REF_SIZE_DRIFT_RATIO &&
+    Math.abs(origHeight - candHeight) <= origHeight * MAX_REF_SIZE_DRIFT_RATIO
+  );
+}
+
 function areEditableElementsWithinGeometry(a: UiElement, b: UiElement): boolean {
   if (a.class !== b.class || a.resourceId !== b.resourceId) {
     return false;
@@ -156,17 +181,7 @@ function areEditableElementsWithinGeometry(a: UiElement, b: UiElement): boolean 
   ) {
     return false;
   }
-  const origWidth = a.bounds.right - a.bounds.left;
-  const origHeight = a.bounds.bottom - a.bounds.top;
-  const candWidth = b.bounds.right - b.bounds.left;
-  const candHeight = b.bounds.bottom - b.bounds.top;
-  if (
-    Math.abs(origWidth - candWidth) > origWidth * MAX_REF_SIZE_DRIFT_RATIO ||
-    Math.abs(origHeight - candHeight) > origHeight * MAX_REF_SIZE_DRIFT_RATIO
-  ) {
-    return false;
-  }
-  return true;
+  return isSizeWithinDrift(a, b);
 }
 
 function isSamePreFocusedEditable(
@@ -309,19 +324,137 @@ export function isCompatibleRefTarget(
     return false;
   }
 
-  const origWidth = original.bounds.right - original.bounds.left;
-  const origHeight = original.bounds.bottom - original.bounds.top;
-  const candWidth = candidate.bounds.right - candidate.bounds.left;
-  const candHeight = candidate.bounds.bottom - candidate.bounds.top;
-  const maxWidthDrift = origWidth * MAX_REF_SIZE_DRIFT_RATIO;
-  const maxHeightDrift = origHeight * MAX_REF_SIZE_DRIFT_RATIO;
+  return isSizeWithinDrift(original, candidate);
+}
 
-  if (
-    Math.abs(origWidth - candWidth) > maxWidthDrift ||
-    Math.abs(origHeight - candHeight) > maxHeightDrift
-  ) {
-    return false;
+function hasSameIdentity(a: UiElement, b: UiElement): boolean {
+  return (
+    a.class === b.class &&
+    a.resourceId === b.resourceId &&
+    a.text === b.text &&
+    a.contentDesc === b.contentDesc
+  );
+}
+
+/** Same field as `original` for diagnosis: identified editables keep their identity as text changes. */
+function isSameTarget(original: UiElement, candidate: UiElement): boolean {
+  if (original.editable && candidate.editable && original.resourceId.length > 0) {
+    return original.class === candidate.class && original.resourceId === candidate.resourceId;
+  }
+  return hasSameIdentity(original, candidate);
+}
+
+function coversPoint(element: UiElement, point: UiPoint): boolean {
+  const { left, top, right, bottom } = element.bounds;
+  return left <= point.x && point.x < right && top <= point.y && point.y < bottom;
+}
+
+/**
+ * Frontmost element drawn after `target` that covers its center. Children and labels that
+ * already covered the original target in the initial tree are part of it, not occupiers.
+ */
+function findTargetOccupier(
+  original: UiElement,
+  target: UiElement,
+  before: readonly UiElement[],
+  after: readonly UiElement[],
+): UiElement | undefined {
+  const ownLayers = before
+    .slice(before.indexOf(original) + 1)
+    .filter((el) => coversPoint(el, original.center));
+  return after
+    .slice(after.indexOf(target) + 1)
+    .findLast(
+      (el) => coversPoint(el, target.center) && !ownLayers.some((own) => hasSameIdentity(own, el)),
+    );
+}
+
+/** Interactive element now under the original tap point that was not already there before. */
+function findReplacementOccupier(
+  original: UiElement,
+  before: readonly UiElement[],
+  after: readonly UiElement[],
+): UiElement | undefined {
+  return after.findLast(
+    (el) =>
+      (el.clickable || el.editable) &&
+      coversPoint(el, original.center) &&
+      !before.some(
+        (prev) =>
+          prev !== original && coversPoint(prev, original.center) && hasSameIdentity(prev, el),
+      ),
+  );
+}
+
+export type RefTargetResolution =
+  | { readonly element: UiElement }
+  | {
+      readonly element?: undefined;
+      readonly failure: Pick<
+        TargetFailureDetails,
+        "reason" | "candidateCount" | "occupierClass" | "occupierResourceId"
+      >;
+    };
+
+/**
+ * Re-locates a ref in a refreshed tree. A target that moved beyond the center tolerance is
+ * recovered only when `allowRecovery` is set (the caller verified the same window) and it is
+ * identified, unique in both complete trees, otherwise unchanged, and not covered.
+ */
+export function resolveRefTarget(
+  original: UiElement,
+  before: Pick<UiSnapshot, "elements" | "truncated">,
+  after: Pick<UiSnapshot, "elements" | "truncated">,
+  allowRecovery: boolean,
+): RefTargetResolution {
+  const compatible = after.elements.filter((el) => isCompatibleRefTarget(original, el));
+  if (compatible.length === 1) {
+    return { element: compatible[0]! };
+  }
+  if (compatible.length > 1) {
+    return { failure: { reason: "target_shifted", candidateCount: compatible.length } };
   }
 
-  return true;
+  const occupied = (occupier: UiElement): RefTargetResolution => ({
+    failure: {
+      reason: "target_occupied",
+      occupierClass: occupier.class,
+      occupierResourceId: occupier.resourceId,
+    },
+  });
+
+  const candidates = after.elements.filter((el) => isSameTarget(original, el));
+  const candidate = candidates[0];
+  if (candidate === undefined) {
+    const occupier = findReplacementOccupier(original, before.elements, after.elements);
+    return occupier !== undefined
+      ? occupied(occupier)
+      : { failure: { reason: "target_disappeared" } };
+  }
+  if (candidates.length === 1) {
+    const occupier = findTargetOccupier(original, candidate, before.elements, after.elements);
+    if (occupier !== undefined) {
+      return occupied(occupier);
+    }
+    const isIdentified =
+      original.resourceId.length > 0 ||
+      original.text.trim().length > 0 ||
+      original.contentDesc.trim().length > 0;
+    if (
+      allowRecovery &&
+      isIdentified &&
+      // A twin in the initial tree (or past the node limit) could be the one that survived.
+      !before.truncated &&
+      !after.truncated &&
+      before.elements.filter((el) => isSameTarget(original, el)).length === 1 &&
+      hasSameIdentity(original, candidate) &&
+      original.clickable === candidate.clickable &&
+      original.editable === candidate.editable &&
+      original.enabled === candidate.enabled &&
+      isSizeWithinDrift(original, candidate)
+    ) {
+      return { element: candidate };
+    }
+  }
+  return { failure: { reason: "target_shifted", candidateCount: candidates.length } };
 }

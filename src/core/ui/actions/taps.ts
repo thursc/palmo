@@ -1,7 +1,7 @@
 import { PalmoError } from "../../types.js";
 import { type UiBounds, type UiSnapshotWithContext } from "../snapshot.js";
 import { type UiAction } from "./types.js";
-import { findUiTextMatches } from "./targeting.js";
+import { findUiTextMatches, type TargetFailureDetails } from "./targeting.js";
 import { type BatchContext } from "./context.js";
 import { type Guards } from "./guards.js";
 import { type Driver } from "./driver.js";
@@ -44,6 +44,9 @@ export function createTaps(ctx: BatchContext, guards: Guards, driver: Driver, se
       code: "STALE_UI_STATE",
       message: `List did not stabilize after scrolling in step ${i + 1}. No tap was sent.`,
       retryable: true,
+      details: {
+        reason: "target_shifted", stepIndex: i, actionType: action.type,
+      } satisfies TargetFailureDetails,
     });
   };
 
@@ -98,6 +101,9 @@ export function createTaps(ctx: BatchContext, guards: Guards, driver: Driver, se
             code: "ELEMENT_NOT_FOUND",
             message: `Text not found after ${swipes} swipes (step ${i + 1}, after ${state.executedSteps.length} executed step(s)).`,
             retryable: false,
+            details: {
+              reason: "target_disappeared", stepIndex: i, actionType: action.type,
+            } satisfies TargetFailureDetails,
           });
         }
       } else if (!target) {
@@ -105,6 +111,9 @@ export function createTaps(ctx: BatchContext, guards: Guards, driver: Driver, se
           code: "ELEMENT_NOT_FOUND",
           message: `No UI element matching text "${action.text}" (index ${targetIndex}) was found on screen (step ${i + 1}, after ${state.executedSteps.length} executed step(s)).`,
           retryable: true,
+          details: {
+            reason: "target_disappeared", stepIndex: i, actionType: action.type,
+          } satisfies TargetFailureDetails,
         });
       }
 

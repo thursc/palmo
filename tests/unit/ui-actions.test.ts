@@ -881,7 +881,7 @@ describe("runUiActions (expectedStateHash, ref invalidation, strict guard)", () 
     await manager.closeAll();
   });
 
-  it("aborts with STALE_UI_STATE when target ref button changes label, shifts position significantly, or rotation changes after step 1", async () => {
+  it("aborts with STALE_UI_STATE when target ref button changes label, shifts with a different size, or rotation changes after step 1", async () => {
     const baseXml = `<hierarchy rotation="0">
   <node resource-id="com.example:id/a" text="Open" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,100][300,200]" />
   <node resource-id="com.example:id/b" text="Save" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,400][300,500]" />
@@ -896,10 +896,10 @@ describe("runUiActions (expectedStateHash, ref invalidation, strict guard)", () 
 </hierarchy>`,
       },
       {
-        label: "button shifted position significantly",
+        label: "button shifted position significantly and grew beyond the size tolerance",
         xml: `<hierarchy rotation="0">
   <node resource-id="com.example:id/a" text="Open" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,100][300,200]" />
-  <node resource-id="com.example:id/b" text="Save" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,700][300,800]" />
+  <node resource-id="com.example:id/b" text="Save" class="android.widget.Button" clickable="true" enabled="true" bounds="[100,700][300,900]" />
 </hierarchy>`,
       },
       {
@@ -5225,5 +5225,212 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
       message: expect.stringContaining("context changed before step 1 (waitSettle)"),
     });
     expect(moved.inputs).toEqual([]);
+  });
+
+  describe("ref self-healing and target failure taxonomy", () => {
+    interface NodeOptions {
+      readonly id?: string;
+      readonly text?: string;
+      readonly desc?: string;
+      readonly cls?: string;
+      readonly clickable?: boolean;
+      readonly enabled?: boolean;
+      readonly extra?: string;
+    }
+    const node = (bounds: string, o: NodeOptions = {}) =>
+      `<node class="android.widget.${o.cls ?? "Button"}" resource-id="${o.id ?? ""}" text="${o.text ?? ""}" content-desc="${o.desc ?? ""}" clickable="${o.clickable ?? true}" enabled="${o.enabled ?? true}" ${o.extra ?? ""} bounds="${bounds}" />`;
+    const screen = (nodes: readonly string[], rotation = 0): FakeScreen => ({
+      ...HOME,
+      xml: `<hierarchy rotation="${rotation}">${nodes.join("")}</hierarchy>`,
+    });
+
+    const OPEN = node("[0,0][200,100]", { id: "app:id/open", text: "Open" });
+    const SAVE = { id: "app:id/save", text: "Private label" };
+    const AT = "[100,400][300,500]";
+    const MOVED = "[100,520][300,620]";
+    const FIRST_TAP = "'input' 'tap' '100' '50'";
+    const HEALED_TAP = "'input' 'tap' '200' '570'";
+
+    const tapBoth = [{ type: "tap", ref: "e1" }, { type: "tap", ref: "e2" }] as const;
+
+    /** Taps e1 (which swaps the screen) and then e2, returning the error and sent inputs. */
+    async function failSecondTap(
+      before: readonly string[],
+      after: FakeScreen,
+      options: Partial<Parameters<typeof runUiActions>[2]> = {},
+    ): Promise<PalmoError> {
+      const { transport, inputs } = makeDevice(screen(before), { onInput: () => after });
+      const error: unknown = await runUiActions(transport, "PIX-001", {
+        actions: [...tapBoth], sleep: noSleep, ...options,
+      }).then(() => undefined, (reason: unknown) => reason);
+      expect(inputs).toEqual([FIRST_TAP]);
+      expect(error).toBeInstanceOf(PalmoError);
+      expect((error as PalmoError).code).toBe("STALE_UI_STATE");
+      expect((error as PalmoError).retryable).toBe(true);
+      expect(JSON.stringify((error as PalmoError).details ?? {})).not.toMatch(/Private|PIX-001/);
+      return error as PalmoError;
+    }
+
+    it.each([
+      ["resourceId", { id: "app:id/save" }],
+      ["text", { text: "Save" }],
+      ["contentDesc", { desc: "Save" }],
+      ["editable resourceId", { id: "app:id/q", cls: "EditText" }],
+    ] as const)("recovers a unique target displaced by 120px (%s)", async (_label, target) => {
+      const { transport, inputs } = makeDevice(screen([OPEN, node(AT, target)]), {
+        onInput: () => screen([node("[0,110][1000,220]", { text: "Banner" }), OPEN, node(MOVED, target)]),
+      });
+      const result = await runUiActions(transport, "PIX-001", { actions: [...tapBoth] });
+      expect(inputs).toEqual([FIRST_TAP, HEALED_TAP]);
+      expect(result.steps[1]).toMatchObject({ ref: "e2", command: HEALED_TAP });
+    });
+
+    it("recovers a displaced field for type(ref) and typeInto(ref)", async () => {
+      const field = (bounds: string, focused: boolean) =>
+        node(bounds, { id: "app:id/q", cls: "EditText", extra: `focused="${focused}"` });
+      for (const type of ["type", "typeInto"] as const) {
+        let taps = 0;
+        const { transport, inputs } = makeDevice(screen([OPEN, field(AT, false)]), {
+          onInput: () => screen([OPEN, field(MOVED, ++taps > 1)]),
+        });
+        await runUiActions(transport, "PIX-001", {
+          actions: [{ type: "tap", ref: "e1" }, { type, ref: "e2", text: "hello" }], sleep: noSleep,
+        });
+        expect(inputs).toEqual([FIRST_TAP, HEALED_TAP, "'input' 'text' 'hello'"]);
+      }
+    });
+
+    it("keeps children that were already on top of the target from blocking recovery", async () => {
+      const label = { cls: "TextView", text: "Label", clickable: false };
+      const { transport, inputs } = makeDevice(screen([OPEN, node(AT, SAVE), node(AT, label)]), {
+        onInput: () => screen([OPEN, node(MOVED, SAVE), node(MOVED, label)]),
+      });
+      await runUiActions(transport, "PIX-001", { actions: [...tapBoth] });
+      expect(inputs).toEqual([FIRST_TAP, HEALED_TAP]);
+    });
+
+    it.each([
+      ["two displaced twins", [node(AT, SAVE)], [node(MOVED, SAVE), node("[100,700][300,800]", SAVE)], 2],
+      ["two twins within tolerance", [node(AT, SAVE)], [node("[100,390][300,490]", SAVE), node(AT, SAVE)], 2],
+      ["survivor of two initial twins", [node(AT, SAVE), node("[100,700][300,800]", SAVE)], [node(MOVED, SAVE)], 1],
+      ["anonymous target", [node(AT)], [node(MOVED)], 1],
+      ["blank label only", [node(AT, { text: " " })], [node(MOVED, { text: " " })], 1],
+      ["size beyond tolerance", [node(AT, SAVE)], [node("[100,520][360,620]", SAVE)], 1],
+      ["disabled and displaced", [node(AT, SAVE)], [node(MOVED, { ...SAVE, enabled: false })], 1],
+      ["disabled in place", [node(AT, SAVE)], [node(AT, { ...SAVE, enabled: false })], 1],
+      ["no longer clickable", [node(AT, SAVE)], [node(MOVED, { ...SAVE, clickable: false })], 1],
+      ["displaced field with new text", [node(AT, { ...SAVE, cls: "EditText" })],
+        [node(MOVED, { ...SAVE, cls: "EditText", text: "Private other" })], 1],
+    ] as const)("fails closed as target_shifted: %s", async (_label, before, after, candidateCount) => {
+      const error = await failSecondTap([OPEN, ...before], screen([OPEN, ...after]));
+      expect(error.details).toEqual({
+        reason: "target_shifted", ref: "e2", stepIndex: 1, actionType: "tap", candidateCount,
+      });
+    });
+
+    it("does not recover from a truncated tree, where uniqueness cannot be proven", async () => {
+      const error = await failSecondTap([OPEN, node(AT, SAVE)],
+        screen([OPEN, node(MOVED, SAVE), node("[100,700][300,800]", SAVE)]), { maxNodes: 2 });
+      expect(error.details).toMatchObject({ reason: "target_shifted" });
+    });
+
+    it("does not recover in open mode, where the window is not verified", async () => {
+      const error = await failSecondTap([OPEN, node(AT, SAVE)], screen([OPEN, node(MOVED, SAVE)]),
+        { guardOptions: { mode: "open" } });
+      expect(error.details).toMatchObject({ reason: "target_shifted" });
+    });
+
+    it("never relaxes window, rotation, or package guards for a recoverable target", async () => {
+      const before = [OPEN, node(AT, SAVE)];
+      const moved = screen([OPEN, node(MOVED, SAVE)]);
+
+      const drift = await failSecondTap(before, { ...SEARCH, xml: moved.xml });
+      expect(drift.message).toContain("context changed");
+      expect(drift.details).toBeUndefined();
+
+      const rotated = await failSecondTap(before, screen([OPEN, node(MOVED, SAVE)], 1));
+      expect(rotated.message).toContain("rotation changed");
+      expect(rotated.details).toEqual({
+        reason: "target_shifted", ref: "e2", stepIndex: 1, actionType: "tap",
+      });
+
+      const expired = await failSecondTap(before, { ...OTHER_APP, xml: moved.xml }, {
+        actions: [{ type: "tapText", text: "Open" }, { type: "waitSettle" }, { type: "tap", ref: "e2" }],
+      });
+      expect(expired.message).toContain("refs expired after package change");
+      expect(expired.details).toBeUndefined();
+    });
+
+    it("never relaxes expectedStateHash before the first mutation", async () => {
+      const before = screen([OPEN, node(AT, SAVE)]);
+      const { transport, state, inputs } = makeDevice(before);
+      await expect(runUiActions(transport, "PIX-001", {
+        actions: [{ type: "wait", ms: 1 }, { type: "tap", ref: "e2" }],
+        expectedStateHash: parseUiHierarchyXml(before.xml).stateHash,
+        sleep: async () => {
+          state.screen = screen([OPEN, node(MOVED, SAVE)]);
+        },
+      })).rejects.toMatchObject({
+        code: "STALE_UI_STATE", message: expect.stringContaining("UI state changed from"),
+      });
+      expect(inputs).toEqual([]);
+    });
+
+    it.each([
+      ["target is gone", [], []],
+      ["only a non-interactive label is there", [],
+        [node(AT, { cls: "TextView", text: "Private", clickable: false })]],
+      ["only its original container is there", [node("[0,300][1000,600]", { cls: "LinearLayout" })],
+        [node("[0,300][1000,600]", { cls: "LinearLayout" })]],
+    ] as const)("reports target_disappeared when %s", async (_label, siblings, after) => {
+      const error = await failSecondTap([OPEN, node(AT, SAVE), ...siblings], screen([OPEN, ...after]));
+      expect(error.details).toEqual({
+        reason: "target_disappeared", ref: "e2", stepIndex: 1, actionType: "tap",
+      });
+    });
+
+    it.each([
+      ["a dialog replaces the target", [], AT],
+      ["a dialog covers the displaced target", [node(MOVED, SAVE)], MOVED],
+    ] as const)("reports target_occupied without screen text when %s", async (_label, target, bounds) => {
+      const dialog = node(bounds, { id: "app:id/dialog", cls: "FrameLayout", text: "Private", desc: "Private" });
+      const error = await failSecondTap([OPEN, node(AT, SAVE)], screen([OPEN, ...target, dialog]));
+      expect(error.details).toEqual({
+        reason: "target_occupied", ref: "e2", stepIndex: 1, actionType: "tap",
+        occupierClass: "FrameLayout", occupierResourceId: "app:id/dialog",
+      });
+    });
+
+    it("refuses recovery under a non-clickable overlay", async () => {
+      const error = await failSecondTap([OPEN, node(AT, SAVE)], screen([OPEN, node(MOVED, SAVE),
+        node(MOVED, { cls: "TextView", text: "Private snackbar", clickable: false })]));
+      expect(error.details).toMatchObject({ reason: "target_occupied", occupierClass: "TextView" });
+    });
+
+    it.each([
+      { type: "tap", ref: "e99" },
+      { type: "tapText", text: "Private missing" },
+      { type: "tapAndWaitChange", text: "Private missing" },
+      { type: "scrollToText", text: "Private missing" },
+      { type: "typeInto", textMatch: "Private missing", text: "Private typed" },
+    ] as const)("reports target_disappeared with ELEMENT_NOT_FOUND for a missing $type target", async (action) => {
+      const { transport } = makeDevice(HOME);
+      const error: unknown = await runUiActions(transport, "PIX-001", {
+        actions: [action], sleep: noSleep,
+      }).catch((reason: unknown) => reason);
+      expect(error).toMatchObject({ code: "ELEMENT_NOT_FOUND" });
+      expect((error as PalmoError).details).toEqual({
+        reason: "target_disappeared", stepIndex: 0, actionType: action.type,
+        ...("ref" in action ? { ref: action.ref } : {}),
+      });
+    });
+
+    it("serializes details only when defined", () => {
+      const base = { code: "STALE_UI_STATE", message: "m", retryable: true };
+      const plain = new PalmoError(base).toJSON();
+      expect(Object.keys(plain)).toEqual(["code", "message", "retryable"]);
+      const details = { reason: "target_shifted", stepIndex: 0 };
+      expect(JSON.parse(JSON.stringify(new PalmoError({ ...base, details })))).toEqual({ ...base, details });
+    });
   });
 });

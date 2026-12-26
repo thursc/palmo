@@ -196,6 +196,7 @@ export async function runUiActions(
       code: error instanceof PalmoError ? error.code : "UI_ACTION_FAILED",
       message: detail + " The tap was sent. Check the screen before repeating it.",
       retryable: false,
+      ...(error instanceof PalmoError && error.details !== undefined ? { details: error.details } : {}),
     });
     failure.cause = error;
     throw failure;

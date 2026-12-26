@@ -18,7 +18,7 @@ import {
 import { resolveUiDaemonMode } from "../ui-daemon.js";
 import { type UiAction } from "./types.js";
 import { INPUT_FAILURE_RE, buildInputTextCommand, assertInputCommandSucceeded } from "./input.js";
-import { findUiTextMatches, findValidFocusedEditable } from "./targeting.js";
+import { findUiTextMatches, findValidFocusedEditable, type TargetFailureDetails } from "./targeting.js";
 import { type BatchContext } from "./context.js";
 import { type Guards } from "./guards.js";
 import { type Driver } from "./driver.js";
@@ -255,6 +255,9 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
           code: "ELEMENT_NOT_FOUND",
           message: `No UI input matching "${action.textMatch!}" was found on screen (step ${i + 1}, after ${state.executedSteps.length} executed step(s)).`,
           retryable: true,
+          details: {
+            reason: "target_disappeared", stepIndex: i, actionType: action.type,
+          } satisfies TargetFailureDetails,
         });
       }
       target = first;
@@ -290,6 +293,9 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
             code: "ELEMENT_NOT_FOUND",
             message: `UI input matching "${action.textMatch!}" disappeared after scrcpy reconnect (step ${i + 1}, after ${state.executedSteps.length} executed step(s)).`,
             retryable: true,
+            details: {
+              reason: "target_disappeared", stepIndex: i, actionType: action.type,
+            } satisfies TargetFailureDetails,
           });
         }
         target = revalidated;
@@ -428,6 +434,9 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
           code: "STALE_UI_STATE",
           message: `UI target "${action.ref}" lost focus after scrcpy reconnect/fallback before injecting text in step ${i + 1} (type ref=${action.ref}) after ${state.executedSteps.length} executed step(s). Re-capture snapshot and retry.`,
           retryable: true,
+          details: {
+            reason: "target_shifted", ref: action.ref, stepIndex: i, actionType: action.type,
+          } satisfies TargetFailureDetails,
         });
       }
       await ensureGuardFresh(i, "type", action.ref, true);
