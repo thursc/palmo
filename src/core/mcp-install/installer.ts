@@ -53,6 +53,11 @@ function mergeJson(source: string): string {
   return JSON.stringify({ ...root, mcpServers: { ...servers, palmo } }, null, 2) + "\n";
 }
 
+const tomlKey = /(?:[\w-]+|"[^"\\]*"|'[^']*')/.source;
+const assignmentPattern = new RegExp(String.raw`^\s*${tomlKey}(?:\s*\.\s*${tomlKey})*\s*=\s*([^\s#].*)$`);
+const arrayItem = /(?:"(?:[^"\\]|\\.)*"|'[^']*'|true|false|[+-]?\d+)/.source;
+const arrayLine = new RegExp(String.raw`^\s*${arrayItem}(?:\s*,\s*${arrayItem})*\s*,?\s*(?:#.*)?$`);
+
 // Edit only simple command/args assignments. Never guess boundaries inside multiline strings.
 function mergeToml(source: string): string {
   const unsupported = () => invalid("Ambiguous Codex TOML. Merge --print-config codex manually.");
@@ -61,19 +66,38 @@ function mergeToml(source: string): string {
   const lines = source.split(/\r?\n/);
   let start = -1;
   let end = lines.length;
+  let inServers = false;
+  let inArray = false;
   for (const [i, line] of lines.entries()) {
+    if (/^\s*(#|$)/.test(line)) continue;
+    if (inArray) {
+      if (/^\s*\]\s*(#.*)?$/.test(line)) inArray = false;
+      else if (!arrayLine.test(line)) unsupported();
+      continue;
+    }
     const header = /^\s*\[(.+?)\]\s*(?:#.*)?$/.exec(line);
     if (!header) {
-      if (/^\s*(?:mcp_servers\s*[.=]|\[.*mcp_servers.*palmo)/.test(line)) unsupported();
+      if (/^\s*(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*[.=]/.test(line)) unsupported();
+      if (inServers && /^\s*(?:palmo|"palmo"|'palmo')\s*[.=]/.test(line)) unsupported();
+      const assignment = assignmentPattern.exec(line);
+      if (!assignment) return unsupported();
+      const value = assignment[1]!;
+      if (value.startsWith("[")) {
+        inArray = /^\[\s*(#.*)?$/.test(value);
+        if (!inArray && !/^\[.*\]\s*(#.*)?$/.test(value)) unsupported();
+      }
       continue;
     }
     if (start >= 0 && end === lines.length) end = i;
     const name = header[1]!.trim();
+    inServers = /^(?:mcp_servers|"mcp_servers"|'mcp_servers')$/.test(name);
+    if (/^\[\s*["']?mcp_servers["']?\s*\]$/.test(name)) unsupported();
     if (/^(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*\.\s*(?:palmo|"palmo"|'palmo')$/.test(name)) {
       if (start >= 0) unsupported();
       start = i;
     } else if (/^\[\s*["']?mcp_servers["']?\s*\.\s*["']?palmo["']?\s*\]$/.test(name)) unsupported();
   }
+  if (inArray) unsupported();
   if (start < 0) return source + (source && !source.endsWith("\n") ? eol : "") + [table, ...fields, ""].join(eol);
   const seen = new Set<string>();
   for (let i = start + 1; i < end; i++) {

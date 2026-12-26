@@ -58,6 +58,23 @@ it("refuses symlinks at target and backup", async () => {
   expect(await readFile(target, "utf8")).toBe("{}");
 });
 
+it.each([
+  '[mcp_servers]\npalmo = { command = "x", args = [] }',
+  '[mcp_servers]\npalmo.command = "x"',
+  '["mcp_servers"]\n"palmo".command = "x"',
+  "['mcp_servers']\n'palmo' = {}",
+  '"mcp_servers".palmo.command = "x"',
+  '"mcp_servers" = { other = { command = "x" } }',
+  'model = \n{{{',
+  'model = "x"\n{{{',
+  'tools = [\n  "one",\n',
+])("rejects ambiguous or malformed TOML without backups: %s", async source => {
+  await writeFile(file, source);
+  await expect(installMcp("codex", file)).rejects.toThrow("Ambiguous");
+  expect(await readFile(file, "utf8")).toBe(source);
+  expect(await readdir(dir)).toEqual(["config"]);
+});
+
 it("preserves unrelated Codex tables and rejects ambiguous input unchanged", async () => {
   const before = '[mcp_servers."pal mo"]\ncommand = "other"\n';
   await writeFile(file, before);

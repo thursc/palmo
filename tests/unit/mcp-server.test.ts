@@ -2807,11 +2807,11 @@ describe("Phase 4 launch and snapshot deltas", () => {
 it("sanitizes serialized PalmoError messages and nested details", () => {
   const error = new PalmoError({ code: "STALE_UI_STATE", message: "original", retryable: true });
   const serialized = { ...error.toJSON(), message: "safe\nsecret", details: {
-    reason: "target_shifted\nsecret", nested: [{ hint: "retry\nsecret" }, 1],
+    reason: "target_shifted\nsecret", nested: [{ hint: "retry\nsecret" }, 1, ""],
   } };
   vi.spyOn(error, "toJSON").mockReturnValue(serialized);
   expect(toPalmoErrorEnvelope(error)).toEqual({
     code: error.code, retryable: true, message: "safe",
-    details: { reason: "target_shifted", nested: [{ hint: "retry" }, 1] },
+    details: { reason: "target_shifted", nested: [{ hint: "retry" }, 1, ""] },
   });
 });

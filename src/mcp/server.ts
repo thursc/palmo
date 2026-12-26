@@ -336,7 +336,7 @@ const UiSnapshotInputSchema = z
   .object({
     delta: z.boolean().optional(),
     sinceStateHash: OptionalNonEmptyStringSchema.describe(
-      "Diff cached hash or return compact with deltaFallback.",
+      "Diff cached hash or return compact with deltaFallback; requires delta=true.",
     ),
     mode: z
       .enum(["snapshot", "screenshot"])
@@ -377,7 +377,7 @@ const UiSnapshotInputSchema = z
 
 const UiActInputSchema = z
   .object({
-    sinceStateHash: OptionalNonEmptyStringSchema,
+    sinceStateHash: OptionalNonEmptyStringSchema.describe("Base hash; requires delta=true."),
     delta: z.boolean().optional().describe(
       "Compact thenSnapshot diff vs expectedStateHash or last cached tree.",
     ),
@@ -443,7 +443,7 @@ function sanitizeErrorMessage(raw: string): string {
 }
 
 function sanitizeDetail(value: unknown): unknown {
-  if (typeof value === "string") return sanitizeErrorMessage(value);
+  if (typeof value === "string") return value === "" ? "" : sanitizeErrorMessage(value);
   if (Array.isArray(value)) return value.map(sanitizeDetail);
   if (value && typeof value === "object") {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, sanitizeDetail(item)]));
