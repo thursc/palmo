@@ -153,12 +153,12 @@ const UiDriverSchema = z.enum(UI_DRIVERS);
 const UiSnapshotFormatSchema = z.enum(["compact", "full"]);
 
 const TARGET_DEVICE_DESCRIPTION =
-  "With one device, omit device and skip device_list. PALMO_DEVICE also selects the target automatically. Use device_list only for multiple devices or after AMBIGUOUS_DEVICE, then pass the intended serial.";
+  "Serial; skip device_list for one device or PALMO_DEVICE.";
 
 const DeviceListInputSchema = z
   .object({
     device: OptionalNonEmptyStringSchema.describe(
-      "Optional device serial to filter the list (omit to discover all connected devices).",
+      "Filter by serial; omit for all.",
     ),
   })
   .strict();
@@ -179,32 +179,32 @@ const AppManageInputSchema = z
   .object({
     action: z
       .enum(["list", "install", "launch", "stop", "open-url"])
-      .describe("App management operation to execute."),
+      .describe("App operation."),
     device: OptionalNonEmptyStringSchema.describe(TARGET_DEVICE_DESCRIPTION),
     filter: z
       .enum(APP_LIST_FILTERS)
       .optional()
-      .describe('Filter for action="list": "all", "user", "system", or "disabled".'),
+      .describe("List filter."),
     query: OptionalNonEmptyStringSchema.describe(
-      'For action="list": case-insensitive packageName substring filter. For action="launch": fuzzy app name/package resolver (mutually exclusive with packageName, fails closed on ambiguity).',
+      "List: package substring (case-insensitive). Launch: fuzzy name/package; ambiguity fails.",
     ),
     apkPath: OptionalNonEmptyStringSchema.describe(
-      'Local .apk file path required when action="install".',
+      "Install: local APK.",
     ),
     packageName: OptionalNonEmptyStringSchema.describe(
-      'Android package name required when action="stop", or for action="launch" when "query" is omitted.',
+      "Required for stop or launch without query.",
     ),
     url: OptionalNonEmptyStringSchema.describe(
-      'Safe http:// or https:// URL required when action="open-url".',
+      "Open-url: HTTP(S) only.",
     ),
     thenSnapshot: z
       .boolean()
       .optional()
       .describe(
-        'For action="launch": wait until the launched app settles in focus and include a UI snapshot in the same response (default: false). Enforces strict privacy guard by default.',
+        "Launch: wait for focus and return UI.",
       ),
     format: UiSnapshotFormatSchema.optional().describe(
-      'Snapshot format when action="launch" and thenSnapshot=true: "compact" (default) or "full".',
+      "Launch snapshot (default compact).",
     ),
     settleTimeoutMs: z
       .number()
@@ -213,10 +213,10 @@ const AppManageInputSchema = z
       .max(10_000, "settleTimeoutMs must be at most 10000.")
       .optional()
       .describe(
-        `Launch with thenSnapshot=true waits up to ${DEFAULT_LAUNCH_SETTLE_TIMEOUT_MS} ms by default for interactive content. Set 0 to skip auto-settle.`,
+        `Launch settle budget: ${DEFAULT_LAUNCH_SETTLE_TIMEOUT_MS} ms; 0 skips.`,
       ),
     guardMode: GuardModeSchema.optional().describe(
-      'Privacy guard mode when action="launch" and thenSnapshot=true: "strict" (default) or "open" (blocked when PALMO_FORCE_STRICT=1).',
+      "Launch UI: strict by default; PALMO_FORCE_STRICT blocks open.",
     ),
   })
   .strict();
@@ -227,27 +227,27 @@ const DebloatInputSchema = z
       .enum(["sync", "dry-run", "apply"])
       .default("dry-run")
       .describe(
-        'Debloat action: "sync" updates local UAD-ng catalog, "dry-run" (default) previews safe removals, "apply" executes with undo history.',
+        "Sync updates local catalog; apply records undo.",
       ),
     device: OptionalNonEmptyStringSchema.describe(
-      `${TARGET_DEVICE_DESCRIPTION} Not applicable to action="sync".`,
+      `${TARGET_DEVICE_DESCRIPTION} Omit for sync.`,
     ),
     includeAdvanced: z
       .boolean()
       .optional()
-      .describe("Include UAD-ng Advanced tier in addition to Recommended (default: false)."),
+      .describe("Also include Advanced."),
     mode: z
       .enum(DEBLOAT_ACTIONS)
       .optional()
       .describe(
-        'Removal mode for dry-run/apply: "disable" (default), "suspend" (pm suspend --user 0, reversible via unsuspend; useful on modern OEMs where disable-user is blocked), or "uninstall" (system APKs only, -k --user 0).',
+        "Suspend if disable is blocked; uninstall only system APKs for user 0 (-k).",
       ),
     packages: z
       .array(NonEmptyStringSchema)
       .min(1, "packages must contain at least one package name when provided.")
       .max(MAX_DEBLOAT_PACKAGES, `packages can contain at most ${MAX_DEBLOAT_PACKAGES} items.`)
       .optional()
-      .describe("Optional list of specific package names to evaluate."),
+      .describe("Restrict to these packages."),
   })
   .strict();
 
@@ -257,10 +257,10 @@ const ProfileApplyInputSchema = z
       .enum(["dry-run", "apply", "verify"])
       .default("dry-run")
       .describe(
-        'Profile action: "dry-run" (default) previews diff, "apply" applies idempotently with undo history, "verify" checks compliance.',
+        "Preview diff, apply with undo or verify compliance.",
       ),
     profilePath: NonEmptyStringSchema.describe(
-      "Path to the declarative YAML device profile file.",
+      "YAML profile path.",
     ),
     device: OptionalNonEmptyStringSchema.describe(TARGET_DEVICE_DESCRIPTION),
   })
@@ -271,11 +271,11 @@ const StorageManageInputSchema = z
     action: z
       .enum(["analyze", "list", "trash", "move"])
       .describe(
-        'Sandboxed /sdcard storage operation: "analyze" (read-only breakdown), "list" (direct metadata listing), "trash" (reversible quarantine, dryRun=true by default), or "move" (reversible rename/organize, dryRun=true by default).',
+        "Analyze usage, list metadata, quarantine or rename.",
       ),
     device: OptionalNonEmptyStringSchema.describe(TARGET_DEVICE_DESCRIPTION),
     path: OptionalNonEmptyStringSchema.describe(
-      'Target /sdcard directory path for action="analyze" or "list" (default: "/sdcard").',
+      "Analyze/list root (default /sdcard).",
     ),
     paths: z
       .array(NonEmptyStringSchema)
@@ -285,21 +285,21 @@ const StorageManageInputSchema = z
         `paths can contain at most ${MAX_STORAGE_TRASH_PATHS} items.`,
       )
       .optional()
-      .describe('One or more /sdcard file or folder paths required for action="trash".'),
+      .describe("Trash targets."),
     from: OptionalNonEmptyStringSchema.describe(
-      'Source /sdcard path required for action="move".',
+      "Move source.",
     ),
     to: OptionalNonEmptyStringSchema.describe(
-      'Destination /sdcard path required for action="move".',
+      "Move destination.",
     ),
     dryRun: z
       .boolean()
       .optional()
       .describe(
-        'Preview without modifying the device for action="trash" or "move" (default: true).',
+        "Preview trash/move (default true).",
       ),
     guardMode: GuardModeSchema.optional().describe(
-      'Storage guard mode for action="trash" or "move": "strict" (default, protects DCIM, Android/data|obb, WhatsApp databases/backups) or "open" (blocked when PALMO_FORCE_STRICT=1).',
+      "Strict protects DCIM, Android data/obb and WhatsApp backups; PALMO_FORCE_STRICT blocks open.",
     ),
     limit: z
       .number()
@@ -311,7 +311,7 @@ const StorageManageInputSchema = z
       )
       .optional()
       .describe(
-        `Maximum entries to return for action="analyze" (default: 20) or "list" (default: 50, max: ${MAX_STORAGE_LIST_LIMIT}).`,
+        "Entry cap: analyze 20, list 50 by default.",
       ),
     minSizeMb: z
       .number()
@@ -319,13 +319,13 @@ const StorageManageInputSchema = z
       .min(0, "minSizeMb must be >= 0.")
       .optional()
       .describe(
-        'Minimum file size in MB for largestFiles when action="analyze" (default: 10).',
+        "Analyze largestFiles threshold (default 10 MB).",
       ),
     includeAndroid: z
       .boolean()
       .optional()
       .describe(
-        'Include /sdcard/Android/data and /sdcard/Android/obb when action="analyze" (default: false; slower over Android FUSE).',
+        "Analyze Android/data and obb too (slower).",
       ),
   })
   .strict();
@@ -333,10 +333,10 @@ const StorageManageInputSchema = z
 const UndoInputSchema = z
   .object({
     historyId: NonEmptyStringSchema.describe(
-      "History record ID returned by debloat, profile_apply, or storage_manage.",
+      "ID from debloat, profile_apply or storage_manage.",
     ),
     device: OptionalNonEmptyStringSchema.describe(
-      `${TARGET_DEVICE_DESCRIPTION} The target must match the recorded serial.`,
+      `${TARGET_DEVICE_DESCRIPTION} Must match history.`,
     ),
   })
   .strict();
@@ -344,34 +344,34 @@ const UndoInputSchema = z
 const UiSnapshotInputSchema = z
   .object({
     sinceStateHash: OptionalNonEmptyStringSchema.describe(
-      "Return changes since this cached stateHash, or compact with deltaFallback if unavailable.",
+      "Diff cached hash or return compact with deltaFallback.",
     ),
     mode: z
       .enum(["snapshot", "screenshot"])
       .default("snapshot")
       .describe(
-        '"snapshot" (default) returns compact clickable elements e1..eN + stateHash; "screenshot" returns a resized PNG image.',
+        "Element refs e1..eN + stateHash or PNG.",
       ),
     device: OptionalNonEmptyStringSchema.describe(TARGET_DEVICE_DESCRIPTION),
     guardMode: GuardModeSchema.default("strict").describe(
-      'Privacy guard mode: "strict" (default, blocks sensitive apps/FLAG_SECURE/keyguard) or "open".',
+      "Strict blocks sensitive apps, FLAG_SECURE and keyguard.",
     ),
     lockUiByDefault: z
       .boolean()
       .optional()
-      .describe("In strict mode, block UI access unless allowUi is also true."),
+      .describe("Require allowUi in strict mode."),
     allowUi: z
       .boolean()
       .optional()
-      .describe("Explicitly unlock UI access when lockUiByDefault is true."),
+      .describe("Override lockUiByDefault."),
     maxNodes: z
       .number()
       .int()
       .min(1, "maxNodes must be an integer >= 1.")
       .optional()
-      .describe('Maximum UI nodes to include when mode="snapshot" (default: 200).'),
+      .describe("Tree node cap (default 200)."),
     format: UiSnapshotFormatSchema.optional().describe(
-      'Output format when mode="snapshot": "compact" (default, concise element lines < 4 KB) or "full" (complete UiElement objects).',
+      "Tree: compact lines (default) or full objects.",
     ),
     maxDimension: z
       .number()
@@ -383,10 +383,10 @@ const UiSnapshotInputSchema = z
       )
       .optional()
       .describe(
-        'Maximum image edge in pixels when mode="screenshot" (default: 1280, never upscales).',
+        "PNG edge cap (default 1280 px; no upscale).",
       ),
     driver: UiDriverSchema.optional().describe(
-      'Capture driver when mode="screenshot": "auto" (default, uses scrcpy+ffmpeg when configured), "adb", or "scrcpy".',
+      "PNG driver (auto prefers configured scrcpy+ffmpeg).",
     ),
   })
   .strict();
@@ -394,18 +394,18 @@ const UiSnapshotInputSchema = z
 const UiActInputSchema = z
   .object({
     delta: z.boolean().optional().describe(
-      "For compact thenSnapshot, compare with expectedStateHash or the latest compatible pre-action snapshot.",
+      "Compact thenSnapshot diff vs expectedStateHash or last cached tree.",
     ),
     actions: UiActionBatchSchema.describe(
-      "Batch 1–50 actions in one turn. Prefer tapText, typeInto, scrollToText for off-screen text and tapAndWaitChange to verify a screen change. Use waitForText or waitSettle between steps. Avoid fixed wait delays.",
+      "1-50 steps: tapText, typeInto, scrollToText (off-screen), tapAndWaitChange (verify), waitForText, waitSettle.",
     ),
     expectedStateHash: OptionalNonEmptyStringSchema.describe(
-      "Optional stateHash from ui_snapshot; aborts with STALE_UI_STATE if the screen changed. Reserve for sensitive or irreversible actions.",
+      "Abort on STALE_UI_STATE for sensitive actions.",
     ),
     thenSnapshot: z
       .boolean()
       .optional()
-      .describe("Capture and include a fresh UI snapshot after the action batch succeeds."),
+      .describe("Return tree after success."),
     settleTimeoutMs: z
       .number()
       .int("settleTimeoutMs must be an integer.")
@@ -413,33 +413,33 @@ const UiActInputSchema = z
       .max(10_000, "settleTimeoutMs must be at most 10000.")
       .optional()
       .describe(
-        `With thenSnapshot=true, smart auto-settle skips splash/loading screens after navigation, taps or submit (default budget ${DEFAULT_UI_SETTLE_TIMEOUT_MS} ms). Set 0 to skip. Avoid fixed wait delays.`,
+        `Snapshot auto-settle: ${DEFAULT_UI_SETTLE_TIMEOUT_MS} ms; 0 to skip.`,
       ),
     device: OptionalNonEmptyStringSchema.describe(TARGET_DEVICE_DESCRIPTION),
     guardMode: GuardModeSchema.default("strict").describe(
-      'Privacy guard mode: "strict" (default) or "open".',
+      "UI privacy guard.",
     ),
     lockUiByDefault: z
       .boolean()
       .optional()
-      .describe("In strict mode, block UI access unless allowUi is also true."),
+      .describe("Require allowUi in strict mode."),
     allowUi: z
       .boolean()
       .optional()
-      .describe("Explicitly unlock UI access when lockUiByDefault is true."),
+      .describe("Override lockUiByDefault."),
     maxNodes: z
       .number()
       .int()
       .min(1, "maxNodes must be an integer >= 1.")
       .optional()
       .describe(
-        "Maximum UI nodes to include when validating expectedStateHash, resolving refs, or capturing thenSnapshot (default: 200; must match ui_snapshot maxNodes when set).",
+        "Match ui_snapshot node cap for refs/hash (default 200).",
       ),
     format: UiSnapshotFormatSchema.optional().describe(
-      'Snapshot format when thenSnapshot=true: "compact" (default, concise element lines < 4 KB) or "full" (complete UiElement objects).',
+      "Returned tree (default compact).",
     ),
     driver: UiDriverSchema.optional().describe(
-      'Input driver: "auto" (default, uses scrcpy when configured), "adb", or "scrcpy".',
+      "Input driver (auto prefers configured scrcpy).",
     ),
   })
   .strict();
@@ -838,7 +838,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   registerPalmoTool({
     name: "device_list",
     description:
-      "List connected Android devices with serial, state, model, manufacturer, normalized OEM, and Android version.",
+      "List Android serials, states, models, OEMs and OS versions.",
     schema: DeviceListInputSchema,
     annotations: {
       readOnlyHint: true,
@@ -855,7 +855,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   registerPalmoTool({
     name: "device_info",
     description:
-      "Get a compact summary of an Android device (model, OEM, Android version, battery, display resolution, and /data storage).",
+      "Device summary: model, OEM, Android, battery, display and /data.",
     schema: DeviceInfoInputSchema,
     annotations: {
       readOnlyHint: true,
@@ -875,7 +875,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   registerPalmoTool({
     name: "device_diag",
     description:
-      "Get structured Android diagnostics (battery, power/wakelocks, RAM, and /data storage) without raw dumpsys noise.",
+      "Diagnose battery, wakelocks, RAM and /data.",
     schema: DeviceDiagInputSchema,
     annotations: {
       readOnlyHint: true,
@@ -892,7 +892,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   registerPalmoTool({
     name: "app_manage",
     description:
-      'Open an app in one call: action="launch", query="<app>", thenSnapshot=true. Skip device_list on a single device. Resolves the package by name, warms UI daemons and waits past splash/loading for interactive content within budget. Also supports launch by packageName, list, local APK install, force-stop and HTTP(S) URLs.',
+      "Open with action=\"launch\", query=\"<app>\", thenSnapshot=true. Supply query or packageName exclusively. Also list, install, force-stop or open URLs.",
     schema: AppManageInputSchema,
     annotations: {
       readOnlyHint: false,
@@ -1127,7 +1127,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   registerPalmoTool({
     name: "debloat",
     description:
-      'Sync the external UAD-ng catalog or plan/apply safe debloat ("dry-run" by default, Recommended tier by default, anti-bootloop protected, reversible via undo).',
+      "Sync UAD-ng or preview/apply reversible debloat with anti-bootloop checks (Recommended by default).",
     schema: DebloatInputSchema,
     annotations: {
       readOnlyHint: false,
@@ -1207,7 +1207,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   registerPalmoTool({
     name: "profile_apply",
     description:
-      'Preview ("dry-run", default), apply idempotently with undo history ("apply"), or check compliance ("verify") for a declarative YAML device profile. Configure guardMode in YAML only, never as a profile_apply argument. YAML supports appops, standbyBuckets and batteryWhitelist (Doze exemptions).',
+      "Manage profiles idempotently. Set guardMode in YAML only; supports appops, standbyBuckets and batteryWhitelist (Doze).",
     schema: ProfileApplyInputSchema,
     annotations: {
       readOnlyHint: false,
@@ -1268,7 +1268,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   registerPalmoTool({
     name: "storage_manage",
     description:
-      'Analyze or list Android shared storage under /sdcard (read-only metadata) or quarantine ("trash") and organize ("move") files reversibly with dryRun=true and strict protected-path guard by default (no rm -rf; revert via undo).',
+      "Inspect /sdcard or trash/move reversibly with strict guards. Set dryRun=false to commit.",
     schema: StorageManageInputSchema,
     annotations: {
       readOnlyHint: false,
@@ -1463,7 +1463,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   registerPalmoTool({
     name: "undo",
     description:
-      "Revert changes recorded in PALMO_DATA_DIR/history/<historyId>.json in reverse order (packages, settings, appops, standby buckets, storage trash/move).",
+      "Undo history in reverse: packages, settings, appops, standby buckets, batteryWhitelist (Doze), trash/move.",
     schema: UndoInputSchema,
     annotations: {
       readOnlyHint: false,
@@ -1493,7 +1493,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   registerPalmoTool({
     name: "ui_snapshot",
     description:
-      'Inspect the current screen without acting. app_manage launch and ui_act with thenSnapshot=true already return a compact tree (e1..eN + stateHash). Use mode="screenshot" only when text and tree are insufficient. Strict privacy guard by default.',
+      "Inspect UI unless thenSnapshot=true already returned it. Use mode=\"screenshot\" only if the tree is insufficient.",
     schema: UiSnapshotInputSchema,
     annotations: {
       readOnlyHint: true,
@@ -1619,7 +1619,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   registerPalmoTool({
     name: "ui_act",
     description:
-      "Avoid fixed wait delays. Batch tapText, typeInto, scrollToText (find off-screen text without repeated swipes), tapAndWaitChange (verify a screen change), waitForText and waitSettle in one turn. thenSnapshot=true uses smart auto-settle after navigation, taps or submit to skip splash/loading screens. Set settleTimeoutMs=0 only to opt out. Strict guard by default.",
+      "Batch UI actions. Avoid fixed waits; thenSnapshot=true uses auto-settle after navigation, taps or submit.",
     schema: UiActInputSchema,
     annotations: {
       readOnlyHint: false,

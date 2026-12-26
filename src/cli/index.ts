@@ -17,6 +17,7 @@ import {
 import {
   installApp,
   launchApp,
+  resolveAppPackageByQuery,
   listApps,
   openUrl,
   stopApp,
@@ -97,11 +98,14 @@ import {
 } from "../core/ui/scrcpy.js";
 import {
   captureUiSnapshot,
+  captureSettledUiSnapshot,
+  formatUiSnapshotWithDelta,
+  UiSnapshotCache,
   formatCompactUiSnapshot,
   type UiGuardOptions,
   type UiSnapshot,
 } from "../core/ui/snapshot.js";
-import { UiDaemonManager } from "../core/ui/ui-daemon.js";
+import { DEFAULT_LAUNCH_SETTLE_TIMEOUT_MS, UiDaemonManager } from "../core/ui/ui-daemon.js";
 import { getPackageVersion } from "../core/version.js";
 import {
   runStdioMcpServer,
@@ -118,6 +122,7 @@ export interface CliDependencies {
   readonly createTransport?: () => AdbTransport;
   readonly createScrcpyManager?: () => ScrcpySessionManager;
   readonly createUiDaemonManager?: () => UiDaemonManager;
+  readonly snapshotCache?: UiSnapshotCache;
   readonly dataDir?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly fetchImpl?: typeof fetch;
@@ -173,14 +178,17 @@ interface ParsedCliArgs {
   readonly uiMode?: GuardMode;
   readonly uiDriver?: UiDriver;
   readonly uiCompact?: boolean;
+  readonly sinceStateHash?: string;
+  readonly maxNodes?: number;
+  readonly maxDimension?: number;
   readonly lockUi?: boolean;
   readonly allowUi?: boolean;
   readonly screenshotOut?: string;
   readonly actActionsJson?: string;
   readonly actActionsFile?: string;
   readonly actExpectedHash?: string;
-  readonly actThenSnapshot?: boolean;
-  readonly actSettleTimeoutMs?: number;
+  readonly thenSnapshot?: boolean;
+  readonly settleTimeoutMs?: number;
   readonly json: boolean;
 }
 
@@ -271,7 +279,7 @@ export function formatHelpText(version = getPackageVersion()): string {
     "  diag                     Show structured diagnostics (battery, wakelocks, RAM, storage)",
     "  apps                     List installed apps ([--user|--system|--disabled] [--query <text>])",
     "  install <apk>            Install a local .apk file onto the device",
-    "  launch <pkg>             Launch an installed app by package name",
+    "  launch <pkg> | --query <text>  Launch by package or unambiguous app search",
     "  stop <pkg>               Force-stop an app by package name",
     "  open-url <url>           Open an http:// or https:// URL on the device",
     "  uad sync                 Download/update UAD-ng catalog into local cache (outside Git)",
@@ -281,7 +289,7 @@ export function formatHelpText(version = getPackageVersion()): string {
     "  verify <file.yaml>       Check device compliance against a YAML profile (exit 0/1)",
     "  storage <subcommand>     Analyze, list, quarantine (trash), or move files under /sdcard",
     "  undo <id>                Revert recorded changes from history/<id>.json in reverse order",
-    "  snap                     Capture compact UI element tree (e1..eN) and stateHash",
+    "  snap                     UI tree + stateHash (text; --json full; --json --compact concise)",
     "  screenshot               Capture an on-demand PNG screenshot ([--out <file.png>])",
     "  act                      Execute a UI action batch (--actions '<json>|-' or --actions-file <path>)",
     "  mcp                      Start the stdio-only MCP server (10 tools, JSON-RPC on stdio)",
@@ -298,8 +306,8 @@ export function formatHelpText(version = getPackageVersion()): string {
     "  --dry-run | --apply      Preview (default) or execute storage trash|move with undo history",
     "  --mode <strict|open>     Storage guard mode for trash|move (default: strict)",
     "",
-    "UI Options (snap, screenshot, act):",
-    "  --mode <strict|open>     Privacy guard mode (default: strict)",
+    "UI Options (snap, screenshot, act, launch):",
+    "  --mode <strict|open>     Privacy guard for snap, screenshot and act (default: strict)",
     "  --driver <auto|adb|scrcpy> Fast-path driver for act/screenshot (default: auto)",
     "  --lock-ui                Block UI access in strict mode unless --allow-ui is also set",
     "  --allow-ui               Explicitly unlock UI access when --lock-ui is enabled",
@@ -307,8 +315,14 @@ export function formatHelpText(version = getPackageVersion()): string {
     "  --actions <json|->       JSON array of UI actions: tap|tapText|type|typeInto|swipe|key|wait|waitForText|waitSettle|scrollToText|tapAndWaitChange, or '-' for stdin (act only)",
     "  --actions-file <path>    Read UI actions JSON array from a UTF-8 file (max 64 KiB, act only)",
     "  --expected-hash <hash>   Abort act with STALE_UI_STATE if current hash differs (act only)",
-    "  --then-snapshot          Snapshot with default auto-settle after navigation, taps or submit (act only)",
-    "  --settle-timeout-ms <ms> Set auto-settle budget (0..10000, 0 disables, act only)",
+    "  --then-snapshot          Return a settled snapshot after launch or act",
+    "  --settle-timeout-ms <ms> Set auto-settle budget for launch/act (0..10000, 0 disables)",
+    "  --max-dimension <px>     Screenshot only: longest PNG edge (1..16384, default 1280)",
+    "  --max-nodes <n>          Tree node limit (snap, act; default 200)",
+    "  --format <compact|full|delta>  JSON tree format (snap, act --then-snapshot)",
+    "  --since-state-hash <hash>  Request JSON delta from in-memory history (snap, act --then-snapshot)",
+    "  --delta                  Alias for --format delta; requires --since-state-hash",
+    "                           A fresh process returns compact with deltaFallback=cache_miss",
     "  --compact                Emit compact snapshot JSON when used with --json (snap, act)",
     "",
     "Profile Options (apply):",
@@ -329,6 +343,9 @@ export function formatHelpText(version = getPackageVersion()): string {
     "  --json                   Output structured JSON (errors emitted as { error } on stderr)",
     "  -h, --help               Show this help message",
     "  -v, --version            Show the CLI version",
+    "",
+    "Environment:",
+    "  PALMO_PERSISTENT_SHELL   Set off, 0 or false to disable persistent ADB shell reuse",
     "",
   ].join("\n");
 }
@@ -406,6 +423,10 @@ function parseStorageMinSizeMb(raw: string): number {
   return value;
 }
 
+function invalidOption(message: string): never {
+  throw new PalmoError({ code: "INVALID_ARGUMENTS", message, retryable: false });
+}
+
 function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   if (argv.length === 0) {
     return { kind: "help", json: false };
@@ -439,14 +460,19 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let uiMode: GuardMode | undefined;
   let uiDriver: UiDriver | undefined;
   let uiCompact = false;
+  let uiFormat: "compact" | "full" | "delta" | undefined;
+  let delta = false;
+  let sinceStateHash: string | undefined;
+  let maxNodes: number | undefined;
+  let maxDimension: number | undefined;
   let lockUi = false;
   let allowUi = false;
   let screenshotOut: string | undefined;
   let actActionsJson: string | undefined;
   let actActionsFile: string | undefined;
   let actExpectedHash: string | undefined;
-  let actThenSnapshot = false;
-  let actSettleTimeoutMs: number | undefined;
+  let thenSnapshot = false;
+  let settleTimeoutMs: number | undefined;
   let json = false;
   let helpRequested = false;
 
@@ -889,7 +915,43 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       continue;
     }
 
+    if (arg === "--delta") {
+      delta = true;
+      continue;
+    }
+    const option = arg.split("=", 1)[0];
+    if (option === "--format" || option === "--since-state-hash" ||
+        option === "--max-nodes" || option === "--max-dimension") {
+      const raw = arg === option ? argv[++i] : arg.slice(option.length + 1);
+      if (!raw?.trim() || raw.startsWith("-")) invalidOption(option + " requires a value.");
+      if (option === "--format") {
+        if (uiFormat !== undefined) invalidOption("Duplicate --format.");
+        if (raw !== "compact" && raw !== "full" && raw !== "delta") {
+          invalidOption("--format requires compact, full or delta.");
+        }
+        uiFormat = raw;
+      } else if (option === "--since-state-hash") {
+        if (sinceStateHash !== undefined) invalidOption("Duplicate --since-state-hash.");
+        sinceStateHash = raw.trim();
+      } else {
+        const value = Number(raw);
+        if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < 1) {
+          invalidOption(option + " requires a positive integer.");
+        }
+        if (option === "--max-nodes") {
+          if (maxNodes !== undefined) invalidOption("Duplicate --max-nodes.");
+          maxNodes = value;
+        } else {
+          if (maxDimension !== undefined) invalidOption("Duplicate --max-dimension.");
+          if (value > 16_384) invalidOption("--max-dimension cannot exceed 16384.");
+          maxDimension = value;
+        }
+      }
+      continue;
+    }
+
     if (arg === "--settle-timeout-ms" || arg.startsWith("--settle-timeout-ms=")) {
+      if (settleTimeoutMs !== undefined) invalidOption("Duplicate --settle-timeout-ms.");
       const raw = arg === "--settle-timeout-ms" ? argv[++i] : arg.slice("--settle-timeout-ms=".length);
       if (raw === undefined || !/^\d+$/.test(raw) || Number(raw) > 10_000) {
         throw new PalmoError({
@@ -898,12 +960,12 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
           retryable: false,
         });
       }
-      actSettleTimeoutMs = Number(raw);
+      settleTimeoutMs = Number(raw);
       continue;
     }
 
     if (arg === "--then-snapshot") {
-      actThenSnapshot = true;
+      thenSnapshot = true;
       continue;
     }
 
@@ -1094,10 +1156,10 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     });
   }
 
-  if (appQuery !== undefined && command !== "apps") {
+  if (appQuery !== undefined && command !== "apps" && command !== "launch") {
     throw new PalmoError({
       code: "INVALID_ARGUMENTS",
-      message: 'Option "--query" is only valid for "palmo apps".',
+      message: 'Option "--query" is only valid for "palmo apps" and "palmo launch".',
       retryable: false,
     });
   }
@@ -1255,25 +1317,39 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     });
   }
 
-  if (uiCompact && command !== "snap" && command !== "act") {
-    throw new PalmoError({
-      code: "INVALID_ARGUMENTS",
-      message: 'Option "--compact" is only valid for "palmo snap" and "palmo act".',
-      retryable: false,
-    });
+  const wantsDelta = delta || uiFormat === "delta" || sinceStateHash !== undefined;
+  const explicitFormat = wantsDelta || uiFormat !== undefined;
+  if ((uiCompact || explicitFormat || maxNodes !== undefined) && command !== "snap" && command !== "act") {
+    invalidOption("--compact, --format, --delta, --since-state-hash and --max-nodes require snap or act.");
   }
-
+  if (maxDimension !== undefined && command !== "screenshot") {
+    invalidOption("--max-dimension requires screenshot.");
+  }
+  if (wantsDelta && sinceStateHash === undefined) {
+    invalidOption("--delta and --format delta require --since-state-hash.");
+  }
+  if ((wantsDelta && (uiCompact || uiFormat === "compact")) ||
+      (uiFormat === "full" && (uiCompact || wantsDelta))) {
+    invalidOption("Conflicting snapshot formats.");
+  }
+  if (explicitFormat && command === "act" && !thenSnapshot) {
+    invalidOption("An explicit act snapshot format requires --then-snapshot.");
+  }
+  if ((thenSnapshot || settleTimeoutMs !== undefined) && command !== "act" && command !== "launch") {
+    invalidOption("--then-snapshot and --settle-timeout-ms require launch or act.");
+  }
+  if (command === "launch" && settleTimeoutMs !== undefined && !thenSnapshot) {
+    invalidOption("launch --settle-timeout-ms requires --then-snapshot.");
+  }
   const hasActOnlyFlags =
     actActionsJson !== undefined ||
     actActionsFile !== undefined ||
-    actExpectedHash !== undefined ||
-    actSettleTimeoutMs !== undefined ||
-    actThenSnapshot;
+    actExpectedHash !== undefined;
   if (hasActOnlyFlags && command !== "act") {
     throw new PalmoError({
       code: "INVALID_ARGUMENTS",
       message:
-        'Action options (--actions, --actions-file, --expected-hash, --then-snapshot, --settle-timeout-ms) are only valid for "palmo act".',
+        'Action options (--actions, --actions-file, --expected-hash) are only valid for "palmo act".',
       retryable: false,
     });
   }
@@ -1363,12 +1439,8 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     });
   }
 
-  if (command === "launch" && (positionalArg === undefined || positionalArg.length === 0)) {
-    throw new PalmoError({
-      code: "INVALID_ARGUMENTS",
-      message: 'Command "launch" requires a <pkg> argument. Usage: palmo launch <pkg>.',
-      retryable: false,
-    });
+  if (command === "launch" && (appQuery === undefined ? !positionalArg : positionalArg !== undefined)) {
+    invalidOption("launch requires exactly one of <pkg> or --query <text>.");
   }
 
   if (command === "stop" && (positionalArg === undefined || positionalArg.length === 0)) {
@@ -1429,16 +1501,19 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     uiMode?: GuardMode;
     uiDriver?: UiDriver;
     uiCompact?: boolean;
+    sinceStateHash?: string;
+    maxNodes?: number;
+    maxDimension?: number;
     lockUi?: boolean;
     allowUi?: boolean;
     screenshotOut?: string;
     actActionsJson?: string;
     actActionsFile?: string;
     actExpectedHash?: string;
-    actThenSnapshot?: boolean;
-    actSettleTimeoutMs?: number;
+    thenSnapshot?: boolean;
+    settleTimeoutMs?: number;
     json: boolean;
-  } = { kind: "command", command, json };
+  } = { kind: "command", command, json: json || explicitFormat };
 
   if (positionalArg !== undefined) {
     parsedResult.positionalArg = positionalArg;
@@ -1498,9 +1573,10 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   if ((command === "act" || command === "screenshot") && uiDriver !== undefined) {
     parsedResult.uiDriver = uiDriver;
   }
-  if ((command === "snap" || command === "act") && uiCompact) {
-    parsedResult.uiCompact = true;
-  }
+  if (uiCompact || uiFormat === "compact") parsedResult.uiCompact = true;
+  if (sinceStateHash !== undefined) parsedResult.sinceStateHash = sinceStateHash;
+  if (maxNodes !== undefined) parsedResult.maxNodes = maxNodes;
+  if (maxDimension !== undefined) parsedResult.maxDimension = maxDimension;
   if (command === "screenshot" && screenshotOut !== undefined) {
     parsedResult.screenshotOut = screenshotOut;
   }
@@ -1514,9 +1590,11 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     if (actExpectedHash !== undefined) {
       parsedResult.actExpectedHash = actExpectedHash;
     }
-    parsedResult.actThenSnapshot = actThenSnapshot;
-    if (actSettleTimeoutMs !== undefined) {
-      parsedResult.actSettleTimeoutMs = actSettleTimeoutMs;
+  }
+  if (command === "act" || command === "launch") {
+    parsedResult.thenSnapshot = thenSnapshot;
+    if (settleTimeoutMs !== undefined) {
+      parsedResult.settleTimeoutMs = settleTimeoutMs;
     }
   }
   return parsedResult;
@@ -2414,6 +2492,18 @@ function buildCliUiGuardOptions(
   return guardOptions;
 }
 
+function formatCliSnapshot(snapshot: UiSnapshot, parsed: ParsedCliArgs, cache: UiSnapshotCache) {
+  if (parsed.sinceStateHash !== undefined) {
+    return formatUiSnapshotWithDelta(snapshot, {
+      cache,
+      sinceStateHash: parsed.sinceStateHash,
+      guardMode: parsed.uiMode ?? "strict",
+      ...(parsed.maxNodes !== undefined ? { maxNodes: parsed.maxNodes } : {}),
+    });
+  }
+  return parsed.uiCompact ? formatCompactUiSnapshot(snapshot) : snapshot;
+}
+
 function formatUiSnapshotText(snapshot: UiSnapshot): string {
   const truncatedNote = snapshot.truncated ? ", truncated" : "";
   const lines: string[] = [
@@ -2643,6 +2733,7 @@ export async function runCli(
   let transport: AdbTransport | undefined;
   let scrcpyManager: ScrcpySessionManager | undefined;
   let uiDaemonManager: UiDaemonManager | undefined;
+  const snapshotCache = deps.snapshotCache ?? new UiSnapshotCache();
 
   try {
     if (parsed.command === "debloat") {
@@ -2841,12 +2932,16 @@ export async function runCli(
         driver?: UiDriver;
         scrcpyManager: ScrcpySessionManager;
         uiDaemonManager: UiDaemonManager;
+        maxNodes?: number;
+        snapshotCache: UiSnapshotCache;
         env?: NodeJS.ProcessEnv;
       } = {
         actions: parsedActions as readonly UiActionInput[],
         guardOptions: buildCliUiGuardOptions(parsed, deps.env),
         scrcpyManager,
         uiDaemonManager,
+        snapshotCache,
+        ...(parsed.maxNodes !== undefined ? { maxNodes: parsed.maxNodes } : {}),
       };
       if (deps.env !== undefined) {
         actOpts.env = deps.env;
@@ -2854,11 +2949,11 @@ export async function runCli(
       if (parsed.actExpectedHash !== undefined) {
         actOpts.expectedStateHash = parsed.actExpectedHash;
       }
-      if (parsed.actThenSnapshot === true) {
+      if (parsed.thenSnapshot === true) {
         actOpts.thenSnapshot = true;
       }
-      if (parsed.actSettleTimeoutMs !== undefined) {
-        actOpts.settleTimeoutMs = parsed.actSettleTimeoutMs;
+      if (parsed.settleTimeoutMs !== undefined) {
+        actOpts.settleTimeoutMs = parsed.settleTimeoutMs;
       }
       if (parsed.uiDriver !== undefined) {
         actOpts.driver = parsed.uiDriver;
@@ -2871,8 +2966,8 @@ export async function runCli(
         actOpts as RunUiActionsOptions,
       );
       const jsonOutput =
-        parsed.uiCompact === true && result.snapshot !== undefined
-          ? { ...result, snapshot: formatCompactUiSnapshot(result.snapshot) }
+        result.snapshot !== undefined
+          ? { ...result, snapshot: formatCliSnapshot(result.snapshot, parsed, snapshotCache) }
           : result;
       return {
         exitCode: 0,
@@ -2960,17 +3055,39 @@ export async function runCli(
     }
 
     if (parsed.command === "launch") {
+      const options = deps.env !== undefined ? { env: deps.env } : {};
+      const resolved = parsed.appQuery !== undefined
+        ? await resolveAppPackageByQuery(transport, parsed.deviceSerial, parsed.appQuery, options)
+        : undefined;
       const result = await launchApp(
         transport,
-        parsed.deviceSerial,
-        parsed.positionalArg ?? "",
-        deps.env !== undefined ? { env: deps.env } : undefined,
+        resolved?.serial ?? parsed.deviceSerial,
+        resolved?.packageName ?? parsed.positionalArg!,
+        options,
       );
+      snapshotCache.invalidate(result.serial);
+      let snapshot: UiSnapshot | undefined;
+      if (parsed.thenSnapshot) {
+        uiDaemonManager = createUiDaemonManager();
+        snapshot = await captureSettledUiSnapshot(transport, result.serial, {
+          ...options,
+          expectedPackage: result.packageName,
+          settleTimeoutMs: parsed.settleTimeoutMs ?? DEFAULT_LAUNCH_SETTLE_TIMEOUT_MS,
+          guardOptions: buildCliUiGuardOptions(parsed, deps.env),
+          snapshotCache,
+          uiDaemonManager,
+        });
+      }
+      const output = {
+        ...result,
+        ...(resolved ? { matchedQuery: resolved.query } : {}),
+        ...(snapshot ? { snapshot: formatCompactUiSnapshot(snapshot) } : {}),
+      };
       return {
         exitCode: 0,
         stdout: parsed.json
-          ? `${JSON.stringify(result, null, 2)}\n`
-          : formatLaunchText(result),
+          ? `${JSON.stringify(output, null, 2)}\n`
+          : formatLaunchText(result) + (snapshot ? formatUiSnapshotText(snapshot) : ""),
         stderr: "",
       };
     }
@@ -3155,17 +3272,20 @@ export async function runCli(
       const snapOpts: {
         guardOptions: UiGuardOptions;
         uiDaemonManager: UiDaemonManager;
+        maxNodes?: number;
+        snapshotCache: UiSnapshotCache;
         env?: NodeJS.ProcessEnv;
       } = {
         guardOptions: buildCliUiGuardOptions(parsed, deps.env),
         uiDaemonManager,
+        snapshotCache,
+        ...(parsed.maxNodes !== undefined ? { maxNodes: parsed.maxNodes } : {}),
       };
       if (deps.env !== undefined) {
         snapOpts.env = deps.env;
       }
       const result = await captureUiSnapshot(transport, parsed.deviceSerial, snapOpts);
-      const jsonOutput =
-        parsed.uiCompact === true ? formatCompactUiSnapshot(result) : result;
+      const jsonOutput = formatCliSnapshot(result, parsed, snapshotCache);
       return {
         exitCode: 0,
         stdout: parsed.json
@@ -3180,6 +3300,7 @@ export async function runCli(
       const screenshotOpts: {
         guardOptions: UiGuardOptions;
         outputPath?: string;
+        maxDimension?: number;
         includeBase64: boolean;
         driver?: UiDriver;
         scrcpyManager: ScrcpySessionManager;
@@ -3189,6 +3310,7 @@ export async function runCli(
         includeBase64: parsed.screenshotOut === undefined && parsed.json,
         scrcpyManager,
       };
+      if (parsed.maxDimension !== undefined) screenshotOpts.maxDimension = parsed.maxDimension;
       if (deps.env !== undefined) {
         screenshotOpts.env = deps.env;
       }
