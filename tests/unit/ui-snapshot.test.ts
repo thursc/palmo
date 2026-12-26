@@ -28,6 +28,7 @@ import {
   UiSnapshotCache,
   assessUiReadiness,
   captureUiSnapshot,
+  captureSettledUiSnapshot,
   captureSettledUiSnapshotInQueue,
   computeUiStateHash,
   decodeXmlEntities,
@@ -1847,6 +1848,56 @@ describe("smart settle", () => {
 });
 
 describe("daemon wait_settle confirmation", () => {
+  it.each(["launch", "wrong package", "overlay", "rotation"])("guards expectedPackage during %s", async scenario => {
+    let launched = false;
+    const { transport } = makeUiMockTransport({
+      shellHandler(cmd) {
+        const activity = cmd.includes("activities");
+        let stdout = activity ? SAFE_ACTIVITIES_DUMP : SAFE_WINDOWS_DUMP;
+        if (!launched) stdout = stdout.replaceAll("com.example.notes", "com.example.launcher");
+        else if (scenario === "wrong package") stdout = stdout.replaceAll("com.example.notes", "com.other.app");
+        else if (scenario === "overlay") stdout = stdout.replace("StatusBar", "Overlay")
+          .replace("com.android.systemui", "com.example.overlay");
+        else stdout = stdout.replace("fillx84) fl=", "fillx84) ty=STATUS_BAR fl=");
+        if (!activity && scenario === "rotation") stdout += launched ? "  mRotation=1\n" : "  mRotation=0\n";
+        return { stdout, stderr: "", exitCode: 0, truncated: false };
+      },
+    });
+    const splash = { ok: true, package: "com.example.notes", rotation: 0, nodes: [], totalNodes: 0 };
+    const captureTree = vi.fn(async () => ({
+      ...splash, op: "tree", totalNodes: 1,
+      nodes: [{ class: "Button", text: "Ready", clickable: true, bounds: [0, 0, 50, 50] }],
+    }));
+    const manager = {
+      isAvailable: async () => true,
+      waitSettle: async () => {
+        launched = true;
+        captureTree.mockResolvedValueOnce({ ...splash, op: "tree" });
+        return { ...splash, op: "wait_settle", elapsedMs: 100 };
+      },
+      captureTree,
+    };
+    const snapshotCache = new UiSnapshotCache();
+    const sleep = vi.fn(async () => undefined);
+    const options = {
+      expectedPackage: "com.example.notes", settleTimeoutMs: 1500, snapshotCache, sleep,
+      guardOptions: { mode: "strict" as const },
+      uiDaemonManager: manager as unknown as import("../../src/core/ui/ui-daemon.js").UiDaemonManager,
+    };
+    const snapshot = await captureSettledUiSnapshot(transport, "PIX-001", options);
+    if (scenario === "launch") {
+      expect(snapshot.elements[0]?.text).toBe("Ready");
+      expect(captureTree).toHaveBeenCalledTimes(3);
+      expect(sleep).toHaveBeenCalledTimes(2);
+      expect(snapshotCache.get("PIX-001")?.snapshot).toEqual(snapshot);
+    } else {
+      expect(snapshotCache.get("PIX-001")).toBeUndefined();
+      launched = false;
+      expect((await captureSettledUiSnapshotInQueue(transport, "PIX-001", options)).contextChangedDuringCapture).toBe(true);
+      expect(captureTree).not.toHaveBeenCalled();
+    }
+  });
+
   it.each(["stable", "cross", "blocked", "drift", "offline", "expired", "timedOut", "late", "slowGuard"])("handles %s after Activity change", async (scenario) => {
     let now = 1000;
     const clock = vi.spyOn(Date, "now").mockImplementation(() => now);

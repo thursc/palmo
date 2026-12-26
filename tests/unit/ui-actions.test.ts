@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import type { AdbTransport, ShellExecResult } from "../../src/core/adb/transport.js";
 import { PalmoError } from "../../src/core/types.js";
@@ -4819,11 +4819,95 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
       ...(stable ? ["'input' 'tap' '520' '360'"] : [])]);
   });
 
-  it("rejects unauthorized package drift during post-tap capture without retry", async () => {
+  it.each([
+    ["waitSettle", undefined, 2], ["tapAndWaitChange", undefined, 4],
+    ["waitSettle", 0, 2], ["waitSettle", 500, 2], ["waitSettle", 1000, 4],
+  ] as const)("returns the guarded %s tree for thenSnapshot budget %s", async (type, budget, reads) => {
+    const { transport, state } = makeDevice(HOME, { onInput: () => RESULTS });
+    const snapshotCache = new UiSnapshotCache();
+    const result = await runUiActions(transport, "PIX-001", {
+      actions: [type === "waitSettle" ? { type, timeoutMs: 500 } : { type, ref: "e1" }],
+      thenSnapshot: true, sleep: noSleep, snapshotCache,
+      ...(budget !== undefined ? { settleTimeoutMs: budget } : {}),
+    });
+    expect(state.reads).toBe(reads);
+    expect(result.snapshot?.elements[0]?.text).toBe(type === "waitSettle" ? "Busca" : "Resultado Big Mac");
+    expect(snapshotCache.get("PIX-001")?.snapshot).toEqual(result.snapshot);
+  });
+
+  it.each([undefined, 0, 100])("only retries an unready final tree for a positive explicit budget (%s)", async budget => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
+    onTestFinished(() => { clock.mockRestore(); });
+    const splash = { ...HOME, xml: '<hierarchy rotation="0"></hierarchy>' };
+    const { transport, state } = makeDevice(splash, { onCat: read => read === 2 ? RESULTS : undefined });
+    const result = await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "waitSettle", timeoutMs: 100 }], sleep: noSleep, thenSnapshot: true,
+      ...(budget !== undefined ? { settleTimeoutMs: budget } : {}),
+    });
+    expect(state.reads).toBe(budget ? 4 : 2);
+    expect(result.snapshot?.elements.map(el => el.text)).toEqual(budget ? ["Resultado Big Mac"] : []);
+  });
+
+  it.each([true, false])("honors automatic settling after tapText and a short wait (ready=%s)", async ready => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
+    onTestFinished(() => { clock.mockRestore(); });
+    const splash = { ...HOME, xml: '<hierarchy rotation="0"></hierarchy>' };
+    const { transport, state } = makeDevice(HOME, {
+      onInput: () => ready ? RESULTS : splash,
+      // The short wait polls at 120, 290 and 300 ms. Only the next capture sees the result.
+      onCat: read => read === 5 ? RESULTS : undefined,
+    });
+    const snapshotCache = new UiSnapshotCache();
+    const result = await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "tapText", text: "Busca" }, { type: "waitSettle", timeoutMs: 300 }],
+      thenSnapshot: true, sleep: noSleep, snapshotCache,
+    });
+    expect(result.snapshot?.elements[0]?.text).toBe("Resultado Big Mac");
+    expect(snapshotCache.get("PIX-001")?.snapshot).toEqual(result.snapshot);
+    expect(state.reads).toBe(ready ? 3 : 7);
+  });
+
+  it("recaptures for thenSnapshot after a failed settle poll", async () => {
+    const { transport, state } = makeDevice(HOME, { onCat: read => {
+      if (read === 2) throw new PalmoError({ code: "UI_DUMP_FAILED", retryable: true, message: "poll failed" });
+      return undefined;
+    } });
+    const sleep = async () => { state.screen = RESULTS; };
+    const result = await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "waitSettle" }], thenSnapshot: true, settleTimeoutMs: 0, sleep,
+    });
+    expect(state.reads).toBe(3);
+    expect(result.snapshot?.elements[0]?.text).toBe("Resultado Big Mac");
+  });
+
+  it.each([false, true])("resamples a guarded mid-read ref transition and retires refs (next ref=%s)", async next => {
     const { transport, inputs, state } = makeDevice(HOME, {
       onCat: read => read === 2 ? OTHER_APP : undefined,
     });
+    const run = runUiActions(transport, "PIX-001", {
+      actions: [{ type: "tapAndWaitChange", ref: "e1" }, ...(next ? [{ type: "tap", ref: "e1" }] : [])],
+      sleep: noSleep, thenSnapshot: true,
+    });
+    if (next) await expect(run).rejects.toMatchObject({ code: "STALE_UI_STATE", message: expect.stringContaining("step 2") });
+    else expect((await run).snapshot?.elements[0]?.text).toBe("Buscar itens");
+    expect(inputs).toHaveLength(1);
+    expect(state.reads).toBeGreaterThan(2);
+  });
+
+  it.each(["hash", "overlay", "rotation"])("rejects unauthorized package drift during post-tap capture without retry (%s)", async scenario => {
+    const overlay = [
+      "  Window #1 Window{778 u0 Overlay}:",
+      "    mOwnerUid=10999 package=com.example.overlay",
+      "    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true",
+      "    mAttrs={(0,0)(fillxfill) ty=APPLICATION_OVERLAY fl=0x800108}",
+    ].join("\n");
+    const target = scenario === "overlay" ? { ...OTHER_APP, windows: OTHER_APP.windows + overlay }
+      : scenario === "rotation" ? withRotation(OTHER_APP, 1) : OTHER_APP;
+    const { transport, inputs, state } = makeDevice(HOME, {
+      onCat: read => read === 2 ? target : undefined,
+    });
     await expect(runUiActions(transport, "PIX-001", {
+      ...(scenario === "hash" ? { expectedStateHash: parseUiHierarchyXml(HOME_XML).stateHash } : {}),
       actions: [{ type: "tapAndWaitChange", ref: "e1" }], sleep: noSleep,
     })).rejects.toMatchObject({
       code: "STALE_UI_STATE", retryable: false, message: expect.stringContaining("The tap was sent"),

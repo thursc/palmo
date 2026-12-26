@@ -88,9 +88,10 @@ export function createWaits(ctx: BatchContext, semantic: Semantic) {
         ? state.baseWindowContext.resumedPackages[0]
         : undefined;
     const startMs = Date.now();
+    const settleTimeoutMs = action.timeoutMs ?? DEFAULT_UI_SETTLE_TIMEOUT_MS;
     const settled = await captureSettledUiSnapshotInQueue(transport, device.serial, {
       ...(snapshotOpts as CaptureSettledUiSnapshotOptions),
-      settleTimeoutMs: action.timeoutMs ?? DEFAULT_UI_SETTLE_TIMEOUT_MS,
+      settleTimeoutMs,
       quietMs: action.quietMs ?? DEFAULT_UI_SETTLE_QUIET_MS,
       ...(expectedPackage !== undefined ? { expectedPackage } : {}),
       // Omitted unless injected, so the polling fallback budgets by wall clock.
@@ -114,7 +115,7 @@ export function createWaits(ctx: BatchContext, semantic: Semantic) {
 
     // A capture followed by a failed poll is no longer the latest observation: never reuse it.
     const reusable = !settled.settleAbortedByError;
-    state.settledCapture = reusable ? { forStepIndex: i + 1, captured: settled } : null;
+    state.settledCapture = reusable ? { forStepIndex: i + 1, captured: settled, settleTimeoutMs } : null;
     state.snapshotDirty = !(hashPinned && reusable);
     // Non-semantic steps must still run their own live guard before injecting input.
     state.guardFresh = false;

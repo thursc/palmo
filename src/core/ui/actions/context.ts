@@ -7,6 +7,7 @@ import {
   captureUiSnapshotWithContextInQueue,
   resolveUiAccessOptions,
   type CaptureUiSnapshotOptions,
+  type SettledUiSnapshotWithContext,
   type UiGuardOptions,
   type UiSnapshot,
   type UiSnapshotWithContext,
@@ -42,10 +43,11 @@ export class BatchState {
   lastKnownSnapshot: UiSnapshot | null = null;
   lastKnownWindowContext: UiWindowContext | null = null;
 
-  // Capture validated by a waitSettle step, reusable only by the step right after it.
+  // Validated by the preceding step, reusable by the next step or thenSnapshot.
   settledCapture: {
     readonly forStepIndex: number;
-    readonly captured: UiSnapshotWithContext;
+    readonly captured: SettledUiSnapshotWithContext;
+    readonly settleTimeoutMs: number;
   } | null = null;
 
   constructor(useScrcpy: boolean) {

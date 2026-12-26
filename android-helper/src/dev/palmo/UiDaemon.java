@@ -24,7 +24,9 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
@@ -67,6 +69,7 @@ public final class UiDaemon {
 
     private final HandlerThread handlerThread;
     private final Object uiAutomation;
+    private final Set<Integer> confirmedSystemBarWindowIds = new HashSet<>();
     private final Method disconnectMethod;
     private final Method getRootMethod;
     private final Method getWindowsMethod;
@@ -414,13 +417,24 @@ public final class UiDaemon {
 
     private static Integer queryDisplayRotation() {
         Display display = defaultDisplay();
-        return display == null ? null : display.getRotation();
+        if (display == null) return null;
+        try {
+            return display.getRotation();
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
     }
 
     private static Rect displayBounds() {
         Display display = defaultDisplay();
         Point size = new Point();
-        if (display != null) display.getRealSize(size);
+        if (display != null) {
+            try {
+                display.getRealSize(size);
+            } catch (RuntimeException unavailable) {
+                return new Rect(0, 0, Integer.MAX_VALUE, Integer.MAX_VALUE);
+            }
+        }
         // Even if the display service is unavailable, exclude negative screen coordinates.
         return new Rect(0, 0, size.x > 0 ? size.x : Integer.MAX_VALUE,
                 size.y > 0 ? size.y : Integer.MAX_VALUE);
@@ -726,6 +740,10 @@ public final class UiDaemon {
         // Titles may be localized, so always check edge geometry when the name doesn't match.
         CharSequence title = Build.VERSION.SDK_INT >= 24 ? window.getTitle() : null;
         if (title != null && SYSTEM_BAR.matcher(title).matches()) return true;
+        return hasSystemBarGeometry(bounds, display);
+    }
+
+    private static boolean hasSystemBarGeometry(Rect bounds, Rect display) {
         return display.right != Integer.MAX_VALUE
                 && display.bottom != Integer.MAX_VALUE
                 && ((bounds.width() == display.width() && bounds.height() <= display.height() / 10
@@ -742,6 +760,11 @@ public final class UiDaemon {
         List<AccessibilityWindowInfo> windows = interactiveWindows();
         AccessibilityNodeInfo root = null;
         try {
+            if (!confirmedSystemBarWindowIds.isEmpty()) {
+                Set<Integer> currentIds = new HashSet<>();
+                for (AccessibilityWindowInfo window : windows) currentIds.add(window.getId());
+                confirmedSystemBarWindowIds.retainAll(currentIds);
+            }
             Collections.sort(windows, (a, b) -> Integer.compare(b.getLayer(), a.getLayer()));
             root = activeRoot();
             if (root == null) root = windowRoot(windows);
@@ -789,11 +812,21 @@ public final class UiDaemon {
                 if (type != AccessibilityWindowInfo.TYPE_APPLICATION && type != AccessibilityWindowInfo.TYPE_SYSTEM) continue;
                 Rect bounds = windowBounds(window, display);
                 if (bounds.isEmpty() || !Rect.intersects(viewport, bounds)) continue;
+                // Only skip previously verified SystemUI bars while they still look like bars.
+                if (type == AccessibilityWindowInfo.TYPE_SYSTEM && !window.isActive() && !window.isFocused()
+                        && confirmedSystemBarWindowIds.contains(window.getId())
+                        && hasSystemBarGeometry(bounds, display)) continue;
+                confirmedSystemBarWindowIds.remove(window.getId());
                 AccessibilityNodeInfo overlay = window.getRoot();
                 try {
                     if (overlay != null && overlay.getWindowId() != root.getWindowId()
-                            && overlay.isVisibleToUser()
-                            && !isSystemBar(window, bounds, display, overlay.getPackageName())) {
+                            && overlay.isVisibleToUser()) {
+                        if (isSystemBar(window, bounds, display, overlay.getPackageName())) {
+                            if (hasSystemBarGeometry(bounds, display)) {
+                                confirmedSystemBarWindowIds.add(window.getId());
+                            }
+                            continue;
+                        }
                         if (state.totalNodes >= DEFAULT_MAX_TRAVERSE_NODES) {
                             state.truncated = true;
                             break;

@@ -3,6 +3,7 @@ import { type AdbTransport } from "../../adb/transport.js";
 import { PalmoError } from "../../types.js";
 import { resolveAndroidKeyCode } from "../scrcpy.js";
 import {
+  assessUiReadiness,
   captureSettledUiSnapshotInQueue,
   type CaptureSettledUiSnapshotOptions,
   type UiSnapshot,
@@ -146,11 +147,19 @@ export async function runUiActions(
     if (options.thenSnapshot === true) {
       const settleTimeoutMs = options.settleTimeoutMs ??
         (actions.some(shouldAutoSettle) ? DEFAULT_UI_SETTLE_TIMEOUT_MS : 0);
-      const settled = await captureSettledUiSnapshotInQueue(transport, device.serial, {
-        ...(snapshotOpts as CaptureSettledUiSnapshotOptions),
-        settleTimeoutMs,
-        ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
-      });
+      const last = state.settledCapture;
+      state.settledCapture = null;
+      const settled = last?.forStepIndex === actions.length &&
+        !last.captured.settleAbortedByError && !last.captured.contextChangedDuringCapture &&
+        (settleTimeoutMs === 0 ||
+          (assessUiReadiness(last.captured.snapshot).ready &&
+            (options.settleTimeoutMs === undefined || last.settleTimeoutMs >= settleTimeoutMs)))
+        ? last.captured
+        : await captureSettledUiSnapshotInQueue(transport, device.serial, {
+            ...(snapshotOpts as CaptureSettledUiSnapshotOptions),
+            settleTimeoutMs,
+            ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
+          });
 
       finalSnapshot = settled.snapshot;
       if (

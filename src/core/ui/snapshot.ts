@@ -1710,7 +1710,17 @@ export async function captureSettledUiSnapshotInQueue(
         // Confirm only an allowed transition. Never reuse the tree captured across it.
         if (
           contextChangedDuringCapture && preFlight.windowContext && daemonPostFlightContext &&
-          isSamePackageUiTransitionAllowed(preFlight.windowContext, daemonPostFlightContext)
+          (isSamePackageUiTransitionAllowed(preFlight.windowContext, daemonPostFlightContext) ||
+            (accessOptions.mode === "strict" && normalizedExpectedPackage !== undefined &&
+              daemonPostFlightContext.resumedPackages.length === 1 &&
+              daemonPostFlightContext.resumedPackages[0] === normalizedExpectedPackage &&
+              !preFlight.windowContext.hasConflictingRotations &&
+              preFlight.windowContext.displayRotations.length === daemonPostFlightContext.displayRotations.length &&
+              preFlight.windowContext.displayRotations.every((rotation, i) =>
+                rotation === daemonPostFlightContext.displayRotations[i]) &&
+              isSamePackageUiTransitionAllowed(daemonPostFlightContext, daemonPostFlightContext) &&
+              daemonPostFlightContext.visibleWindowDetails.every(win =>
+                win.isSystemBar || win.explicitPackageName === normalizedExpectedPackage)))
         ) {
           // The post-flight guard is also the pre-flight for this immediate confirmation.
           const before = daemonPostFlightContext;

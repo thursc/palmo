@@ -21,7 +21,6 @@ export function createSemantic(ctx: BatchContext, guards: Guards) {
     stepIndex: number,
     actionType: SemanticActionType,
     postTap = false,
-    allowPackageChange = true,
   ): void => {
     if (captured.contextChangedDuringCapture && !postTap) {
       throw new PalmoError({
@@ -34,7 +33,7 @@ export function createSemantic(ctx: BatchContext, guards: Guards) {
     // Both contexts must independently have unambiguous focus, ownership and rotation.
     const current = captured.windowContext;
     if (
-      allowPackageChange && state.navigationStep === stepIndex && expectedStateHash === undefined &&
+      state.navigationStep === stepIndex && expectedStateHash === undefined &&
       accessOptions.mode === "strict" && state.baseWindowContext && current &&
       state.baseWindowContext.resumedPackages[0] !== current.resumedPackages[0] &&
       isSamePackageUiTransitionAllowed(state.baseWindowContext, state.baseWindowContext) &&
@@ -115,9 +114,8 @@ export function createSemantic(ctx: BatchContext, guards: Guards) {
     const changed = (capture: UiSnapshotWithContext) => {
       // Check the post-flight window even when the tree raced an activity change.
       if (capture.contextChangedDuringCapture) {
-        // A ref remains pinned if the package changed mid-read. Same-package
-        // activity changes can still be sampled again without repeating the tap.
-        assertSemanticWindowTransition(capture, i, action.type, true, action.ref === undefined);
+        // Discard the raced tree and resample after validating the transition for either selector.
+        assertSemanticWindowTransition(capture, i, action.type, true);
         if (capture.windowContext) state.baseWindowContext = capture.windowContext;
         return false;
       }
@@ -140,7 +138,7 @@ export function createSemantic(ctx: BatchContext, guards: Guards) {
             ...(options.sleep ? { sleep: pause } : {}),
           });
           if (changed(settled) && !settled.settleAbortedByError) {
-            state.settledCapture = { forStepIndex: i + 1, captured: settled };
+            state.settledCapture = { forStepIndex: i + 1, captured: settled, settleTimeoutMs: budget };
             break;
           }
         }
