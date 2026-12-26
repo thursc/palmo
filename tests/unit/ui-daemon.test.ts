@@ -318,7 +318,7 @@ describe("convertDaemonTreeToUiSnapshot", () => {
       ],
     };
 
-    for (const [resourceId, ready] of [["storage_bar", true], ["circularProgress", false]] as const) {
+    for (const [resourceId, ready] of [["storage_bar", true], ["circularProgress", true]] as const) {
       const snapshot = convertDaemonTreeToUiSnapshot("MOCK-001", {
         ...tree,
         nodes: [...tree.nodes, { ...tree.nodes[0]!, class: "android.widget.ProgressBar",
@@ -326,6 +326,12 @@ describe("convertDaemonTreeToUiSnapshot", () => {
       });
       expect(assessUiReadiness(snapshot).ready).toBe(ready);
     }
+    const loadingOnlySnapshot = convertDaemonTreeToUiSnapshot("MOCK-001", {
+      ...tree,
+      nodes: [{ ...tree.nodes[0]!, class: "android.widget.ProgressBar",
+        resourceId: "circularProgress", text: "", contentDesc: "", clickable: false }],
+    });
+    expect(assessUiReadiness(loadingOnlySnapshot).ready).toBe(false);
     const snap = convertDaemonTreeToUiSnapshot("MOCK-001", tree, {
       capturedAt: "2026-12-25T00:00:00.000Z",
     });

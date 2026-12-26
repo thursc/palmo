@@ -26,6 +26,7 @@ import {
   parsePmListPackagesOutput,
   parseResolvedActivityComponent,
   resolveAppPackageByQuery,
+  scoreAppMatch,
   stopApp,
 } from "../../src/core/apps/apps.js";
 
@@ -1203,5 +1204,107 @@ describe("fuzzy app resolver & cache (Phase 3)", () => {
     expect(matchInstalledAppByQuery(withDrive, "Drive").app.packageName).toBe(
       "com.google.android.apps.drive",
     );
+  });
+
+  it("demotes generic package and APK segments below real app name segment score (800)", () => {
+    const genericSegments = ["app", "mobile", "android", "com", "net", "org", "client"] as const;
+    for (const seg of genericSegments) {
+      const pkgScore = scoreAppMatch(
+        {
+          packageName: `vendor.${seg}.wallet`,
+          codePath: `/data/app/vendor.${seg}.wallet-1/base.apk`,
+          isSystemPath: false,
+        },
+        seg,
+      );
+      const apkScore = scoreAppMatch(
+        {
+          packageName: "vendor.custom.wallet",
+          codePath: `/system/app/${seg}_Wallet/${seg}_Wallet.apk`,
+          isSystemPath: true,
+        },
+        seg,
+      );
+      expect(pkgScore, `generic segment "${seg}"`).toBe(400);
+      expect(pkgScore, `generic segment "${seg}" < 800`).toBeLessThan(800);
+      expect(apkScore, `generic apk token "${seg}"`).toBe(350);
+      expect(apkScore, `generic apk token "${seg}" < pkgScore`).toBeLessThan(pkgScore);
+    }
+
+    const realNameScore = scoreAppMatch(
+      {
+        packageName: "br.com.brainweb.ifood.driver",
+        codePath: "/data/app/br.com.brainweb.ifood.driver-1/base.apk",
+        isSystemPath: false,
+      },
+      "ifood",
+    );
+    expect(realNameScore).toBe(800);
+  });
+
+  it("invalidates resolve cache after installApp, launchApp failures, and explicit serial/global clears", async () => {
+    const dir = createTempDir();
+    const apkPath = path.join(dir, "sample.apk");
+    writeFileSync(apkPath, "apk-bytes");
+
+    let failLaunch = false;
+    let launchMode: "no-activity" | "am-start-error" = "no-activity";
+    const pmOutput = "package:/data/app/com.example.alpha-1/base.apk=com.example.alpha\n";
+    const mock = makeMockTransport({
+      devices: [
+        { serial: "SER-A", state: "device" },
+        { serial: "SER-B", state: "device" },
+      ],
+      shellImpl: (_serial, cmd) => {
+        if (cmd.includes("'list'") && cmd.includes("'packages'")) {
+          return { stdout: pmOutput, stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("'resolve-activity'")) {
+          return failLaunch && launchMode === "no-activity"
+            ? { stdout: "No activity found\n", stderr: "", exitCode: 0, truncated: false }
+            : { stdout: "com.example.alpha/.MainActivity\n", stderr: "", exitCode: 0, truncated: false };
+        }
+        if (cmd.includes("'am'") && cmd.includes("'start'")) {
+          return failLaunch && launchMode === "am-start-error"
+            ? { stdout: "Error: Activity class does not exist.\n", stderr: "", exitCode: 0, truncated: false }
+            : { stdout: "Starting: Intent { cmp=com.example.alpha/.MainActivity }\n", stderr: "", exitCode: 0, truncated: false };
+        }
+        return { stdout: "", stderr: "", exitCode: 0, truncated: false };
+      },
+      installApkImpl: () => ({ stdout: "Success\n", stderr: "", exitCode: 0, truncated: false }),
+    });
+
+    const now = () => 10_000;
+    // Warm caches for both serials
+    expect((await resolveAppPackageByQuery(mock.transport, "SER-A", "alpha", { now })).cached).toBe(false);
+    expect((await resolveAppPackageByQuery(mock.transport, "SER-B", "alpha", { now })).cached).toBe(false);
+    expect((await resolveAppPackageByQuery(mock.transport, "SER-A", "alpha", { now })).cached).toBe(true);
+
+    // installApp invalidates SER-A only
+    await installApp(mock.transport, "SER-A", apkPath);
+    expect((await resolveAppPackageByQuery(mock.transport, "SER-A", "alpha", { now })).cached).toBe(false);
+    expect((await resolveAppPackageByQuery(mock.transport, "SER-B", "alpha", { now })).cached).toBe(true);
+
+    // launchApp failure (no launchable activity) invalidates SER-A only
+    failLaunch = true;
+    launchMode = "no-activity";
+    await expect(launchApp(mock.transport, "SER-A", "com.example.alpha")).rejects.toMatchObject({
+      code: "APP_LAUNCH_FAILED",
+    });
+    expect((await resolveAppPackageByQuery(mock.transport, "SER-A", "alpha", { now })).cached).toBe(false);
+    expect((await resolveAppPackageByQuery(mock.transport, "SER-B", "alpha", { now })).cached).toBe(true);
+
+    // launchApp failure (am start error) invalidates SER-A only
+    launchMode = "am-start-error";
+    await expect(launchApp(mock.transport, "SER-A", "com.example.alpha")).rejects.toMatchObject({
+      code: "APP_LAUNCH_FAILED",
+    });
+    expect((await resolveAppPackageByQuery(mock.transport, "SER-A", "alpha", { now })).cached).toBe(false);
+    expect((await resolveAppPackageByQuery(mock.transport, "SER-B", "alpha", { now })).cached).toBe(true);
+
+    // Explicit global clear invalidates both serials
+    invalidateAppResolveCache(mock.transport);
+    expect((await resolveAppPackageByQuery(mock.transport, "SER-A", "alpha", { now })).cached).toBe(false);
+    expect((await resolveAppPackageByQuery(mock.transport, "SER-B", "alpha", { now })).cached).toBe(false);
   });
 });

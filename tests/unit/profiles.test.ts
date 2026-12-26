@@ -1627,6 +1627,111 @@ describe("Security invariants, UAD Unsafe, pre-write history, & partial failure"
     ]);
   });
 
+  it.each([
+    {
+      label: "setting_put explicit Success with exitCode 1",
+      profile: { name: "sp-success", settings: { global: { stay_on_while_plugged_in: "7" } } },
+      outcome: { stdout: "Success\n", stderr: "", exitCode: 1 },
+      keepHistory: true,
+    },
+    {
+      label: "setting_put New value confirmation with exitCode 1",
+      profile: { name: "sp-newval", settings: { global: { stay_on_while_plugged_in: "7" } } },
+      outcome: { stdout: "New value: 7\n", stderr: "", exitCode: 1 },
+      keepHistory: true,
+    },
+    {
+      label: "setting_put Error + Success contradictory lines with exitCode 1",
+      profile: { name: "sp-mixed", settings: { global: { stay_on_while_plugged_in: "7" } } },
+      outcome: { stdout: "Error: post-hook failed\nSuccess\n", stderr: "", exitCode: 1 },
+      keepHistory: true,
+    },
+    {
+      label: "setting_put unrecognized non-error stdout with exitCode 1",
+      profile: { name: "sp-oem", settings: { global: { stay_on_while_plugged_in: "7" } } },
+      outcome: { stdout: "Value persisted by OEM provider\n", stderr: "", exitCode: 1 },
+      keepHistory: true,
+    },
+    {
+      label: "setting_put explicit Error stdout with exitCode 1",
+      profile: { name: "sp-err", settings: { global: { stay_on_while_plugged_in: "7" } } },
+      outcome: { stdout: "Error: invalid key\n", stderr: "", exitCode: 1 },
+      keepHistory: false,
+    },
+    {
+      label: "appop_set mode confirmation with exitCode 1",
+      profile: {
+        name: "ao-mode",
+        appops: [{ packageName: "com.example.bgapp", op: "RUN_ANY_IN_BACKGROUND", mode: "ignore" as const }],
+      },
+      outcome: { stdout: "New mode: ignore\n", stderr: "", exitCode: 1 },
+      keepHistory: true,
+    },
+    {
+      label: "appop_set unrecognized non-error stdout with exitCode 1",
+      profile: {
+        name: "ao-oem",
+        appops: [{ packageName: "com.example.bgapp", op: "RUN_ANY_IN_BACKGROUND", mode: "ignore" as const }],
+      },
+      outcome: { stdout: "Applied override\n", stderr: "", exitCode: 1 },
+      keepHistory: true,
+    },
+    {
+      label: "appop_set Unknown operation stdout with exitCode 1",
+      profile: {
+        name: "ao-err",
+        appops: [{ packageName: "com.example.bgapp", op: "RUN_ANY_IN_BACKGROUND", mode: "ignore" as const }],
+      },
+      outcome: { stdout: "Unknown operation RUN_ANY_IN_BACKGROUND\n", stderr: "", exitCode: 1 },
+      keepHistory: false,
+    },
+    {
+      label: "standby_bucket confirmation with exitCode 1",
+      profile: {
+        name: "sb-confirm",
+        standbyBuckets: [{ packageName: "com.example.bgapp", bucket: "rare" as const }],
+      },
+      outcome: { stdout: "Standby bucket set to rare\n", stderr: "", exitCode: 1 },
+      keepHistory: true,
+    },
+    {
+      label: "standby_bucket unrecognized non-error stdout with exitCode 1",
+      profile: {
+        name: "sb-oem",
+        standbyBuckets: [{ packageName: "com.example.bgapp", bucket: "rare" as const }],
+      },
+      outcome: { stdout: "Bucket updated\n", stderr: "", exitCode: 1 },
+      keepHistory: true,
+    },
+    {
+      label: "standby_bucket Unknown bucket stdout with exitCode 1",
+      profile: {
+        name: "sb-err",
+        standbyBuckets: [{ packageName: "com.example.bgapp", bucket: "rare" as const }],
+      },
+      outcome: { stdout: "Unknown bucket rare\n", stderr: "", exitCode: 1 },
+      keepHistory: false,
+    },
+  ])("handles positive/ambiguous vs proven-failure stdout for $label", async ({ profile, outcome, keepHistory }) => {
+    const store = new HistoryStore({ dataDir: createTempDir() });
+    const { transport } = makeStatefulMockDevice({
+      appops: { "com.example.bgapp": { RUN_ANY_IN_BACKGROUND: "allow" } },
+      standbyBuckets: { "com.example.bgapp": "active" },
+      onWriteCommand: () => ({ ...outcome, truncated: false }),
+    });
+
+    await expect(
+      applyProfile(transport, profile, store, { dryRun: false }),
+    ).rejects.toMatchObject({ code: "PROFILE_STEP_FAILED", retryable: false });
+
+    const records = await store.list();
+    if (keepHistory) {
+      expect(records).toHaveLength(1);
+    } else {
+      expect(records).toEqual([]);
+    }
+  });
+
   it("preserves uncertain in-flight step on timeout after simulated mutation (both first-step and partial failure)", async () => {
     // 1. Timeout on the very first step AFTER the device actually mutated the setting
     const store1 = new HistoryStore({ dataDir: createTempDir() });

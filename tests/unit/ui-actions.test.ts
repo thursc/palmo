@@ -4227,6 +4227,7 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
     initial: FakeScreen,
     hooks: {
       readonly onInput?: (cmd: string) => FakeScreen | undefined;
+      readonly wmSize?: string;
       readonly onCat?: (read: number) => FakeScreen | undefined;
     } = {},
   ) {
@@ -4239,6 +4240,7 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
       truncated: false,
     });
     const { transport } = makeNonReentrantTransport((cmd) => {
+      if (cmd.includes("wm") && cmd.includes("size") && hooks.wmSize) return ok(hooks.wmSize);
       if (cmd.includes("dumpsys activity activities")) {
         state.guardChecks += 1;
         return ok(state.screen.activities);
@@ -4325,7 +4327,142 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
     expect(inputs.at(-1)).toContain("ENTER");
   });
 
-  it.each([" keycode_back ", "Enter", "TAB", "SEARCH", "HOME", 66, 4, 3, 84])(
+  it.each(["TAB", "KEYCODE_TAB", 61])("changes focus without settling for %s", async key => {
+    const { transport, state } = makeDevice(HOME);
+    await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "key", key }], thenSnapshot: true, sleep: noSleep,
+    });
+    expect(state.reads).toBe(1);
+  });
+
+  it.each([
+    { type: "scrollToText", text: "Busca", tapOnFound: true },
+    { type: "tapAndWaitChange", ref: "e1" },
+    { type: "tapAndWaitChange", text: "Busca" },
+  ] as const)("allows one guarded package change after $type", async action => {
+    const { transport, inputs } = makeDevice(HOME, { onInput: () => OTHER_APP });
+    const result = await runUiActions(transport, "PIX-001", {
+      actions: [action, { type: "waitSettle" }], sleep: noSleep,
+    });
+    expect(result.executedCount).toBe(2);
+    expect(inputs).toHaveLength(1);
+  });
+
+  it.each([{ ref: "e1" }, { text: "Busca" }])("allows delayed navigation at waitSettle for %o", async selector => {
+    const { transport, state } = makeDevice(HOME, { onInput: () => RESULTS });
+    const result = await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "tapAndWaitChange", ...selector }, { type: "waitSettle" }],
+      sleep: async () => { if (state.reads >= 5) state.screen = OTHER_APP; },
+    });
+    expect(state.screen).toBe(OTHER_APP);
+    expect(result.executedCount).toBe(2);
+  });
+
+  it.each([{ ref: "e1" }, { text: "Busca" }])("never authorizes a second package change for %o", async selector => {
+    const { transport, state, inputs } = makeDevice(HOME, { onInput: () => OTHER_APP });
+    await expect(runUiActions(transport, "PIX-001", {
+      actions: [{ type: "tapAndWaitChange", ...selector }, { type: "waitSettle" }],
+      sleep: async () => { if (state.reads >= 5) state.screen = HOME; },
+    })).rejects.toMatchObject({ code: "STALE_UI_STATE" });
+    expect(inputs).toHaveLength(1);
+  });
+
+  it("refuses to guess coordinates if neither XML nor wm supplies bounds", async () => {
+    const { transport, inputs } = makeDevice({ ...HOME, xml: '<hierarchy rotation="0"></hierarchy>' });
+    await expect(runUiActions(transport, "PIX-001", {
+      actions: [{ type: "scrollToText", text: "Busca" }], sleep: noSleep,
+    })).rejects.toMatchObject({ code: "UI_ACTION_FAILED" });
+    expect(inputs).toEqual([]);
+  });
+
+  it("prefers a horizontal carousel over a taller list when scrolling right", async () => {
+    const { transport, inputs } = makeDevice({ ...HOME, xml: `<hierarchy rotation="0">
+      <node class="ListView" scrollable="true" bounds="[0,0][1200,400]" />
+      <node class="ListView" scrollable="true" bounds="[100,400][900,1600]" />
+    </hierarchy>` }, { onInput: () => HOME });
+    await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "scrollToText", text: "Busca", direction: "right" }], sleep: noSleep,
+    });
+    expect(inputs).toEqual(["'input' 'swipe' '900' '200' '300' '200' '300'"]);
+  });
+
+  it("keeps a downward swipe inside the only wide list above a tall footer", async () => {
+    const { transport, inputs } = makeDevice({ ...HOME, xml: `<hierarchy rotation="0">
+      <node class="ListView" scrollable="true" bounds="[0,200][1080,900]" />
+      <node class="TextView" text="Footer" bounds="[0,900][1080,2400]" />
+    </hierarchy>` }, { onInput: () => HOME });
+    await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "scrollToText", text: "Busca", direction: "down" }], sleep: noSleep,
+    });
+    expect(inputs).toEqual(["'input' 'swipe' '540' '725' '540' '375' '300'"]);
+  });
+
+  it("prefers a vertical list over a larger carousel", async () => {
+    const { transport, inputs } = makeDevice({ ...HOME, xml: `<hierarchy rotation="0">
+      <node class="ListView" scrollable="true" bounds="[0,0][1200,400]" />
+      <node class="ListView" scrollable="true" bounds="[100,400][500,1200]" />
+    </hierarchy>` }, { onInput: () => HOME });
+    await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "scrollToText", text: "Busca" }], sleep: noSleep,
+    });
+    expect(inputs).toEqual(["'input' 'swipe' '300' '1000' '300' '600' '300'"]);
+  });
+
+  it("uses the rotated display override when the snapshot has no bounds", async () => {
+    const { transport, inputs } = makeDevice({ ...HOME, xml: '<hierarchy rotation="1"></hierarchy>' },
+      { onInput: () => HOME, wmSize: "Physical size: 900x1600\nOverride size: 720x1280" });
+    await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "scrollToText", text: "Busca" }], sleep: noSleep,
+    });
+    expect(inputs).toEqual(["'input' 'swipe' '640' '540' '640' '180' '300'"]);
+  });
+
+  it.each(["com.android.systemui:id/clock", ""])("ignores status clock ticks (%s) and reuses post-flight checks", async id => {
+    const screen = (tick: number) => ({ ...HOME, xml: HOME_XML.replace("</hierarchy>",
+      `<node text="12:0${tick}" class="TextView" resource-id="${id}" bounds="[0,0][100,50]" /></hierarchy>`) });
+    const { transport, inputs, state } = makeDevice(screen(0), { onCat: read => screen(read) });
+    await expect(runUiActions(transport, "PIX-001", {
+      actions: [{ type: "scrollToText", text: "missing" }], sleep: noSleep,
+    })).rejects.toMatchObject({ code: "ELEMENT_NOT_FOUND" });
+    expect(inputs).toHaveLength(2);
+    expect(state.reads).toBe(5);
+    expect(state.guardChecks).toBe(1 + 2 * state.reads);
+  });
+
+  it("caps stabilization pauses at timeoutMs even for a moving target", async () => {
+    const { transport, inputs, state } = makeDevice(RESULTS);
+    let elapsed = 0;
+    await expect(runUiActions(transport, "PIX-001", {
+      actions: [{ type: "scrollToText", text: "Busca", tapOnFound: true }], timeoutMs: 170,
+      sleep: async ms => {
+        elapsed += ms;
+        state.screen = { ...HOME, xml: HOME_XML.replace("620]", (620 + elapsed) + "]") };
+      },
+    })).rejects.toMatchObject({ code: "STALE_UI_STATE" });
+    expect(elapsed).toBe(170);
+    expect(inputs).toHaveLength(1);
+  });
+
+  it.each(["distinct", "overlap", "single"] as const)("checks anonymous focus geometry (%s)", async scenario => {
+    const field = (y: number, focused: boolean) =>
+      `<node class="android.widget.EditText" editable="true" focused="${focused}" bounds="[40,${y}][1000,${y + 120}]" />`;
+    const form = (after: boolean) => ({ ...HOME, xml: HOME_XML.replace("</hierarchy>",
+      (scenario === "single" ? "" : field(100, !after)) + field(500, after || scenario === "single") +
+      (scenario === "overlap" ? field(505, false) : "") + "</hierarchy>") });
+    const { transport, inputs } = makeDevice(form(false), { onInput: () => form(true) });
+    const run = runUiActions(transport, "PIX-001", {
+      actions: [{ type: "typeInto", textMatch: "Busca", text: "hello" }], sleep: noSleep,
+    });
+    if (scenario === "distinct") {
+      await run;
+      expect(inputs.at(-1)).toContain("hello");
+    } else {
+      await expect(run).rejects.toMatchObject({ code: "UI_ACTION_FAILED" });
+      expect(inputs).toHaveLength(1);
+    }
+  });
+
+  it.each([" keycode_back ", "Enter", "SEARCH", "HOME", 66, 4, 3, 84])(
     "settles by default after navigation key %s", async (key) => {
       const { transport, state } = makeDevice(HOME);
       await runUiActions(transport, "PIX-001", {

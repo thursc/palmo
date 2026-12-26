@@ -145,6 +145,16 @@ function extractApkStem(codePath: string | null): string {
   return normalizeAppSearchText(stem);
 }
 
+const GENERIC_PACKAGE_SEGMENTS: ReadonlySet<string> = new Set([
+  "app",
+  "mobile",
+  "android",
+  "com",
+  "net",
+  "org",
+  "client",
+]);
+
 export function scoreAppMatch(app: InstalledAppInfo, rawQuery: string): number {
   const q = normalizeAppSearchText(rawQuery);
   const qCompact = q.replace(/[^a-z0-9]+/g, "");
@@ -170,10 +180,10 @@ export function scoreAppMatch(app: InstalledAppInfo, rawQuery: string): number {
     return 850;
   }
   if (pkgSegments.some((seg) => seg === qCompact)) {
-    return 800;
+    return GENERIC_PACKAGE_SEGMENTS.has(qCompact) ? 400 : 800;
   }
   if (apkTokens.length > 0 && apkTokens.some((tok) => tok === qCompact)) {
-    return 750;
+    return GENERIC_PACKAGE_SEGMENTS.has(qCompact) ? 350 : 750;
   }
   if (
     qTokens.length > 1 &&

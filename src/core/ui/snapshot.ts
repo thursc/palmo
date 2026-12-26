@@ -145,6 +145,7 @@ export interface DeltaUiSnapshot {
    * Present only when a surviving element has a different ref in the current snapshot.
    */
   readonly refShifts?: readonly string[];
+  /** Either side of the comparison was incomplete. */
   readonly truncated?: true;
   readonly cleanupWarning?: string;
 }
@@ -487,22 +488,51 @@ export function isUiLoadingIndicator(cls: string, resourceId: string, text: stri
   const identity = (name + " " + shortenResourceId(resourceId)).replace(/([a-z0-9])([A-Z])/g, "$1_$2");
   const bar = PROGRESS_BAR.test(identity);
   if (bar && /^(?:\d+(?:[.,]\d+)?%?|[\d:]+)$/.test(text.trim())) return false;
-  return LOADING_INDICATOR.test(identity) || (bar && !actionable);
+  return !actionable && (LOADING_INDICATOR.test(identity) || bar);
+}
+
+// Keep passive loading hints local to the captured array, outside public refs and stateHash.
+const loadingTrees = new WeakSet<readonly UiElement[]>();
+
+function daemonSnapshot(
+  serial: string,
+  tree: Parameters<typeof convertDaemonTreeToUiSnapshot>[1],
+  maxNodes: number,
+): UiSnapshot {
+  // The daemon converter retains unlabeled indicators. Apply the useful-node cap after pruning.
+  const snapshot = convertDaemonTreeToUiSnapshot(serial, tree, { maxNodes: Math.max(1, tree.nodes.length) });
+  const useful = snapshot.elements.filter(el =>
+    isActionableUiElement(el) || el.text.trim() || el.contentDesc.trim() ||
+    !isUiLoadingIndicator(el.class, el.resourceId, el.text));
+  const loading = useful.length !== snapshot.elements.length;
+  if (!loading && useful.length <= maxNodes) return snapshot;
+  const elements = useful.slice(0, maxNodes).map((el, i) => ({ ...el, ref: `e${i + 1}` }));
+  if (loading) loadingTrees.add(elements);
+  return {
+    ...snapshot, elements, elementCount: elements.length, stateHash: computeUiStateHash(elements),
+    truncated: snapshot.truncated || useful.length > maxNodes,
+  };
 }
 
 export function assessUiReadiness({ elements }: Pick<UiSnapshot, "elements">): {
   ready: boolean;
   reason: "ok" | "empty" | "splash_like" | "loading_indicator" | "loading_text";
 } {
-  if (elements.length === 0) return { ready: false, reason: "empty" };
-  const actionable = elements.some(isActionableUiElement);
-  if (!actionable && elements.length <= 2) return { ready: false, reason: "splash_like" };
-  if (elements.some(el => el.enabled !== false && isUiLoadingIndicator(el.class, el.resourceId, el.text, actionable))) {
+  const actionable = elements.some(el =>
+    el.enabled !== false && (el.clickable || el.longClickable || el.editable || el.checkable));
+  if (actionable) return { ready: true, reason: "ok" };
+  if (loadingTrees.has(elements) || elements.some(el =>
+    el.enabled !== false && isUiLoadingIndicator(el.class, el.resourceId, el.text))) {
     return { ready: false, reason: "loading_indicator" };
   }
+  if (elements.length === 0) return { ready: false, reason: "empty" };
   const loading = (value: string) => LOADING_TEXT.test(value.trim().replace(/\s+/g, " "));
-  if ((!actionable || elements.length <= 3) && elements.some(el => loading(el.text) || loading(el.contentDesc))) {
+  if (elements.some(el => loading(el.text) || loading(el.contentDesc))) {
     return { ready: false, reason: "loading_text" };
+  }
+  const dialog = elements.some(el => /^(?:alertTitle|message|dialog_title|dialog_message)$/i.test(shortenResourceId(el.resourceId)));
+  if (elements.length <= 2 && !dialog && !elements.some(el => el.scrollable)) {
+    return { ready: false, reason: "splash_like" };
   }
   return { ready: true, reason: "ok" };
 }
@@ -613,7 +643,7 @@ interface UiElementPair {
   readonly current: IndexedUiElement;
 }
 
-/** Pair elements with equal keys in document order; an `undefined` key never pairs. */
+/** Pair equal keys by nearest center, breaking ties in document order; an `undefined` key never pairs. */
 function pairUiElements(
   previous: readonly IndexedUiElement[],
   current: readonly IndexedUiElement[],
@@ -640,7 +670,22 @@ function pairUiElements(
   const currentRest: IndexedUiElement[] = [];
   for (const item of current) {
     const key = keyOf(item.el);
-    const match = key === undefined ? undefined : candidates.get(key)?.shift();
+    const bucket = key === undefined ? undefined : candidates.get(key);
+    let nearest = 0;
+    let distance = Infinity;
+    if (bucket && bucket.length > 1) {
+      for (const [i, candidate] of bucket.entries()) {
+        const dx = candidate.el.center.x - item.el.center.x;
+        const dy = candidate.el.center.y - item.el.center.y;
+        const squared = dx * dx + dy * dy;
+        if (squared < distance) {
+          nearest = i;
+          distance = squared;
+          if (distance === 0) break;
+        }
+      }
+    }
+    const match = bucket?.splice(nearest, 1)[0];
     if (match === undefined) {
       currentRest.push(item);
     } else {
@@ -733,7 +778,7 @@ export function formatDeltaUiSnapshot(previous: UiSnapshot, current: UiSnapshot)
     removed,
     changed,
     ...(refShifts.length > 0 ? { refShifts } : {}),
-    ...(current.truncated ? { truncated: true as const } : {}),
+    ...(previous.truncated || current.truncated ? { truncated: true as const } : {}),
     ...(current.cleanupWarning !== undefined ? { cleanupWarning: current.cleanupWarning } : {}),
   };
 }
@@ -1133,10 +1178,10 @@ export function parseUiHierarchyXml(
         scrollable ||
         checkable ||
         text.trim().length > 0 ||
-        contentDesc.trim().length > 0 ||
-        (enabled && isUiLoadingIndicator(rawClass, resourceId, text));
+        contentDesc.trim().length > 0;
 
       if (!isUseful) {
+        if (enabled && isUiLoadingIndicator(rawClass, resourceId, text)) loadingTrees.add(elements);
         continue;
       }
 
@@ -1286,7 +1331,7 @@ export async function captureUiSnapshotWithContextInQueue(
           daemonPostFlightContext = postFlight.windowContext;
         }
 
-        const snapshot = convertDaemonTreeToUiSnapshot(serial, daemonTree, { maxNodes });
+        const snapshot = daemonSnapshot(serial, daemonTree, maxNodes);
         const windowContext = daemonPostFlightContext ?? preFlight.windowContext;
         const contextChangedDuringCapture =
           accessOptions.mode === "strict" &&
@@ -1611,7 +1656,7 @@ export async function captureSettledUiSnapshotInQueue(
           daemonPostFlightContext = postFlight.windowContext;
         }
 
-        const snapshot = convertDaemonTreeToUiSnapshot(serial, daemonSettle, { maxNodes });
+        const snapshot = daemonSnapshot(serial, daemonSettle, maxNodes);
         const windowContext = daemonPostFlightContext ?? preFlight.windowContext;
         const contextChangedDuringCapture =
           accessOptions.mode === "strict" &&
@@ -1634,38 +1679,43 @@ export async function captureSettledUiSnapshotInQueue(
         if (windowContext !== undefined) {
           result.windowContext = windowContext;
         }
+        daemonElapsedMs = Math.max(0, daemonSettle.elapsedMs ?? 0);
+        const remainingMs = settleTimeoutMs - Math.max(Date.now() - startMs, daemonElapsedMs);
+        if (daemonSettle.timedOut || remainingMs <= 0) return result;
         // Confirm only an allowed transition. Never reuse the tree captured across it.
         if (
           contextChangedDuringCapture && preFlight.windowContext && daemonPostFlightContext &&
           isSamePackageUiTransitionAllowed(preFlight.windowContext, daemonPostFlightContext)
         ) {
           // The post-flight guard is also the pre-flight for this immediate confirmation.
-          // The event wait budget does not bound the independent tree and guard RPCs.
           const before = daemonPostFlightContext;
+          const confirmationStart = Date.now();
           let tree: Awaited<ReturnType<UiDaemonManager["captureTree"]>>;
           try {
             tree = await options.uiDaemonManager.captureTree(transport, serial, {
               includeInvisible: false,
-              ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+              timeoutMs: Math.min(options.timeoutMs ?? remainingMs, remainingMs),
               ...(effectiveEnv !== undefined ? { env: effectiveEnv } : {}),
             });
           } catch (error) {
             if (error instanceof PalmoError && error.code === "POLICY_BLOCKED") throw error;
             return result;
           }
+          if (Date.now() - confirmationStart >= remainingMs) return result;
+          // The access check has its own timeout. Its duration counts against further polling.
           const after = (await assertUiAllowed(transport, serial, accessOptions)).windowContext;
+          daemonElapsedMs += Date.now() - confirmationStart;
           if (after && areUiWindowContextsEquivalent(before, after)) {
-            result.snapshot = convertDaemonTreeToUiSnapshot(serial, tree, { maxNodes });
+            result.snapshot = daemonSnapshot(serial, tree, maxNodes);
             result.windowContext = after;
             result.contextChangedDuringCapture = false;
           }
         }
         if (
-          result.contextChangedDuringCapture || !waitForReady || daemonSettle.timedOut ||
+          result.contextChangedDuringCapture || !waitForReady ||
           assessUiReadiness(result.snapshot).ready
         ) return result;
         daemonCapture = result;
-        daemonElapsedMs = Math.max(0, daemonSettle.elapsedMs ?? 0);
       }
     }
   }
@@ -1687,6 +1737,8 @@ export async function captureSettledUiSnapshotInQueue(
         break;
       }
       const delayMs = Math.min(nextDelayMs, remainingMs);
+      // Every sleep must be followed by a fresh guard, even if the timer fires late.
+      if (daemonCapture && delayMs >= remainingMs) break;
       await sleepImpl(delayMs);
       accumulatedSleepMs += delayMs;
       nextDelayMs = Math.min(200, nextDelayMs + 50);
