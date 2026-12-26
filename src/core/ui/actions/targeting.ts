@@ -204,9 +204,8 @@ function isSamePreFocusedEditable(
       const sameTrigger = (el: UiElement) =>
         el.class === tappedTarget.class && el.resourceId === tappedTarget.resourceId &&
         el.text === tappedTarget.text && el.contentDesc === tappedTarget.contentDesc;
-      if ((prev.text || prev.contentDesc) &&
-          (preTapElements.filter(sameTrigger).length !== 1 ||
-           postTapElements.filter(sameTrigger).length !== 1)) {
+      if (preTapElements.filter(sameTrigger).length !== 1 ||
+          postTapElements.filter(sameTrigger).length !== 1) {
         return true;
       }
       const underTap = (el: UiElement) =>

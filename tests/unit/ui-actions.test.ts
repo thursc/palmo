@@ -4588,6 +4588,34 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
     expect(inputs).toEqual(["'input' 'tap' '520' '160'"]);
   });
 
+  it.each([
+    { mode: "textMatch", label: "", before: 2, after: 2 },
+    { mode: "ref", label: "", before: 2, after: 2 },
+    { mode: "textMatch", label: "Email", before: 1, after: 2 },
+    { mode: "textMatch", label: "Email", before: 2, after: 1 },
+  ])("requires unique row triggers ($mode, $before -> $after)", async ({ mode, label, before, after }) => {
+    const trigger = mode === "ref" ? 'class="android.widget.LinearLayout"' :
+      'class="android.widget.Button" text="Contato"';
+    const row = (y: number, focused: boolean, matches: boolean) => {
+      const bounds = `[40,${y}][1000,${y + 120}]`;
+      const attributes = matches ? trigger : 'class="android.widget.Button" text="Outro"';
+      return `<node ${attributes} clickable="true" bounds="${bounds}">
+        <node class="android.widget.EditText" resource-id="" text="${label}" content-desc=""
+          editable="true" focused="${focused}" bounds="${bounds}" />
+      </node>`;
+    };
+    const form = (count: number, scrolled: boolean) => ({
+      ...HOME,
+      xml: `<hierarchy rotation="0">${row(100, scrolled, true)}${row(500, !scrolled, count === 2)}</hierarchy>`,
+    });
+    const { transport, inputs } = makeDevice(form(before, false), { onInput: () => form(after, true) });
+    const target = mode === "ref" ? { ref: "e1" } : { textMatch: "Contato" };
+    await expect(runUiActions(transport, "PIX-001", {
+      actions: [{ type: "typeInto", ...target, text: "secret" }], sleep: noSleep,
+    })).rejects.toMatchObject({ code: "UI_ACTION_FAILED" });
+    expect(inputs).toEqual(["'input' 'tap' '520' '160'"]);
+  });
+
   it.each(['text="Outro"', 'text="Busca" content-desc="Outro"'])(
     "rejects a replacement trigger at the same coordinates (%s)", async replacement => {
       const form = (after: boolean) => ({
