@@ -31,12 +31,16 @@ Protocol v3 adds optional loading checks to the event-driven quiet period. Set `
 
 Responses always include `ok` (`true`/`false`), echoed `id` (when provided), and `elapsedMs`.
 
-## Reproducible Build (Windows)
+## Reproducible build
 
 Prerequisites:
 
 - JDK 17+ (`javac` on `PATH` or `JAVA_HOME`)
-- Android SDK with `platforms/android-30+` (`android.jar`) and `build-tools` (`d8`)
+- Android SDK with platform API 30 or newer (`android.jar`) and Build-Tools (`d8`). Set `ANDROID_HOME` or `ANDROID_SDK_ROOT`.
+
+Run the commands from the repository root. Both scripts select the highest installed platform and Build-Tools version numerically, compile with `--release 11` and use `d8 --min-api 30` by default.
+
+### Windows
 
 Build and install directly into `PALMO_DATA_DIR/bin/` (defaults to `%LOCALAPPDATA%\palmo\bin\`):
 
@@ -46,7 +50,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File android-helper\build-dex.ps1
 
 Optional parameters: `-JavaHome`, `-AndroidSdk`, `-ApiLevel`, `-MinApi`, `-OutDir`.
 
-The script produces:
+### Linux and macOS
+
+Install `sha256sum` or `shasum` and run
+
+```sh
+sh android-helper/build-dex.sh
+```
+
+The output directory is `$PALMO_DATA_DIR/bin` or, by default, `$HOME/.local/share/palmo/bin`.
+
+### Output
+
+Each script stages both files in the output directory and replaces each file atomically. Wait for the build to finish before starting Palmo because the two replacements are separate.
 
 - `palmo-ui-daemon.dex`
 - `palmo-ui-daemon.dex.sha256` (lowercase `<sha256>  palmo-ui-daemon.dex`)

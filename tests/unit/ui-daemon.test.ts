@@ -463,6 +463,82 @@ describe("convertDaemonTreeToUiSnapshot", () => {
 });
 
 describe("UiDaemonSession protocol and lifecycle", () => {
+  it("counts bytes per line across fragmented UTF-8, split CRLF and coalesced frames", async () => {
+    const activity = "\u00e9".repeat(65536);
+    const line = JSON.stringify({ ok: true, op: "window", id: 1, activity });
+    const bytes = Buffer.from(line);
+    const fake = createFakeDaemonProcess((req, emit, emitBytes) => {
+      if (req.id !== 1) return;
+      for (let i = 0; i < bytes.length; i += 31) emitBytes(bytes.subarray(i, i + 31));
+      emit("\r");
+      emit('\n{"ok":true,"op":"window","id":2}\n');
+    });
+    const session = new UiDaemonSession({ serial: "mock", process: fake.proc, maxLineBytes: bytes.length });
+    try {
+      expect((await session.window()).activity).toBe(activity);
+      expect((await session.window()).id).toBe(2);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it("rejects a fragmented line one byte over the limit", async () => {
+    const fake = createFakeDaemonProcess((_, emit) => {
+      emit('{"ok":true,"id":1,');
+      emit('"op":"window"}\n');
+    });
+    const session = new UiDaemonSession({ serial: "mock", process: fake.proc, maxLineBytes: 31 });
+    await expect(session.window()).rejects.toMatchObject({ code: "UI_DAEMON_PROTOCOL_ERROR" });
+  });
+
+  it.each(['{"ok":true', '"id":2}', '[]', 'null', '{"id":2,"ok":true,"op":"window"}'])(
+    "rejects damaged or unterminated responses even on merged streams (%s)", async (bad) => {
+      const fake = createFakeDaemonProcess((req, emit) => {
+        if (req.op === "ping") emit('{"ok":true,"op":"ping","id":1}\n');
+        if (req.op !== "window") return;
+        emit(bad);
+        if (bad.includes("window")) fake.closeStdout();
+        else emit('\n{"ok":true,"op":"window","id":2}\n');
+      });
+      const session = new UiDaemonSession({ serial: "mock", process: fake.proc });
+      await session.ping();
+      await expect(session.window()).rejects.toMatchObject({ code: "UI_DAEMON_PROTOCOL_ERROR" });
+      expect(fake.killSpy).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([true, false])("rejects excessive noise or noise on separate stdout (merged=%s)", async (merged) => {
+    const fake = createFakeDaemonProcess((req, emit) => {
+      if (req.op === "window") emit("W/art: warning\n".repeat(merged ? 9 : 1));
+      emit(JSON.stringify({ ok: true, op: req.op, id: req.id }) + "\n");
+    });
+    const process = merged ? fake.proc : { ...fake.proc, stderr: new ReadableStream<Uint8Array>() };
+    const session = new UiDaemonSession({ serial: "mock", process });
+    await session.ping();
+    await expect(session.window()).rejects.toMatchObject({ code: "UI_DAEMON_PROTOCOL_ERROR" });
+    expect(fake.killSpy).toHaveBeenCalledOnce();
+  });
+
+  it("cancels a blocked write without interleaving quit or sending queued requests", async () => {
+    const started = Promise.withResolvers<void>();
+    const blocked = Promise.withResolvers<void>();
+    const fake = createFakeDaemonProcess(async (req) => {
+      if (req.op === "window") {
+        started.resolve();
+        await blocked.promise;
+      }
+    });
+    const session = new UiDaemonSession({ serial: "mock", process: fake.proc });
+    const requests = Promise.allSettled([session.window(), session.tree()]);
+    await started.promise;
+    await Promise.all([session.close(), session.close()]);
+    expect((await requests).map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    blocked.resolve();
+    expect(fake.receivedLines).toHaveLength(1);
+    expect(fake.killSpy).toHaveBeenCalledOnce();
+    expect(fake.closeAdbSpy).toHaveBeenCalledOnce();
+  });
+
   it("completes ping handshake tolerating startup banner noise and handles fragmented CRLF NDJSON", async () => {
     const encoder = new TextEncoder();
     const fake = createFakeDaemonProcess((req, _emit, emitBytes) => {
@@ -523,6 +599,40 @@ describe("UiDaemonSession protocol and lifecycle", () => {
 });
 
 describe("UiDaemonManager warmUp", () => {
+  it.each([true, false])("shares the ADB session with noneProtocol and tolerates stderr (cached=%s)", async (cached) => {
+    const dataDir = createTempDir();
+    const { sha256 } = writeFakeDex(dataDir);
+    const fake = createFakeDaemonProcess((req, emit) => {
+      if (req.op === "window") emit("W/art: runtime warning\r\n");
+      emit(JSON.stringify({ ok: true, op: req.op, id: req.id }) + "\n");
+    });
+    const close = vi.fn(async () => undefined);
+    const write = vi.fn(async ({ file }: { file: ReadableStream<Uint8Array> }) => {
+      await file.pipeTo(new WritableStream());
+    });
+    const spawn = vi.fn(async () => ({
+      stdin: { getWriter: () => ({ ...fake.proc.stdin, releaseLock: vi.fn() }) },
+      output: fake.proc.stdout, exited: fake.proc.exited, kill: fake.proc.kill,
+    }));
+    const openAdbSession = vi.fn(async () => ({
+      subprocess: { noneProtocol: { spawn, spawnWaitText: async () => cached ? sha256 : "" } },
+      sync: async () => ({ write, dispose: async () => undefined }),
+      close,
+    } as unknown as AdbSessionLike));
+    const manager = new UiDaemonManager({ dataDir });
+    try {
+      const session = await manager.getSession({ ...makeMockTransport().transport, openAdbSession }, "mock");
+      expect(openAdbSession).toHaveBeenCalledOnce();
+      expect(close).not.toHaveBeenCalled();
+      expect(write).toHaveBeenCalledTimes(cached ? 0 : 1);
+      expect(spawn).toHaveBeenCalledOnce();
+      await expect(session.window()).resolves.toMatchObject({ id: 2 });
+    } finally {
+      await manager.closeAll();
+    }
+    expect(close).toHaveBeenCalledOnce();
+  });
+
   function createSession(): UiDaemonSession {
     const fake = createFakeDaemonProcess((req, emit) => {
       emit(JSON.stringify({ ok: true, op: "ping", id: req.id, sdkInt: 37, elapsedMs: 1 }) + "\n");

@@ -8,6 +8,15 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Publish-Artifact {
+    param([string]$Source, [string]$Destination)
+    if ([System.IO.File]::Exists($Destination)) {
+        [System.IO.File]::Replace($Source, $Destination, [NullString]::Value)
+    } else {
+        [System.IO.File]::Move($Source, $Destination)
+    }
+}
+
 function Resolve-Tool {
     param(
         [string]$Name,
@@ -84,7 +93,16 @@ if (-not (Test-Path -LiteralPath $buildToolsDir -PathType Container)) {
 }
 
 $d8Candidates = Get-ChildItem -LiteralPath $buildToolsDir -Directory |
-    Sort-Object -Property Name -Descending |
+    Sort-Object -Property @{
+        Expression = {
+            $version = $null
+            if ([version]::TryParse(($_.Name -split '-', 2)[0], [ref]$version)) {
+                $version
+            } else {
+                [version]"0.0"
+            }
+        }
+    }, @{ Expression = { $_.Name -notmatch '-' } }, Name -Descending |
     ForEach-Object {
         $bat = Join-Path $_.FullName "d8.bat"
         $noExt = Join-Path $_.FullName "d8"
@@ -116,6 +134,10 @@ if (-not (Test-Path -LiteralPath $sourceFile -PathType Leaf)) {
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("palmo-ui-daemon-build-" + [System.Guid]::NewGuid().ToString("N"))
 $classesDir = Join-Path $tempRoot "classes"
 $dexDir = Join-Path $tempRoot "dex"
+$OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
+$tempId = [System.Guid]::NewGuid().ToString("N")
+$tempDex = Join-Path $OutDir "palmo-ui-daemon.dex.$tempId.tmp"
+$tempSha = Join-Path $OutDir "palmo-ui-daemon.dex.sha256.$tempId.tmp"
 
 try {
     New-Item -ItemType Directory -Path $classesDir, $dexDir -Force | Out-Null
@@ -145,10 +167,12 @@ try {
 
     $targetDex = Join-Path $OutDir "palmo-ui-daemon.dex"
     $targetSha = Join-Path $OutDir "palmo-ui-daemon.dex.sha256"
-    Copy-Item -LiteralPath $builtDex -Destination $targetDex -Force
+    Copy-Item -LiteralPath $builtDex -Destination $tempDex
 
-    $hash = (Get-FileHash -LiteralPath $targetDex -Algorithm SHA256).Hash.ToLowerInvariant()
-    Set-Content -LiteralPath $targetSha -Value "$hash  palmo-ui-daemon.dex" -Encoding Ascii -NoNewline
+    $hash = (Get-FileHash -LiteralPath $tempDex -Algorithm SHA256).Hash.ToLowerInvariant()
+    Set-Content -LiteralPath $tempSha -Value "$hash  palmo-ui-daemon.dex" -Encoding Ascii -NoNewline
+    Publish-Artifact $tempDex $targetDex
+    Publish-Artifact $tempSha $targetSha
     $size = (Get-Item -LiteralPath $targetDex).Length
 
     Write-Host ""
@@ -156,6 +180,8 @@ try {
     Write-Host "SHA-256: $hash"
     Write-Host "Sidecar: $targetSha"
 } finally {
+    [System.IO.File]::Delete($tempDex)
+    [System.IO.File]::Delete($tempSha)
     if (Test-Path -LiteralPath $tempRoot) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
