@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-26
+
+### Added
+- `type` action in `ui_act` now accepts optional `submit: true` (matching `typeInto`), sending `ENTER` with guarded navigation and auto-settle.
+- Shared `isGuardedCrossPackageTransitionAllowed` helper in `src/core/guard/guard.ts` preserving pre-existing system/OEM gesture windows (such as HyperOS `GestureStub`) while staying fail-closed against any newly appeared third-party overlay, rotation drift, or ambiguous focus.
+
+### Changed
+- **`captureSettledUiSnapshotInQueue` (`src/core/ui/snapshot.ts`):** confirms guarded transitions into `expectedPackage` on `app_manage(launch, thenSnapshot: true)` so launches wait for readiness through splash screens and populate `snapshotCache` cleanly for immediate follow-up `ref` actions.
+- **Zero duplicate settle on `thenSnapshot: true` (`src/core/ui/actions/runner.ts`):** reuses already-settled, ready captures from a trailing `waitSettle` or `tapAndWaitChange` step instead of running a second settle/guard round-trip.
+- **Tighter splash/skeleton readiness (`android-helper/src/dev/palmo/UiDaemon.java`, `src/core/ui/snapshot.ts`):** `UiDaemon.handleWaitSettle` and `assessUiReadiness` treat multi-wrapper empty splash screens (`interactiveNodes == 0 && textNodes == 0`) and textless ≤2-node skeletons (e.g., a lone back button) as not ready yet.
+- **`UiDaemon` multi-window IPC & resilience (`UiDaemon.java`):** caches verified `SystemUI` bar window IDs per daemon instance (pruned per read, re-checking type/focus/geometry before skipping `getRoot()`) and guards `display.getRotation()` / `display.getRealSize()` defensively.
+- Clarified `ui_act` action types in `src/mcp/server.ts` (keeping 10 tools and `tools/list < 15 KB`) and dynamic-feed `tapText` guidance in `skills/palmo/SKILL.md`.
+
+### Fixed
+- `tapAndWaitChange` with `ref` now allows guarded cross-package navigation when `expectedStateHash` is omitted (invalidating subsequent batch refs via `refsInvalidated = true`), eliminating false `STALE_UI_STATE` errors on HyperOS Settings.
+- Live Android 17 / POCO X7 Pro blind 3-app cold-start benchmark (`Helium high`): improved from `102.10 s` / `20` calls (`v0.4.0`) → `98.85 s` / `14` calls (`v0.5.0`) → `86.61 s` / `17` calls (`v0.6.0`) → **`68.81 s` / `12` calls / `0` errors / `0` screenshots (`v0.6.1`, `-32.6%` vs `v0.4.0`)**.
+
 ## [0.6.0] - 2026-12-26
 
 ### Added
@@ -149,7 +166,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Android 16/17 compatibility for activity/window focus metadata parsing, Toybox `du` per-directory sizing, OEM `settings list` keys, `appops` `Default` mode, and benign `am start` warnings.
 - Automatic fallback to standard ADB when `scrcpy` startup fails under `--driver auto`.
 
-[Unreleased]: https://github.com/thursc/palmo/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/thursc/palmo/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/thursc/palmo/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/thursc/palmo/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/thursc/palmo/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/thursc/palmo/compare/v0.4.0...v0.5.0

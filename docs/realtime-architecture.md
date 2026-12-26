@@ -118,4 +118,11 @@ Check readiness with `palmo doctor [--json]`. Preview stdio settings via `palmo 
 
 CLI and MCP share the same action limits and snapshot validation. Use `palmo snap --delta --since-state-hash <hash>` or `ui_snapshot` with `delta: true` and `sinceStateHash`. A hash alone is invalid. Deltas require compact output. For actions, request `--then-snapshot` or `thenSnapshot: true` before setting format or delta. Without an explicit base, action deltas use the expected hash or the last cached tree.
 
-UiDaemon uses prefetch on API 33+, clips bounds, selects relevant windows and exposes `errorText`, `paneTitle` and `heading` when available. A stale `ref` can recover only with a unique compatible match. On `details.reason` of `target_disappeared`, `target_shifted` or `target_occupied`, capture a fresh tree and reassess the target before acting.
+UiDaemon uses prefetch on API 33+, clips bounds, selects relevant windows (caching verified SystemUI bar IDs to skip redundant `getRoot()` IPCs), and exposes `errorText`, `paneTitle` and `heading` when available. `wait_settle` and `assessUiReadiness` treat multi-wrapper empty splash screens and textless skeletons as not ready yet, `app_manage(launch)` confirms guarded `expectedPackage` transitions into `snapshotCache`, and trailing `waitSettle`/`tapAndWaitChange` captures are reused directly for `thenSnapshot: true`. A stale `ref` can recover only with a unique compatible match. On `details.reason` of `target_disappeared`, `target_shifted` or `target_occupied`, capture a fresh tree and reassess the target before acting.
+
+### Live Blind 3-App Cold-Start Progression (POCO X7 Pro, Android 17, `Helium high`)
+
+- `v0.4.0`: `102.10 s` · `20` tool calls
+- `v0.5.0`: `98.85 s` · `14` tool calls
+- `v0.6.0`: `86.61 s` · `17` tool calls
+- **`v0.6.1`:** **`68.81 s`** · **`12` tool calls** · **`0` errors** · **`0` screenshots** (`-32.6%` vs `v0.4.0`)
