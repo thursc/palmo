@@ -136,6 +136,7 @@ export interface AdbServerClientLike {
 }
 
 export interface TangoAdbTransportOptions {
+  readonly env?: NodeJS.ProcessEnv;
   readonly host?: string;
   readonly port?: number;
   readonly adbPath?: string;
@@ -986,6 +987,8 @@ class PersistentShell {
     } catch {
       this.close();
       if (!budget.truncated) {
+        // Let the caller report the timeout with the device and deadline.
+        signal.throwIfAborted();
         throw new PalmoError({
           code: "ADB_COMMAND_FAILED",
           message: "Persistent shell lost synchronization. Command outcome unknown.",
@@ -1032,11 +1035,12 @@ export class TangoAdbTransport implements AdbTransport {
   #bootstrapPromise: Promise<void> | null = null;
 
   constructor(options: TangoAdbTransportOptions = {}) {
+    const env = options.env ?? process.env;
     this.#persistentShell = options.persistentShell !== false &&
-      !/^(off|0|false)$/i.test(process.env.PALMO_PERSISTENT_SHELL?.trim() ?? "");
+      !/^(off|0|false)$/i.test(env.PALMO_PERSISTENT_SHELL?.trim() ?? "");
     this.#host = options.host ?? DEFAULT_ADB_HOST;
     this.#port = options.port ?? DEFAULT_ADB_PORT;
-    const envAdbPath = process.env.PALMO_ADB_PATH?.trim();
+    const envAdbPath = env.PALMO_ADB_PATH?.trim();
     this.#adbPath =
       options.adbPath ?? (envAdbPath !== undefined && envAdbPath.length > 0 ? envAdbPath : "adb");
     this.#bootstrapTimeoutMs = options.bootstrapTimeoutMs ?? DEFAULT_BOOTSTRAP_TIMEOUT_MS;

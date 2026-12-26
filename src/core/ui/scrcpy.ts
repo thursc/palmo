@@ -54,12 +54,6 @@ import {
   resolveScrcpyServerCachePath,
 } from "../paths.js";
 import { PalmoError } from "../types.js";
-import {
-  PERSISTENT_DECODER_MAX_ATTEMPT_MS,
-  PersistentH264Decoder,
-  resolvePersistentDecoderEnabled,
-  type SpawnLike,
-} from "./video-decoder.js";
 
 export { SCRCPY_SERVER_FILENAME, SCRCPY_SERVER_VERSION };
 
@@ -104,6 +98,8 @@ const PNG_MAGIC = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a
 const SCRCPY_VERSION_IN_NAME_RE = /(?:^|[-_v])(3\.\d+(?:\.\d+)?)(?:\.jar)?$/i;
 const WM_OVERRIDE_SIZE_RE = /Override size:\s*(\d+)x(\d+)/i;
 const WM_PHYSICAL_SIZE_RE = /Physical size:\s*(\d+)x(\d+)/i;
+const DISPLAY_ROTATION_RE =
+  /\b(?:mCurrentRotation|curRotation|displayRotation|mRotation)\s*=\s*(?:ROTATION_)?(0|1|2|3|90|180|270)\b/;
 const NUMERIC_KEYCODE_RE = /^\d+$/;
 
 const ANDROID_KEYCODE_MAP: Readonly<Record<string, number>> = {
@@ -276,16 +272,23 @@ export interface CaptureFramePngOptions {
   readonly beforeDecode?: () => Promise<void>;
 }
 
+export interface ControlDisplayHint {
+  readonly width?: number;
+  readonly height?: number;
+  readonly rotation?: number;
+}
+
 export interface FastUiSession {
   readonly serial: string;
   readonly isOpen: boolean;
-  tap(x: number, y: number): Promise<void>;
+  tap(x: number, y: number, displayHint?: ControlDisplayHint): Promise<void>;
   swipe(
     x1: number,
     y1: number,
     x2: number,
     y2: number,
     durationMs?: number,
+    displayHint?: ControlDisplayHint,
   ): Promise<void>;
   type(text: string): Promise<void>;
   key(key: string): Promise<void>;
@@ -349,8 +352,6 @@ export interface TangoScrcpySessionInit {
   readonly closeAdb?: () => Promise<void>;
   readonly ffmpegPath?: string;
   readonly execFileImpl?: ExecFileLike;
-  readonly spawnImpl?: SpawnLike;
-  readonly persistentDecoder?: boolean;
   readonly sleep?: (ms: number) => Promise<void>;
   readonly defaultFrameTimeoutMs?: number;
   readonly defaultControlTimeoutMs?: number;
@@ -369,8 +370,6 @@ export interface TangoScrcpyConnectOptions {
   readonly timeoutMs?: number;
   readonly controlTimeoutMs?: number;
   readonly execFileImpl?: ExecFileLike;
-  readonly spawnImpl?: SpawnLike;
-  readonly persistentDecoder?: boolean;
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
@@ -383,8 +382,6 @@ export interface ScrcpySessionFactoryOptions {
   readonly retainIdleFrames: boolean;
   readonly timeoutMs?: number;
   readonly execFileImpl?: ExecFileLike;
-  readonly spawnImpl?: SpawnLike;
-  readonly persistentDecoder?: boolean;
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
@@ -421,8 +418,6 @@ export interface ScrcpySessionManagerOptions {
   readonly defaultTimeoutMs?: number;
   readonly sessionFactory?: FastUiSessionFactory;
   readonly execFileImpl?: ExecFileLike;
-  readonly spawnImpl?: SpawnLike;
-  readonly persistentDecoder?: boolean;
   readonly checkFfmpeg?: (ffmpegPath: string, timeoutMs: number) => Promise<boolean>;
   readonly sleep?: (ms: number) => Promise<void>;
 }
@@ -1768,6 +1763,27 @@ async function pushScrcpyServerFile(
   }
 }
 
+function normalizeDisplayRotation(rotation: number): number | null {
+  if (!Number.isInteger(rotation)) {
+    return null;
+  }
+  switch (rotation) {
+    case 0:
+      return 0;
+    case 1:
+    case 90:
+      return 90;
+    case 2:
+    case 180:
+      return 180;
+    case 3:
+    case 270:
+      return 270;
+    default:
+      return null;
+  }
+}
+
 interface FrameWaiter {
   readonly minKeyframeSeq: number;
   readonly resolve: () => void;
@@ -1783,8 +1799,6 @@ export class TangoScrcpySession implements FastUiSession {
   readonly #closeAdb?: () => Promise<void>;
   readonly #ffmpegPath: string;
   readonly #execFileImpl: ExecFileLike;
-  readonly #spawnImpl?: SpawnLike;
-  readonly #persistentDecoderEnabled: boolean;
   readonly #sleep: (ms: number) => Promise<void>;
   readonly #defaultFrameTimeoutMs: number;
   readonly #defaultControlTimeoutMs: number;
@@ -1796,6 +1810,7 @@ export class TangoScrcpySession implements FastUiSession {
   readonly #controlDisplayCacheTtlMs: number;
   readonly #now: () => number;
   #controlDisplayCachedAtMs: number | null = null;
+  #controlDisplayRotation: number | null = null;
   #controlDisplayRefreshPromise: Promise<void> | null = null;
   #screenWidth: number;
   #screenHeight: number;
@@ -1804,16 +1819,11 @@ export class TangoScrcpySession implements FastUiSession {
   #videoReader: ScrcpyReaderLike<ScrcpyMediaStreamPacket> | undefined;
   #videoCodec: ScrcpyVideoCodecId = ScrcpyVideoCodecId.H264;
   #latestConfig: Uint8Array | null = null;
-  #configVersion = 0;
   #latestGopPackets: Uint8Array[] = [];
   #latestGopBytes = 0;
   #videoFrameVersion = 0;
   #lastDecodedVersion: number | null = null;
   #lastDecodedPng: Uint8Array | null = null;
-  #persistentDecoder: PersistentH264Decoder | null = null;
-  #persistentDecoderConfigVersion: number | null = null;
-  #persistentDecoderSentGopCount = 0;
-  #persistentDecoderFailed = false;
   #keyframeSeq = 0;
   #capturingFrame = false;
   #awaitingKeyframe = false;
@@ -1952,8 +1962,6 @@ export class TangoScrcpySession implements FastUiSession {
         closeAdb: () => Promise<void>;
         ffmpegPath?: string;
         execFileImpl?: ExecFileLike;
-        spawnImpl?: SpawnLike;
-        persistentDecoder?: boolean;
         sleep?: (ms: number) => Promise<void>;
         defaultControlTimeoutMs?: number;
         retainIdleFrames?: boolean;
@@ -1977,12 +1985,6 @@ export class TangoScrcpySession implements FastUiSession {
       }
       if (options.execFileImpl !== undefined) {
         init.execFileImpl = options.execFileImpl;
-      }
-      if (options.spawnImpl !== undefined) {
-        init.spawnImpl = options.spawnImpl;
-      }
-      if (options.persistentDecoder !== undefined) {
-        init.persistentDecoder = options.persistentDecoder;
       }
       if (options.sleep !== undefined) {
         init.sleep = options.sleep;
@@ -2025,10 +2027,6 @@ export class TangoScrcpySession implements FastUiSession {
     }
     this.#ffmpegPath = init.ffmpegPath ?? "ffmpeg";
     this.#execFileImpl = init.execFileImpl ?? defaultExecFile;
-    if (init.spawnImpl !== undefined) {
-      this.#spawnImpl = init.spawnImpl;
-    }
-    this.#persistentDecoderEnabled = init.persistentDecoder === true;
     this.#sleep = init.sleep ?? defaultSleep;
     this.#defaultFrameTimeoutMs =
       init.defaultFrameTimeoutMs ?? DEFAULT_FFMPEG_TIMEOUT_MS;
@@ -2085,12 +2083,17 @@ export class TangoScrcpySession implements FastUiSession {
 
   invalidateDisplayCache(): void {
     this.#controlDisplayCachedAtMs = null;
+    this.#controlDisplayRotation = null;
   }
 
-  async tap(x: number, y: number): Promise<void> {
+  async tap(x: number, y: number, displayHint?: ControlDisplayHint): Promise<void> {
     this.#assertOpen();
     if (this.#controlTransport) {
-      await this.#ensureControlDisplayFresh(this.#controlTransport, [{ x, y }]);
+      await this.#ensureControlDisplayFresh(
+        this.#controlTransport,
+        [{ x, y }],
+        displayHint,
+      );
     }
     const { px, py, width, height } = this.#clampPoint(x, y);
 
@@ -2126,13 +2129,18 @@ export class TangoScrcpySession implements FastUiSession {
     x2: number,
     y2: number,
     durationMs = DEFAULT_SWIPE_DURATION_MS,
+    displayHint?: ControlDisplayHint,
   ): Promise<void> {
     this.#assertOpen();
     if (this.#controlTransport) {
-      await this.#ensureControlDisplayFresh(this.#controlTransport, [
-        { x: x1, y: y1 },
-        { x: x2, y: y2 },
-      ]);
+      await this.#ensureControlDisplayFresh(
+        this.#controlTransport,
+        [
+          { x: x1, y: y1 },
+          { x: x2, y: y2 },
+        ],
+        displayHint,
+      );
     }
     const effectiveDuration = Math.max(1, Math.round(durationMs));
     const steps = Math.max(
@@ -2291,10 +2299,10 @@ export class TangoScrcpySession implements FastUiSession {
     }
   }
 
-  async #ensureControlDisplayFresh(
-    transport: AdbTransport,
+  #hasControlDisplayMismatch(
     points?: readonly { readonly x: number; readonly y: number }[],
-  ): Promise<void> {
+    displayHint?: ControlDisplayHint,
+  ): boolean {
     const hasOutOfBounds =
       points !== undefined &&
       points.some(
@@ -2304,9 +2312,50 @@ export class TangoScrcpySession implements FastUiSession {
           pt.x > this.#screenWidth ||
           pt.y > this.#screenHeight,
       );
+    if (hasOutOfBounds) {
+      return true;
+    }
+    if (displayHint === undefined) {
+      return false;
+    }
+    if (
+      displayHint.width !== undefined &&
+      (!Number.isFinite(displayHint.width) ||
+        displayHint.width <= 0 ||
+        Math.round(displayHint.width) !== this.#screenWidth)
+    ) {
+      return true;
+    }
+    if (
+      displayHint.height !== undefined &&
+      (!Number.isFinite(displayHint.height) ||
+        displayHint.height <= 0 ||
+        Math.round(displayHint.height) !== this.#screenHeight)
+    ) {
+      return true;
+    }
+    if (displayHint.rotation !== undefined) {
+      const normalizedHint = normalizeDisplayRotation(displayHint.rotation);
+      if (
+        normalizedHint === null ||
+        this.#controlDisplayRotation === null ||
+        normalizedHint !== this.#controlDisplayRotation
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async #ensureControlDisplayFresh(
+    transport: AdbTransport,
+    points?: readonly { readonly x: number; readonly y: number }[],
+    displayHint?: ControlDisplayHint,
+  ): Promise<void> {
+    const initialMismatch = this.#hasControlDisplayMismatch(points, displayHint);
 
     if (
-      !hasOutOfBounds &&
+      !initialMismatch &&
       this.#controlDisplayCacheTtlMs > 0 &&
       this.#controlDisplayCachedAtMs !== null
     ) {
@@ -2316,14 +2365,27 @@ export class TangoScrcpySession implements FastUiSession {
       }
     }
 
-    if (hasOutOfBounds) {
+    if (initialMismatch) {
       this.#controlDisplayCachedAtMs = null;
+      this.#controlDisplayRotation = null;
     }
 
-    if (this.#controlDisplayRefreshPromise !== null) {
-      await this.#controlDisplayRefreshPromise;
+    const inFlight = this.#controlDisplayRefreshPromise;
+    if (inFlight !== null) {
+      await inFlight;
       this.#assertOpen();
-      return;
+      if (!this.#hasControlDisplayMismatch(points, displayHint)) {
+        return;
+      }
+      // Wait at most once for an in-flight refresh, then run at most one follow-up refresh.
+      this.#controlDisplayCachedAtMs = null;
+      this.#controlDisplayRotation = null;
+      const nextInFlight = this.#controlDisplayRefreshPromise;
+      if (nextInFlight !== null && nextInFlight !== inFlight) {
+        await nextInFlight;
+        this.#assertOpen();
+        return;
+      }
     }
 
     const refresh = this.#refreshControlDisplay(transport);
@@ -2345,11 +2407,13 @@ export class TangoScrcpySession implements FastUiSession {
       });
     } catch (error) {
       this.#controlDisplayCachedAtMs = null;
+      this.#controlDisplayRotation = null;
       throw error;
     }
     this.#assertOpen();
     if (res.truncated || (res.exitCode !== null && res.exitCode !== 0)) {
       this.#controlDisplayCachedAtMs = null;
+      this.#controlDisplayRotation = null;
       throw new PalmoError({
         code: "SCRCPY_SESSION_ERROR",
         message: "Failed to read current display dimensions via dumpsys window displays.",
@@ -2359,15 +2423,20 @@ export class TangoScrcpySession implements FastUiSession {
     const sections = res.stdout.split(/^[ \t]*Display:/m);
     const primary = sections.length === 1 ? res.stdout :
       sections.slice(1).find(section => /^\s*mDisplayId=0\b/.test(section)) ?? "";
+    const rotationMatch = DISPLAY_ROTATION_RE.exec(primary);
+    const parsedRotation = rotationMatch
+      ? normalizeDisplayRotation(Number(rotationMatch[1]))
+      : null;
     const current = /\bcur=(\d+)x(\d+)\b/.exec(primary);
     if (current && Number(current[1]) > 0 && Number(current[2]) > 0) {
       this.#updateScreenSize(Number(current[1]), Number(current[2]));
+      this.#controlDisplayRotation = parsedRotation;
       this.#controlDisplayCachedAtMs = this.#now();
       return;
     }
-    const rotation = /\b(?:mCurrentRotation|curRotation|displayRotation|mRotation)\s*=\s*(?:ROTATION_)?(0|1|2|3|90|180|270)\b/.exec(primary);
-    if (!rotation) {
+    if (parsedRotation === null) {
       this.#controlDisplayCachedAtMs = null;
+      this.#controlDisplayRotation = null;
       throw new PalmoError({
         code: "SCRCPY_SESSION_ERROR",
         message: "Unable to determine size or rotation of display 0.",
@@ -2375,9 +2444,10 @@ export class TangoScrcpySession implements FastUiSession {
       });
     }
     // Always rotate the original wm size, never the previous gesture's dimensions.
-    const swap = [1, 3, 90, 270].includes(Number(rotation[1]));
+    const swap = parsedRotation === 90 || parsedRotation === 270;
     const { width, height } = this.#naturalSize;
     this.#updateScreenSize(swap ? height : width, swap ? width : height);
+    this.#controlDisplayRotation = parsedRotation;
     this.#controlDisplayCachedAtMs = this.#now();
   }
 
@@ -2424,6 +2494,7 @@ export class TangoScrcpySession implements FastUiSession {
       });
     } catch (error) {
       this.#controlDisplayCachedAtMs = null;
+      this.#controlDisplayRotation = null;
       this.#markDisconnected();
       void this.close().catch(() => undefined);
       if (redactErrorDetail) {
@@ -2451,9 +2522,9 @@ export class TangoScrcpySession implements FastUiSession {
 
   #markDisconnected(): void {
     this.#controlDisplayCachedAtMs = null;
+    this.#controlDisplayRotation = null;
     this.#lastDecodedVersion = null;
     this.#lastDecodedPng = null;
-    this.#closePersistentDecoder();
     if (!this.#open) {
       return;
     }
@@ -2516,8 +2587,6 @@ export class TangoScrcpySession implements FastUiSession {
 
           if (value.type === "configuration") {
             this.#latestConfig = value.data.slice();
-            this.#configVersion += 1;
-            this.#persistentDecoderSentGopCount = 0;
             this.#videoFrameVersion += 1;
             this.#notifyFrameWaiters();
             continue;
@@ -2538,7 +2607,6 @@ export class TangoScrcpySession implements FastUiSession {
           if (isKeyframe || this.#latestGopPackets.length === 0) {
             this.#latestGopPackets = [value.data.slice()];
             this.#latestGopBytes = value.data.byteLength;
-            this.#persistentDecoderSentGopCount = 0;
             this.#videoFrameVersion += 1;
             this.#keyframeSeq += 1;
             this.#awaitingKeyframe = false;
@@ -2643,22 +2711,11 @@ export class TangoScrcpySession implements FastUiSession {
     });
   }
 
-  #closePersistentDecoder(): void {
-    const decoder = this.#persistentDecoder;
-    this.#persistentDecoder = null;
-    this.#persistentDecoderConfigVersion = null;
-    this.#persistentDecoderSentGopCount = 0;
-    if (decoder !== null) {
-      void decoder.close().catch(() => undefined);
-    }
-  }
-
   #clearFrameBuffer(): void {
     this.#latestGopPackets = [];
     this.#latestGopBytes = 0;
     this.#lastDecodedVersion = null;
     this.#lastDecodedPng = null;
-    this.#closePersistentDecoder();
   }
 
   async #resetVideoWithTimeout(timeoutMs: number): Promise<void> {
@@ -2755,116 +2812,13 @@ export class TangoScrcpySession implements FastUiSession {
       await options.beforeDecode();
     }
 
-    let png: Uint8Array | undefined;
-    // Persistent H.264 decoder is strictly opt-in and restricted to open mode (never strict).
-    const canUsePersistent =
-      !requireFresh &&
-      this.#retainIdleFrames &&
-      options?.beforeDecode === undefined &&
-      this.#persistentDecoderEnabled &&
-      !this.#persistentDecoderFailed &&
-      this.#videoCodec === ScrcpyVideoCodecId.H264 &&
-      (this.#spawnImpl !== undefined || this.#execFileImpl === defaultExecFile);
-
-    if (canUsePersistent) {
-      try {
-        const configChanged =
-          this.#persistentDecoder !== null &&
-          this.#persistentDecoderConfigVersion !== null &&
-          this.#persistentDecoderConfigVersion !== this.#configVersion;
-        if (
-          this.#persistentDecoder === null ||
-          !this.#persistentDecoder.isAlive ||
-          configChanged
-        ) {
-          this.#closePersistentDecoder();
-          const decoderOpts: {
-            ffmpegPath: string;
-            codec: ScrcpyVideoCodecId;
-            frameTimeoutMs: number;
-            spawnImpl?: SpawnLike;
-          } = {
-            ffmpegPath: this.#ffmpegPath,
-            codec: this.#videoCodec,
-            frameTimeoutMs: this.#defaultFrameTimeoutMs,
-          };
-          if (this.#spawnImpl !== undefined) {
-            decoderOpts.spawnImpl = this.#spawnImpl;
-          }
-          this.#persistentDecoder = new PersistentH264Decoder(decoderOpts);
-        }
-
-        const needsConfigAndFullGop =
-          !this.#persistentDecoder.hasSentConfig ||
-          this.#persistentDecoderConfigVersion !== this.#configVersion ||
-          this.#persistentDecoderSentGopCount === 0 ||
-          this.#persistentDecoderSentGopCount > this.#latestGopPackets.length;
-
-        const packetsToSend = needsConfigAndFullGop
-          ? this.#latestGopPackets
-          : this.#latestGopPackets.slice(this.#persistentDecoderSentGopCount);
-        const sentCount = this.#latestGopPackets.length;
-        const sentConfigVersion = this.#configVersion;
-        const sentKeyframeSeq = this.#keyframeSeq;
-        const remainingBeforeDecode = Math.max(1, deadline - Date.now());
-        // Cap persistent attempt budget so the one-shot fallback always keeps
-        // meaningful time (never 1 ms left) if the open pipe stalls.
-        const persistentBudgetMs = Math.max(
-          1,
-          Math.min(
-            PERSISTENT_DECODER_MAX_ATTEMPT_MS,
-            Math.floor(remainingBeforeDecode * 0.4),
-          ),
-        );
-        const decodeOpts: {
-          timeoutMs: number;
-          config?: Uint8Array | null;
-          expectedFrames: number;
-        } = {
-          timeoutMs: persistentBudgetMs,
-          expectedFrames: Math.max(
-            1,
-            packetsToSend.filter((packet) => packet.byteLength > 0).length,
-          ),
-        };
-        if (needsConfigAndFullGop) {
-          decodeOpts.config = this.#latestConfig;
-        }
-        png = await this.#persistentDecoder.decode(packetsToSend, decodeOpts);
-        const configUnchanged = this.#configVersion === sentConfigVersion;
-        const keyframeUnchanged = this.#keyframeSeq === sentKeyframeSeq;
-        if (
-          this.#persistentDecoder !== null &&
-          configUnchanged &&
-          keyframeUnchanged &&
-          this.#latestGopPackets.length >= sentCount
-        ) {
-          this.#persistentDecoderConfigVersion = sentConfigVersion;
-          this.#persistentDecoderSentGopCount = sentCount;
-        } else if (!configUnchanged) {
-          // Resolution/SPS/PPS changed mid-decode; force a fresh decoder on next frame.
-          this.#closePersistentDecoder();
-        }
-      } catch (error) {
-        this.#closePersistentDecoder();
-        if (error instanceof PalmoError && error.code === "FFMPEG_UNAVAILABLE") {
-          throw error;
-        }
-        // Disable persistent decoder for this session and fall back cleanly to one-shot ffmpeg.
-        this.#persistentDecoderFailed = true;
-        png = undefined;
-      }
-    }
-
-    if (png === undefined) {
-      const decodeBudget = Math.max(1, deadline - Date.now());
-      png = await decodeVideoBufferToPngWithFfmpeg(bitstream, {
-        ffmpegPath: this.#ffmpegPath,
-        codec: this.#videoCodec,
-        timeoutMs: decodeBudget,
-        execFileImpl: this.#execFileImpl,
-      });
-    }
+    const decodeBudget = Math.max(1, deadline - Date.now());
+    const png = await decodeVideoBufferToPngWithFfmpeg(bitstream, {
+      ffmpegPath: this.#ffmpegPath,
+      codec: this.#videoCodec,
+      timeoutMs: decodeBudget,
+      execFileImpl: this.#execFileImpl,
+    });
     if (
       !requireFresh &&
       this.#retainIdleFrames &&
@@ -2886,8 +2840,6 @@ export class ScrcpySessionManager {
   readonly #defaultTimeoutMs: number;
   readonly #sessionFactory?: FastUiSessionFactory;
   readonly #execFileImpl?: ExecFileLike;
-  readonly #spawnImpl?: SpawnLike;
-  readonly #persistentDecoder?: boolean;
   readonly #checkFfmpegImpl?: (ffmpegPath: string, timeoutMs: number) => Promise<boolean>;
   readonly #sleep?: (ms: number) => Promise<void>;
 
@@ -2915,15 +2867,6 @@ export class ScrcpySessionManager {
     }
     if (options.execFileImpl !== undefined) {
       this.#execFileImpl = options.execFileImpl;
-    }
-    if (options.spawnImpl !== undefined) {
-      this.#spawnImpl = options.spawnImpl;
-    }
-    if (options.persistentDecoder !== undefined) {
-      this.#persistentDecoder = resolvePersistentDecoderEnabled(
-        undefined,
-        options.persistentDecoder,
-      );
     }
     if (options.checkFfmpeg !== undefined) {
       this.#checkFfmpegImpl = options.checkFfmpeg;
@@ -3223,11 +3166,6 @@ export class ScrcpySessionManager {
       }
     }
 
-    const persistentDecoder =
-      this.#persistentDecoder !== undefined
-        ? this.#persistentDecoder
-        : resolvePersistentDecoderEnabled(this.#env);
-
     if (this.#sessionFactory !== undefined) {
       const factoryOpts: {
         transport: AdbTransport;
@@ -3238,8 +3176,6 @@ export class ScrcpySessionManager {
         retainIdleFrames: boolean;
         timeoutMs: number;
         execFileImpl?: ExecFileLike;
-        spawnImpl?: SpawnLike;
-        persistentDecoder: boolean;
         sleep?: (ms: number) => Promise<void>;
       } = {
         transport,
@@ -3249,13 +3185,9 @@ export class ScrcpySessionManager {
         video: options.requireVideo,
         retainIdleFrames: options.retainIdleFrames,
         timeoutMs,
-        persistentDecoder,
       };
       if (this.#execFileImpl !== undefined) {
         factoryOpts.execFileImpl = this.#execFileImpl;
-      }
-      if (this.#spawnImpl !== undefined) {
-        factoryOpts.spawnImpl = this.#spawnImpl;
       }
       if (this.#sleep !== undefined) {
         factoryOpts.sleep = this.#sleep;
@@ -3272,8 +3204,6 @@ export class ScrcpySessionManager {
       ffmpegPath: string;
       timeoutMs: number;
       execFileImpl?: ExecFileLike;
-      spawnImpl?: SpawnLike;
-      persistentDecoder: boolean;
       sleep?: (ms: number) => Promise<void>;
     } = {
       transport,
@@ -3283,13 +3213,9 @@ export class ScrcpySessionManager {
       retainIdleFrames: options.retainIdleFrames,
       ffmpegPath,
       timeoutMs,
-      persistentDecoder,
     };
     if (this.#execFileImpl !== undefined) {
       connectOpts.execFileImpl = this.#execFileImpl;
-    }
-    if (this.#spawnImpl !== undefined) {
-      connectOpts.spawnImpl = this.#spawnImpl;
     }
     if (this.#sleep !== undefined) {
       connectOpts.sleep = this.#sleep;
