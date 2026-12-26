@@ -9,7 +9,10 @@ fail() {
 script_dir=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
 [ -d "$sdk/platforms" ] && [ -n "$sdk" ] || fail "Set ANDROID_HOME or ANDROID_SDK_ROOT to an Android SDK with platforms."
-out=${PALMO_DATA_DIR:-"$HOME/.local/share/palmo"}/bin
+data_dir=${PALMO_DATA_DIR:-}
+data_dir=${data_dir#"${data_dir%%[![:space:]]*}"}
+data_dir=${data_dir%"${data_dir##*[![:space:]]}"}
+out=${data_dir:-"$HOME/.local/share/palmo"}/bin
 min_api=30
 
 javac=javac
@@ -39,7 +42,7 @@ tools=$(
         [ -f "$tool" ] && [ -x "$tool" ] || continue
         dir=${tool%/d8}
         name=${dir##*/}
-        case "$name" in *-*) stable=0 ;; *) stable=1 ;; esac
+        case "$name" in (*-*) stable=0 ;; (*) stable=1 ;; esac
         printf '%s %s %s\n' "${name%%-*}" "$stable" "$name"
     done | awk '{split($1,v,"."); print v[1]+0, v[2]+0, v[3]+0, $2, $3}' |
         LC_ALL=C sort -k1,1n -k2,2n -k3,3n -k4,4n | tail -n 1

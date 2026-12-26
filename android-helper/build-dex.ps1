@@ -180,8 +180,12 @@ try {
     Write-Host "SHA-256: $hash"
     Write-Host "Sidecar: $targetSha"
 } finally {
-    [System.IO.File]::Delete($tempDex)
-    [System.IO.File]::Delete($tempSha)
+    if (Test-Path -LiteralPath $tempDex -PathType Leaf) {
+        [System.IO.File]::Delete($tempDex)
+    }
+    if (Test-Path -LiteralPath $tempSha -PathType Leaf) {
+        [System.IO.File]::Delete($tempSha)
+    }
     if (Test-Path -LiteralPath $tempRoot) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
