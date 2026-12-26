@@ -2299,11 +2299,10 @@ export class TangoScrcpySession implements FastUiSession {
     }
   }
 
-  async #ensureControlDisplayFresh(
-    transport: AdbTransport,
+  #hasControlDisplayMismatch(
     points?: readonly { readonly x: number; readonly y: number }[],
     displayHint?: ControlDisplayHint,
-  ): Promise<void> {
+  ): boolean {
     const hasOutOfBounds =
       points !== undefined &&
       points.some(
@@ -2313,40 +2312,50 @@ export class TangoScrcpySession implements FastUiSession {
           pt.x > this.#screenWidth ||
           pt.y > this.#screenHeight,
       );
-
-    let hintMismatch = false;
-    if (displayHint !== undefined) {
+    if (hasOutOfBounds) {
+      return true;
+    }
+    if (displayHint === undefined) {
+      return false;
+    }
+    if (
+      displayHint.width !== undefined &&
+      (!Number.isFinite(displayHint.width) ||
+        displayHint.width <= 0 ||
+        Math.round(displayHint.width) !== this.#screenWidth)
+    ) {
+      return true;
+    }
+    if (
+      displayHint.height !== undefined &&
+      (!Number.isFinite(displayHint.height) ||
+        displayHint.height <= 0 ||
+        Math.round(displayHint.height) !== this.#screenHeight)
+    ) {
+      return true;
+    }
+    if (displayHint.rotation !== undefined) {
+      const normalizedHint = normalizeDisplayRotation(displayHint.rotation);
       if (
-        displayHint.width !== undefined &&
-        (!Number.isFinite(displayHint.width) ||
-          displayHint.width <= 0 ||
-          Math.round(displayHint.width) !== this.#screenWidth)
+        normalizedHint === null ||
+        this.#controlDisplayRotation === null ||
+        normalizedHint !== this.#controlDisplayRotation
       ) {
-        hintMismatch = true;
-      }
-      if (
-        displayHint.height !== undefined &&
-        (!Number.isFinite(displayHint.height) ||
-          displayHint.height <= 0 ||
-          Math.round(displayHint.height) !== this.#screenHeight)
-      ) {
-        hintMismatch = true;
-      }
-      if (displayHint.rotation !== undefined) {
-        const normalizedHint = normalizeDisplayRotation(displayHint.rotation);
-        if (
-          normalizedHint === null ||
-          this.#controlDisplayRotation === null ||
-          normalizedHint !== this.#controlDisplayRotation
-        ) {
-          hintMismatch = true;
-        }
+        return true;
       }
     }
+    return false;
+  }
+
+  async #ensureControlDisplayFresh(
+    transport: AdbTransport,
+    points?: readonly { readonly x: number; readonly y: number }[],
+    displayHint?: ControlDisplayHint,
+  ): Promise<void> {
+    const initialMismatch = this.#hasControlDisplayMismatch(points, displayHint);
 
     if (
-      !hasOutOfBounds &&
-      !hintMismatch &&
+      !initialMismatch &&
       this.#controlDisplayCacheTtlMs > 0 &&
       this.#controlDisplayCachedAtMs !== null
     ) {
@@ -2356,15 +2365,27 @@ export class TangoScrcpySession implements FastUiSession {
       }
     }
 
-    if (hasOutOfBounds || hintMismatch) {
+    if (initialMismatch) {
       this.#controlDisplayCachedAtMs = null;
       this.#controlDisplayRotation = null;
     }
 
-    if (this.#controlDisplayRefreshPromise !== null) {
-      await this.#controlDisplayRefreshPromise;
+    const inFlight = this.#controlDisplayRefreshPromise;
+    if (inFlight !== null) {
+      await inFlight;
       this.#assertOpen();
-      return;
+      if (!this.#hasControlDisplayMismatch(points, displayHint)) {
+        return;
+      }
+      // Wait at most once for an in-flight refresh, then run at most one follow-up refresh.
+      this.#controlDisplayCachedAtMs = null;
+      this.#controlDisplayRotation = null;
+      const nextInFlight = this.#controlDisplayRefreshPromise;
+      if (nextInFlight !== null && nextInFlight !== inFlight) {
+        await nextInFlight;
+        this.#assertOpen();
+        return;
+      }
     }
 
     const refresh = this.#refreshControlDisplay(transport);

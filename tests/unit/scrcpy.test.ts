@@ -1577,6 +1577,145 @@ describe("ScrcpySessionManager lifecycle (reuse, reconnect, video upgrade, close
     await session.close();
   });
 
+  it("re-evaluates displayHint after an in-flight refresh and caps follow-up refreshes to one (B2)", async () => {
+    // (a) Concurrent Tap B with landscape hint re-refreshes after Tap A resolves portrait,
+    // and Tap C without hint reuses the updated landscape cache.
+    const injectTouchA = vi.fn(async () => undefined);
+    const { transport: transportA } = makeMockTransport();
+    const firstStartedA = Promise.withResolvers<void>();
+    const firstRefreshA = Promise.withResolvers<{
+      stdout: string;
+      stderr: string;
+      exitCode: number | null;
+      truncated: boolean;
+    }>();
+    let callsA = 0;
+    vi.mocked(transportA.shell).mockImplementation(async () => {
+      callsA += 1;
+      if (callsA === 1) {
+        firstStartedA.resolve();
+        return firstRefreshA.promise;
+      }
+      return {
+        stdout: "Display: mDisplayId=0\n  init=1080x2400 cur=2400x1080 mCurrentRotation=ROTATION_90",
+        stderr: "",
+        exitCode: 0,
+        truncated: false,
+      };
+    });
+
+    const sessionA = TangoScrcpySession.fromClient({
+      serial: "FAST-001",
+      transport: transportA,
+      screenSize: { width: 1080, height: 2400 },
+      controller: { injectTouch: injectTouchA } as unknown as ScrcpyControlMessageWriter,
+      exited: new Promise<void>(() => {}),
+      closeClient: async () => undefined,
+      sleep: async () => undefined,
+      now: () => 65_000,
+      controlDisplayCacheTtlMs: 5_000,
+    });
+
+    const tapA = sessionA.tap(400, 400);
+    await firstStartedA.promise;
+    const tapB = sessionA.tap(300, 400, { width: 2400, height: 1080, rotation: 1 });
+    await Promise.resolve();
+    firstRefreshA.resolve({
+      stdout: "Display: mDisplayId=0\n  init=1080x2400 cur=1080x2400 mCurrentRotation=ROTATION_0",
+      stderr: "",
+      exitCode: 0,
+      truncated: false,
+    });
+    await Promise.all([tapA, tapB]);
+
+    expect(transportA.shell).toHaveBeenCalledTimes(2);
+    expect(injectTouchA).toHaveBeenCalledWith(
+      expect.objectContaining({
+        pointerX: 400,
+        pointerY: 400,
+        videoWidth: 1080,
+        videoHeight: 2400,
+      }),
+    );
+    expect(injectTouchA).toHaveBeenCalledWith(
+      expect.objectContaining({
+        pointerX: 300,
+        pointerY: 400,
+        videoWidth: 2400,
+        videoHeight: 1080,
+      }),
+    );
+
+    // Tap C without hint reuses the refreshed 2400x1080 cache
+    await sessionA.tap(500, 500);
+    expect(transportA.shell).toHaveBeenCalledTimes(2);
+    expect(injectTouchA).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        pointerX: 500,
+        pointerY: 500,
+        videoWidth: 2400,
+        videoHeight: 1080,
+      }),
+    );
+    await sessionA.close();
+
+    // (b) Anti-loop: if the follow-up dumpsys also returns portrait, stop after 2 total refreshes.
+    const injectTouchB = vi.fn(async () => undefined);
+    const { transport: transportB } = makeMockTransport();
+    const firstStartedB = Promise.withResolvers<void>();
+    const firstRefreshB = Promise.withResolvers<{
+      stdout: string;
+      stderr: string;
+      exitCode: number | null;
+      truncated: boolean;
+    }>();
+    let callsB = 0;
+    const portraitRes = {
+      stdout: "Display: mDisplayId=0\n  init=1080x2400 cur=1080x2400 mCurrentRotation=ROTATION_0",
+      stderr: "",
+      exitCode: 0,
+      truncated: false,
+    };
+    vi.mocked(transportB.shell).mockImplementation(async () => {
+      callsB += 1;
+      if (callsB === 1) {
+        firstStartedB.resolve();
+        return firstRefreshB.promise;
+      }
+      return portraitRes;
+    });
+
+    const sessionB = TangoScrcpySession.fromClient({
+      serial: "FAST-001",
+      transport: transportB,
+      screenSize: { width: 1080, height: 2400 },
+      controller: { injectTouch: injectTouchB } as unknown as ScrcpyControlMessageWriter,
+      exited: new Promise<void>(() => {}),
+      closeClient: async () => undefined,
+      sleep: async () => undefined,
+      now: () => 66_000,
+      controlDisplayCacheTtlMs: 5_000,
+    });
+
+    const loopTapA = sessionB.tap(400, 400);
+    await firstStartedB.promise;
+    const loopTapB = sessionB.tap(300, 400, { width: 2400, height: 1080, rotation: 1 });
+    await Promise.resolve();
+    firstRefreshB.resolve(portraitRes);
+    await Promise.all([loopTapA, loopTapB]);
+
+    expect(transportB.shell).toHaveBeenCalledTimes(2);
+    expect(injectTouchB).toHaveBeenCalledWith(
+      expect.objectContaining({
+        pointerX: 300,
+        pointerY: 400,
+        videoWidth: 1080,
+        videoHeight: 2400,
+      }),
+    );
+    await sessionB.close();
+  });
+
   it("handles exitCode: null with benign stderr vs real failures in control display refresh and ffmpeg decode", async () => {
     const injectTouch = vi.fn(async () => undefined);
     const { transport } = makeMockTransport();
