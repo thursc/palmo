@@ -511,7 +511,8 @@ function normalizeDisplayRotation(rawToken: string): number | null {
   }
 }
 
-const DISPLAY_SECTION_HEADER_RE = /^\s*Display #(\d+)\b/;
+// AccessibilityWindowsPopulator lists handles as "Display #0: [...]" without opening a section.
+const DISPLAY_SECTION_HEADER_RE = /^\s*Display #(\d+)\b(?!\s*:\s*\[)/;
 
 function extractScopedDisplayRotations(
   lines: readonly string[],

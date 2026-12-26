@@ -1516,6 +1516,22 @@ describe("UiWindowContext and IME detection", () => {
     "  mFocusedApp=ActivityRecord{abc u0 com.example.notes/.MainActivity t10}",
   ].join("\n");
 
+  it("keeps global rotation stable across Android 17 accessibility handle lists", () => {
+    const context = (line: string, rotation = 0) => buildUiWindowContext(baseActivities,
+      parseWindowsDump([baseWindowsRaw, line, `  mRotation=${rotation}`].join("\n")));
+    const before = context("");
+    const handles = "  AccessibilityWindowsPopulator:\n  Display #0: [12cef90 GestureStubRight, frame=[Rect(1152, 0 - 1220, 2712)]]";
+    const after = context(handles);
+    expect(after.displayRotations).toEqual(before.displayRotations);
+    expect(areUiWindowContextsEquivalent(before, after)).toBe(true);
+    expect(areUiWindowContextsEquivalent(before, context(handles, 1))).toBe(false);
+    for (const header of ["Display #0:", "Display #0 (activities from top to bottom):", "Display #0 mDisplayInfo=..."]) {
+      const scoped = context(header);
+      expect(scoped.displayRotations).toContain("win:0#0=0");
+      expect(areUiWindowContextsEquivalent(before, scoped)).toBe(false);
+    }
+  });
+
   it("ignores legitimate InputMethod visibility toggles while preserving NavigationBar0 and component normalization", () => {
     const baseWindows = parseWindowsDump(baseWindowsRaw);
     expect(baseWindows.windows.find((w) => w.title === "NavigationBar0")?.isInputMethod).toBe(false);

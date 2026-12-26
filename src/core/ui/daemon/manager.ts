@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import type { AdbTransport } from "../../adb/transport.js";
 import { PalmoError } from "../../types.js";
 import { buildUiDaemonCommand, startDaemonSession } from "./adb-session.js";
@@ -46,7 +47,20 @@ export function resolveUiDaemonMode(
   });
 }
 
+function isEmptyStartupTree(tree: UiDaemonTreeResponse): boolean {
+  if (tree.totalNodes > 1 || tree.nodes.length > 1 || tree.interactiveNodes || tree.textNodes) {
+    return false;
+  }
+  const root = tree.nodes[0];
+  if (!root) return true;
+  const [left, top, right, bottom] = root.bounds;
+  return !root.text && !root.contentDesc && !root.resourceId &&
+    tree.interactiveNodes === 0 && tree.textNodes === 0 && (left === right || top === bottom);
+}
+
 export class UiDaemonManager {
+  readonly #sleep: (ms: number) => Promise<void>;
+  readonly #firstTreePending = new WeakSet<UiDaemonSession>();
   readonly #explicitMode?: UiDaemonMode;
   readonly #explicitDexPath?: string;
   readonly #explicitExpectedSha256?: string;
@@ -65,6 +79,7 @@ export class UiDaemonManager {
   #closed = false;
 
   constructor(options: UiDaemonManagerOptions = {}) {
+    this.#sleep = options.sleep ?? sleep;
     if (options.mode !== undefined) {
       this.#explicitMode = resolveUiDaemonMode(undefined, options.mode);
     }
@@ -240,6 +255,7 @@ export class UiDaemonManager {
         }
 
         this.#sessions.set(serial, session);
+        this.#firstTreePending.add(session);
         this.#resetIdleTimer(serial, session);
         return session;
       })();
@@ -265,6 +281,7 @@ export class UiDaemonManager {
       readonly env?: NodeJS.ProcessEnv;
     } = {},
   ): Promise<UiDaemonTreeResponse> {
+    const deadline = performance.now() + (options.timeoutMs ?? this.#defaultTimeoutMs);
     const session = await this.getSession(transport, serial, {
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       ...(options.env !== undefined ? { env: options.env } : {}),
@@ -285,7 +302,18 @@ export class UiDaemonManager {
       if (options.timeoutMs !== undefined) {
         treeOpts.timeoutMs = options.timeoutMs;
       }
-      const result = await session.tree(treeOpts);
+      const coldStart = this.#firstTreePending.delete(session);
+      let result = await session.tree(treeOpts);
+      // UiAutomation can connect before the accessibility tree has synchronized.
+      if (coldStart) {
+        for (const delay of [150, 250]) {
+          if (!isEmptyStartupTree(result) || deadline - performance.now() <= delay) break;
+          await this.#sleep(delay);
+          const remaining = Math.floor(deadline - performance.now());
+          if (remaining <= 0 || !session.isOpen) break;
+          result = await session.tree({ ...treeOpts, timeoutMs: remaining });
+        }
+      }
       if (this.#sessions.get(serial) === session && session.isOpen) {
         this.#resetIdleTimer(serial, session);
       }
@@ -330,6 +358,7 @@ export class UiDaemonManager {
     try {
       const { env: _env, ...settleOpts } = options;
       const result = await session.waitSettle(settleOpts);
+      this.#firstTreePending.delete(session);
       if (this.#sessions.get(serial) === session && session.isOpen) {
         this.#resetIdleTimer(serial, session);
       }

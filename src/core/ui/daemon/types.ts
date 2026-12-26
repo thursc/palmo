@@ -146,6 +146,7 @@ export type UiDaemonSessionFactory = (
 ) => Promise<UiDaemonSession>;
 
 export interface UiDaemonManagerOptions {
+  readonly sleep?: (ms: number) => Promise<void>;
   readonly mode?: UiDaemonMode;
   readonly dexPath?: string;
   readonly expectedSha256?: string;

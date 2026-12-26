@@ -694,6 +694,72 @@ describe("UiDaemonManager warmUp", () => {
     }
   });
 
+  const empty: UiDaemonTreeResponse = {
+    ok: true, op: "tree", package: "com.example.notes", activity: "", rotation: 0,
+    totalNodes: 0, elapsedMs: 7, interactiveNodes: 0, textNodes: 0, nodes: [],
+  };
+  const root = {
+    class: "android.view.View", text: "", contentDesc: "", resourceId: "",
+    bounds: [0, 0, 0, 0] as const, clickable: false, scrollable: false, focused: false,
+    enabled: true, password: false, checkable: false, checked: false,
+  };
+  const stub = { ...empty, totalNodes: 1, nodes: [root] };
+  const ready = { ...stub, textNodes: 1, nodes: [{ ...root, text: "Notes", bounds: [0, 0, 100, 80] as const }] };
+
+  function setupCapture() {
+    const dataDir = createTempDir();
+    writeFakeDex(dataDir);
+    const { transport } = makeMockTransport();
+    const session = createSession();
+    const tree = vi.spyOn(session, "tree").mockResolvedValue(empty);
+    vi.useFakeTimers({ toFake: ["performance"] });
+    const sleep = vi.fn(async (ms: number) => { vi.advanceTimersByTime(ms); });
+    const manager = new UiDaemonManager({ dataDir, sessionFactory: async () => session, pushDex: vi.fn(), sleep });
+    return { tree, sleep, manager, capture: (timeoutMs = 1000) =>
+      manager.captureTree(transport, "MOCK-001", { timeoutMs, maxNodes: 20 }) };
+  }
+
+  it("retries a cold Android 17 stub with the remaining tree budget", async () => {
+    const { tree, sleep, manager, capture } = setupCapture();
+    try {
+      tree.mockResolvedValueOnce(stub).mockResolvedValueOnce(ready);
+      expect(await capture()).toEqual(ready);
+      expect(sleep.mock.calls).toEqual([[150]]);
+      expect(tree).toHaveBeenNthCalledWith(2, { timeoutMs: 850, maxNodes: 20 });
+    } finally {
+      vi.useRealTimers();
+      await manager.closeAll();
+    }
+  });
+
+  it("never delays a populated first tree or a later empty tree", async () => {
+    const { tree, sleep, manager, capture } = setupCapture();
+    try {
+      tree.mockResolvedValueOnce(ready);
+      expect(await capture()).toEqual(ready);
+      expect(await capture()).toEqual(empty);
+      expect(tree).toHaveBeenCalledTimes(2);
+      expect(sleep).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      await manager.closeAll();
+    }
+  });
+
+  it.each([[1000, [150, 250]], [400, [150]], [100, []]] as const)(
+    "bounds empty cold tree retries within %i ms", async (budget, delays) => {
+      const { tree, sleep, manager, capture } = setupCapture();
+      try {
+        expect(await capture(budget)).toEqual(empty);
+        expect(sleep.mock.calls.flat()).toEqual(delays);
+        expect(tree).toHaveBeenCalledTimes(delays.length + 1);
+      } finally {
+        vi.useRealTimers();
+        await manager.closeAll();
+      }
+    },
+  );
+
   it("skips missing or disabled DEX, retries failures and closes a late session", async () => {
     const dataDir = createTempDir();
     const { transport } = makeMockTransport();
