@@ -351,9 +351,18 @@ function isInteractive(element: UiElement): boolean {
   return element.clickable || element.longClickable || element.editable;
 }
 
-/** typeInto on a label or fake search bar expects an input there; its focus check validates it. */
+/**
+ * typeInto on a label or fake search bar expects its own input there: one enclosing the label or
+ * enclosed by the bar. An input that only partially overlaps the target is a different control.
+ */
 function isExpectedInput(target: UiElement, layer: UiElement, actionType: UiAction["type"]): boolean {
-  return actionType === "typeInto" && !target.editable && layer.editable;
+  return (
+    actionType === "typeInto" &&
+    !target.editable &&
+    layer.editable &&
+    (boundsContainWithTolerance(layer.bounds, target.bounds) ||
+      boundsContainWithTolerance(target.bounds, layer.bounds))
+  );
 }
 
 /**

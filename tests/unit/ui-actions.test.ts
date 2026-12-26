@@ -4651,9 +4651,11 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
         scenario === "after overlap" ? field(505, false, "Other") : "",
         scenario === "third focused" ? field(900, true) :
           scenario === "inserted" || scenario === "old label" ? field(900) : "");
+      // By text, a partially overlapping input is refused before the tap; a ref still reaches the focus check.
+      const target = scenario === "before overlap" ? { ref: "e1" } : { textMatch: "Busca" };
       const { transport, inputs } = makeDevice(before, { onInput: () => after });
       await expect(runUiActions(transport, "PIX-001", {
-        actions: [{ type: "typeInto", textMatch: "Busca", text: "secret" }], sleep: noSleep,
+        actions: [{ type: "typeInto", ...target, text: "secret" }], sleep: noSleep,
       })).rejects.toMatchObject({ code: "UI_ACTION_FAILED" });
       expect(inputs).toEqual(["'input' 'tap' '520' '560'"]);
     },
@@ -4667,8 +4669,9 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
       (scenario === "single" ? "" : field(100, !after)) + field(500, after || scenario === "single") +
       (scenario === "overlap" || scenario === "ambiguous" ? field(505, false) : "") + "</hierarchy>") });
     const { transport, inputs } = makeDevice(form(false), { onInput: () => form(true) });
+    const target = scenario === "overlap" || scenario === "ambiguous" ? { ref: "e1" } : { textMatch: "Busca" };
     const run = runUiActions(transport, "PIX-001", {
-      actions: [{ type: "typeInto", textMatch: "Busca", text: "hello" }], sleep: noSleep,
+      actions: [{ type: "typeInto", ...target, text: "hello" }], sleep: noSleep,
     });
     if (scenario === "distinct" || scenario === "placeholder") {
       await run;
@@ -5581,6 +5584,73 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
         await runUiActions(transport, "PIX-001", { actions: [action], sleep: noSleep });
         expect(inputs[0]).toBe("'input' 'tap' '200' '450'");
       });
+    });
+
+    describe("typeInto on a label under an unrelated input", () => {
+      const other = (focused: boolean) => node("[150,420][900,700]",
+        { id: "app:id/other", cls: "EditText", extra: `focused="${focused}"` });
+      const byRef = { type: "typeInto", ref: "e2", text: "typed" } as const;
+      const byText = { type: "typeInto", textMatch: "Target", text: "typed" } as const;
+
+      it("sends no tap or text by ref", async () => {
+        // The input would take focus if tapped, which the focus check alone would accept.
+        const error = await failSecondTap([OPEN, LABEL], screen([OPEN, LABEL, other(false)]), {
+          actions: [{ type: "tap", ref: "e1" }, byRef],
+        });
+        expect(error.details).toEqual({
+          reason: "target_occupied", ref: "e2", stepIndex: 1, actionType: "typeInto",
+        });
+      });
+
+      it("sends no tap or text by textMatch", async () => {
+        const { transport, inputs } = makeDevice(screen([OPEN, LABEL, other(false)]), {
+          onInput: () => screen([OPEN, LABEL, other(true)]),
+        });
+        await expect(runUiActions(transport, "PIX-001", { actions: [byText], sleep: noSleep }))
+          .rejects.toMatchObject({
+            code: "STALE_UI_STATE",
+            details: { reason: "target_occupied", stepIndex: 0, actionType: "typeInto" },
+          });
+        expect(inputs).toEqual([]);
+      });
+
+      it.each([["ref", byRef], ["textMatch", byText]] as const)(
+        "sends no tap or text when it appears while scrcpy connects (%s)", async (_label, action) => {
+          const { transport, state, inputs } = makeDevice(screen([OPEN, LABEL]));
+          const tap = vi.fn(async () => undefined);
+          const type = vi.fn(async () => undefined);
+          const manager = new ScrcpySessionManager({
+            dataDir: createTempDataDir(),
+            env: {},
+            sessionFactory: async ({ serial }) => {
+              state.screen = screen([OPEN, LABEL, other(false)]);
+              return {
+                serial, isOpen: true, tap, type,
+                swipe: async () => undefined, key: async () => undefined, close: async () => undefined,
+              };
+            },
+          });
+          await expect(runUiActions(transport, "PIX-001", {
+            actions: [action], driver: "scrcpy", scrcpyManager: manager, sleep: noSleep,
+          })).rejects.toMatchObject({ code: "STALE_UI_STATE", details: { reason: "target_occupied" } });
+          expect(tap).not.toHaveBeenCalled();
+          expect(type).not.toHaveBeenCalled();
+          expect(inputs).toEqual([]);
+          await manager.closeAll();
+        },
+      );
+
+      it.each([["enclosing the label", "[50,380][900,520]"], ["inside the bar", "[110,410][290,490]"]] as const)(
+        "still accepts its own input %s", async (_label, bounds) => {
+          const own = (focused: boolean) =>
+            node(bounds, { id: "app:id/own", cls: "EditText", extra: `focused="${focused}"` });
+          const { transport, inputs } = makeDevice(screen([OPEN, LABEL, own(false)]), {
+            onInput: () => screen([OPEN, LABEL, own(true)]),
+          });
+          await runUiActions(transport, "PIX-001", { actions: [byText], sleep: noSleep });
+          expect(inputs).toEqual(["'input' 'tap' '200' '450'", "'input' 'text' 'typed'"]);
+        },
+      );
     });
 
     it("treats a wrapper and its same-label clickable child as one control", async () => {
