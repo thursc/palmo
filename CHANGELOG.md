@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-26
+
+### Added
+- **`palmo doctor` (`--json`):** single-command environment check verifying Node.js `>= 24`, local ADB reachability, device connection/authorization, `scrcpy-server`, and `palmo-ui-daemon.dex` SHA-256 integrity, returning an ordered `nextSteps` fix list and `ready` / `degraded` / `blocked` verdict.
+- **`palmo mcp --print-config <client>` & `--install <client>`:** safe, atomic MCP client configuration preview and installer for `antigravity`, `claude` (Claude Code), `codex`, and `cursor` with `.bak.<timestamp>` backups, symlink/JSON/TOML fail-closed checks, and zero changes to the 10-tool MCP budget (`tools/list` = `14.1 KB`).
+- **Conservative `ref` self-healing & target failure taxonomy:** recovers `ref` targets shifted beyond `24 px` (e.g., by banners or soft keyboards) only when a single unique, compatible, unobstructed element matches in the refreshed tree (preserving `strict` guard invariants), and reports structured `PalmoError.details.reason` (`target_disappeared` | `target_shifted` | `target_occupied`) without leaking raw UI text.
+- **Shared CLI ↔ MCP action contract (`src/core/ui/action-contract.ts`):** unified source of truth for UI snapshot/delta/action option limits and validation rules across CLI and MCP with parity tests.
+
+### Changed
+- **`UiDaemon` v3 speed, accuracy, and multi-window support (`android-helper/src/dev/palmo/UiDaemon.java`):**
+  - Uses API 33+ batched child prefetch (`FLAG_PREFETCH_DESCENDANTS_HYBRID` with safe fallback on SDK `< 33`).
+  - Clips node bounds against the display, window, and scrollable ancestors, dropping fully clipped off-screen nodes when `includeInvisible` is false.
+  - Traverses selective overlay windows (e.g., system/permission dialogs) in ascending layer order while filtering localized system bars geometrically.
+  - Emits optional `errorText` (masked on password nodes across all layers), `paneTitle`, and `heading` only when present so compact snapshots stay lean.
+- Hardened cold-start `UiDaemon` retries in `src/core/ui/daemon/manager.ts` to require minimum remaining timeout headroom (`> delay + 100 ms`) and propagate mid-sleep session drops cleanly to fallback.
+- Updated `README.md`, `README.pt-BR.md`, `docs/architecture.md`, `docs/realtime-architecture.md`, `android-helper/README.md`, `llms.txt`, and `skills/palmo/SKILL.md` for `v0.6.0`.
+
 ## [0.5.1] - 2026-12-25
 
 ### Added
@@ -132,7 +149,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Android 16/17 compatibility for activity/window focus metadata parsing, Toybox `du` per-directory sizing, OEM `settings list` keys, `appops` `Default` mode, and benign `am start` warnings.
 - Automatic fallback to standard ADB when `scrcpy` startup fails under `--driver auto`.
 
-[Unreleased]: https://github.com/thursc/palmo/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/thursc/palmo/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/thursc/palmo/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/thursc/palmo/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/thursc/palmo/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/thursc/palmo/compare/v0.3.0...v0.4.0

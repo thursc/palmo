@@ -14,7 +14,10 @@ CLASSPATH=/data/local/tmp/palmo-ui-daemon.dex app_process / dev.palmo.UiDaemon
 - Registers an `AccessibilityEvent` listener (since protocol v2) to support event-driven `wait_settle` without blind polling
 - Probes `clearCache()` at runtime (`UiAutomation.clearCache()`, falling back to `AccessibilityInteractionClient.clearCache()` or `none`) so API differences never crash with `NoSuchMethodException`
 - Exits cleanly on `{"op":"quit"}` or `stdin` EOF (no zombie process)
-- Redacts both `text` and `contentDesc` to `""` on any node with `isPassword() == true`
+- Uses API 33+ batched descendant prefetch (`FLAG_PREFETCH_DESCENDANTS_HYBRID`) with automatic fallback to `getChild(i)` on Android 11–12
+- Clips node bounds to the display, window, and scrollable ancestors, dropping fully clipped off-screen nodes when `includeInvisible` is false
+- Traverses selective overlay windows (such as permission/system dialogs) in ascending layer order while filtering system bars geometrically
+- Redacts `text`, `contentDesc`, and `errorText` to `""` on any node with `isPassword() == true`, and emits optional `errorText`, `paneTitle`, and `heading` only when present
 - Reports `truncated: true` whenever the internal traversal ceiling (`4096` nodes / depth `64`) is hit; clamps oversized `maxNodes` requests safely and always echoes `id` when present
 
 ## Protocol v3 (NDJSON over stdin/stdout)
