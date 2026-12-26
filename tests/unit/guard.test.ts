@@ -309,12 +309,16 @@ describe("policy loading and anti-bootloop protection", () => {
   });
 
   it.each([
-    ["  Window #4 Window{def u0 com.example.notes/.MainActivity}:\n    mAttrs={fl=0x1}\n    isVisible=true", "DUMP_PARSE_FAILED"],
-    ["  mCurrentFocus=Window{def u0 com.example.notes/.MainActivity}", "DUMP_PARSE_FAILED"],
-    ["  Display: mDisplayId=0", "DUMP_PARSE_FAILED"],
-    ["  Window #4 Window{def u0 com.example.notes/.Secret}:\n    mAttrs={fl=0x2000}\n    isVisible=true", "FLAG_SECURE_ACTIVE"],
-  ])("blocks unclosed One UI 9 attributes before %s", async (boundary, reason) => {
+    ["  Window #4 Window{def u0 com.example.notes/.MainActivity}:\n    mAttrs={fl=0x1}\n    isVisible=true", "DUMP_PARSE_FAILED", false],
+    ["  mCurrentFocus=Window{def u0 com.example.notes/.MainActivity}", "DUMP_PARSE_FAILED", true],
+    ["  Display: mDisplayId=0", "DUMP_PARSE_FAILED", true],
+    ["  Window #4 Window{def u0 com.example.notes/.Secret}:\n    mAttrs={fl=0x2000}\n    isVisible=true", "FLAG_SECURE_ACTIVE", false],
+  ])("blocks unclosed One UI 9 attributes before %s", async (boundary, reason, checkClosedAllowed) => {
+    const safeVisibleWindow = `  Window #2 Window{111 u0 com.example.notes/.MainActivity}:
+    mAttrs={(0,0)(fillxfill) fl=81810100}
+    mViewVisibility=0x0 isOnScreen=true isVisible=true`;
     const dump = `WINDOW MANAGER WINDOWS
+${safeVisibleWindow}
   Window #3 Window{abc u0 com.example.notes/.CocktailBarService}:
     mAttrs={(0,317)(0x0) ty=2226
       fl=81840108
@@ -327,6 +331,23 @@ ${boundary}`;
     }));
     await expect(checkUiAccess(transport, "DEV-1", { mode: "strict" }))
       .resolves.toMatchObject({ allowed: false, reason });
+
+    if (checkClosedAllowed) {
+      const closedDump = `WINDOW MANAGER WINDOWS
+${safeVisibleWindow}
+  Window #3 Window{abc u0 com.example.notes/.CocktailBarService}:
+    mAttrs={(0,317)(0x0) ty=2226
+      fl=81840108
+ dimAmount=0.0 dimDuration=0 naviIconColor=0}
+    mViewVisibility=0x8 isOnScreen=false isVisible=false
+${boundary}`;
+      const closedMock = makeMockTransport((cmd) => ({
+        stdout: cmd.includes("activities") ? SAFE_ACTIVITIES_DUMP : closedDump,
+        stderr: "", exitCode: 0, truncated: false,
+      }));
+      await expect(checkUiAccess(closedMock.transport, "DEV-1", { mode: "strict" }))
+        .resolves.toMatchObject({ allowed: true });
+    }
   });
 
   it.each([[false, false], [true, false], [true, true]] as const)(
@@ -2050,7 +2071,7 @@ describe("UiWindowContext and IME detection", () => {
     }
     expect(shellSpy).toHaveBeenCalledTimes(2);
     for (const [, cmd, opts] of shellSpy.mock.calls) {
-      expect(opts).toEqual({ timeoutMs: 777, maxOutputBytes: 4194304, allowConcurrent: true });
+      expect(opts).toEqual({ timeoutMs: 777, maxOutputBytes: 8 * 1024 * 1024, allowConcurrent: true });
       expect(cmd).toMatch(/^dumpsys activity activities; printf '\\n__PALMO_ACT_RC_([a-f0-9]{16})=%d__\\n' "\$\?"; dumpsys window windows; printf '\\n__PALMO_WIN_RC_\1=%d__\\n' "\$\?"$/);
     }
     expect(shellSpy.mock.calls[0]?.[1]).not.toEqual(shellSpy.mock.calls[1]?.[1]);
@@ -2073,8 +2094,98 @@ describe("UiWindowContext and IME detection", () => {
       return { stdout: legacy ? stdout.replaceAll("\n", "\r\n") : stdout, stderr: "", truncated: fault === "truncated",
         exitCode: fault === "exit" ? 1 : legacy ? null : 0 };
     };
-    await expect(checkUiAccess({ ...transport, shell }, "DEV-1", { mode: "strict" }))
-      .resolves.toMatchObject(fault === "valid" ? { allowed: true } : { allowed: false, reason: "DUMP_PARSE_FAILED" });
+    const expectedSubcommandByFault: Record<string, string | undefined> = {
+      missingAct: "dumpsys activity activities",
+      duplicateAct: "dumpsys activity activities",
+      actRc: "dumpsys activity activities",
+      missingWin: "dumpsys window windows",
+      duplicateWin: "dumpsys window windows",
+      winRc: "dumpsys window windows",
+      junk: "dumpsys window windows",
+      reversed: "out-of-order",
+      truncated: "output truncated",
+      exit: "exit code 1",
+    };
+    const res = await checkUiAccess({ ...transport, shell }, "DEV-1", { mode: "strict" });
+    if (fault === "valid") {
+      expect(res).toMatchObject({ allowed: true });
+    } else {
+      expect(res).toMatchObject({ allowed: false, reason: "DUMP_PARSE_FAILED" });
+      expect(res.message).toContain(expectedSubcommandByFault[fault]!);
+    }
+  });
+
+  it("reports which dumpsys subcommand truncated or failed to parse", async () => {
+    const { transport } = makeMockTransport(() => { throw new Error("unexpected"); });
+    const makeFramedShell =
+      (actBody: string, winBody: string, opts: { includeAct?: boolean; includeWin?: boolean; truncated?: boolean; actRc?: number; winRc?: number } = {}): AdbTransport["shell"] =>
+      async (_, cmd) => {
+        const nonce = /ACT_RC_([a-f0-9]+)/.exec(String(cmd))?.[1];
+        const actMarker = opts.includeAct === false ? "" : `\n__PALMO_ACT_RC_${nonce}=${opts.actRc ?? 0}__\n`;
+        const winMarker = opts.includeWin === false ? "" : `\n__PALMO_WIN_RC_${nonce}=${opts.winRc ?? 0}__\n`;
+        return {
+          stdout: `${actBody}${actMarker}${winBody}${winMarker}`,
+          stderr: "",
+          exitCode: 0,
+          truncated: opts.truncated ?? false,
+        };
+      };
+
+    const actTrunc = await checkUiAccess(
+      { ...transport, shell: makeFramedShell(SAFE_ACTIVITIES_DUMP, "", { includeAct: false, includeWin: false, truncated: true }) },
+      "DEV-1",
+      { mode: "strict" },
+    );
+    expect(actTrunc.reason).toBe("DUMP_PARSE_FAILED");
+    expect(actTrunc.message).toContain("dumpsys activity activities");
+    expect(actTrunc.message).toContain("output truncated");
+    expect(actTrunc.message).not.toContain("dumpsys window windows");
+
+    const winTrunc = await checkUiAccess(
+      { ...transport, shell: makeFramedShell(SAFE_ACTIVITIES_DUMP, SAFE_WINDOWS_DUMP, { includeWin: false, truncated: true }) },
+      "DEV-1",
+      { mode: "strict" },
+    );
+    expect(winTrunc.reason).toBe("DUMP_PARSE_FAILED");
+    expect(winTrunc.message).toContain("dumpsys window windows");
+    expect(winTrunc.message).toContain("output truncated");
+    expect(winTrunc.message).not.toContain("dumpsys activity activities");
+
+    const actRcAndTrunc = await checkUiAccess(
+      { ...transport, shell: makeFramedShell(SAFE_ACTIVITIES_DUMP, SAFE_WINDOWS_DUMP, { actRc: 1, includeWin: false, truncated: true }) },
+      "DEV-1",
+      { mode: "strict" },
+    );
+    expect(actRcAndTrunc.reason).toBe("DUMP_PARSE_FAILED");
+    expect(actRcAndTrunc.message).toContain("dumpsys activity activities");
+    expect(actRcAndTrunc.message).toContain("exit code 1");
+    expect(actRcAndTrunc.message).toContain("output truncated");
+
+    const actUnrecognized = await checkUiAccess(
+      { ...transport, shell: makeFramedShell("unrecognized", SAFE_WINDOWS_DUMP) },
+      "DEV-1",
+      { mode: "strict" },
+    );
+    expect(actUnrecognized.reason).toBe("DUMP_PARSE_FAILED");
+    expect(actUnrecognized.message).toContain("dumpsys activity activities");
+    expect(actUnrecognized.message).not.toContain("dumpsys window windows");
+
+    const winUnrecognized = await checkUiAccess(
+      { ...transport, shell: makeFramedShell(SAFE_ACTIVITIES_DUMP, "unrecognized") },
+      "DEV-1",
+      { mode: "strict" },
+    );
+    expect(winUnrecognized.reason).toBe("DUMP_PARSE_FAILED");
+    expect(winUnrecognized.message).toContain("dumpsys window windows");
+    expect(winUnrecognized.message).not.toContain("dumpsys activity activities");
+
+    const bothUnrecognized = await checkUiAccess(
+      { ...transport, shell: makeFramedShell("bad act", "bad win") },
+      "DEV-1",
+      { mode: "strict" },
+    );
+    expect(bothUnrecognized.reason).toBe("DUMP_PARSE_FAILED");
+    expect(bothUnrecognized.message).toContain("dumpsys activity activities and dumpsys window windows");
   });
 
   it("fails closed on shell rejection", async () => {

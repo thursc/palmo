@@ -1,0 +1,311 @@
+import { type UiBounds, type UiElement } from "../snapshot.js";
+
+const MAX_REF_CENTER_DRIFT_PX = 24;
+const MAX_REF_SIZE_DRIFT_RATIO = 0.25;
+const ANCESTOR_CONTAIN_TOLERANCE_PX = 2;
+
+export function normalizeUiMatchText(raw: string): string {
+  return raw.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().trim();
+}
+
+function getElementMatchKind(
+  element: UiElement,
+  normalizedQuery: string,
+  exact: boolean,
+): "exact" | "substring" | null {
+  const normText = normalizeUiMatchText(element.text);
+  const normDesc = normalizeUiMatchText(element.contentDesc);
+  if (
+    (normText.length > 0 && normText === normalizedQuery) ||
+    (normDesc.length > 0 && normDesc === normalizedQuery)
+  ) {
+    return "exact";
+  }
+  if (exact) {
+    return null;
+  }
+  if (
+    (normText.length > 0 && normText.includes(normalizedQuery)) ||
+    (normDesc.length > 0 && normDesc.includes(normalizedQuery))
+  ) {
+    return "substring";
+  }
+  return null;
+}
+
+function boundsContainWithTolerance(outer: UiBounds, inner: UiBounds): boolean {
+  return (
+    outer.left <= inner.left + ANCESTOR_CONTAIN_TOLERANCE_PX &&
+    outer.top <= inner.top + ANCESTOR_CONTAIN_TOLERANCE_PX &&
+    outer.right >= inner.right - ANCESTOR_CONTAIN_TOLERANCE_PX &&
+    outer.bottom >= inner.bottom - ANCESTOR_CONTAIN_TOLERANCE_PX
+  );
+}
+
+export function boundsArea(bounds: UiBounds): number {
+  return Math.max(0, bounds.right - bounds.left) * Math.max(0, bounds.bottom - bounds.top);
+}
+
+function findNearestClickableAncestor(
+  elements: readonly UiElement[],
+  target: UiElement,
+): UiElement | null {
+  let best: UiElement | null = null;
+  let bestArea = Number.POSITIVE_INFINITY;
+  for (const candidate of elements) {
+    if (candidate.ref === target.ref || !candidate.clickable || !candidate.enabled) {
+      continue;
+    }
+    if (!boundsContainWithTolerance(candidate.bounds, target.bounds)) {
+      continue;
+    }
+    const area = boundsArea(candidate.bounds);
+    if (area < bestArea) {
+      bestArea = area;
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+export function findUiTextMatches(
+  elements: readonly UiElement[],
+  rawQuery: string,
+  options: { readonly exact?: boolean; readonly preferEditable?: boolean } = {},
+): readonly UiElement[] {
+  const normalizedQuery = normalizeUiMatchText(rawQuery);
+  if (normalizedQuery.length === 0) {
+    return [];
+  }
+  const exact = options.exact === true;
+  const preferEditable = options.preferEditable === true;
+
+  const ranked: Array<{ readonly element: UiElement; readonly tier: number; readonly order: number }> = [];
+
+  for (let i = 0; i < elements.length; i += 1) {
+    const el = elements[i];
+    if (el === undefined || !el.enabled) {
+      continue;
+    }
+    const matchKind = getElementMatchKind(el, normalizedQuery, exact);
+    if (matchKind === null) {
+      continue;
+    }
+    const isExact = matchKind === "exact";
+    const isActionable = el.clickable || findNearestClickableAncestor(elements, el) !== null;
+
+    if (preferEditable && el.editable) {
+      ranked.push({ element: el, tier: isExact ? 0 : 1, order: i });
+      continue;
+    }
+
+    // Always keep the matched text element itself so taps land on its bounds
+    // (Android propagates touch events to the enclosing clickable ancestor).
+    // Clickability/ancestor presence is used only as a ranking signal, and
+    // exact normalized matches outrank clickable substring matches.
+    if (preferEditable) {
+      const tier = isExact ? (isActionable ? 2 : 3) : isActionable ? 4 : 5;
+      ranked.push({ element: el, tier, order: i });
+      continue;
+    }
+
+    const tier = isExact ? (isActionable ? 0 : 1) : isActionable ? 2 : 3;
+    ranked.push({ element: el, tier, order: i });
+  }
+
+  ranked.sort((a, b) => a.tier - b.tier || a.order - b.order);
+
+  const seen = new Set<string>();
+  const result: UiElement[] = [];
+  for (const item of ranked) {
+    if (seen.has(item.element.ref)) {
+      continue;
+    }
+    seen.add(item.element.ref);
+    result.push(item.element);
+  }
+  return result;
+}
+
+function hasUniqueClassAndResourceId(
+  elements: readonly UiElement[],
+  target: UiElement,
+): boolean {
+  if (target.resourceId.length === 0) {
+    return false;
+  }
+  let count = 0;
+  for (const el of elements) {
+    if (el.class === target.class && el.resourceId === target.resourceId) {
+      count += 1;
+      if (count > 1) {
+        return false;
+      }
+    }
+  }
+  return count === 1;
+}
+
+function areEditableElementsWithinGeometry(a: UiElement, b: UiElement): boolean {
+  if (a.class !== b.class || a.resourceId !== b.resourceId) {
+    return false;
+  }
+  if (
+    Math.abs(a.center.x - b.center.x) > MAX_REF_CENTER_DRIFT_PX ||
+    Math.abs(a.center.y - b.center.y) > MAX_REF_CENTER_DRIFT_PX
+  ) {
+    return false;
+  }
+  const origWidth = a.bounds.right - a.bounds.left;
+  const origHeight = a.bounds.bottom - a.bounds.top;
+  const candWidth = b.bounds.right - b.bounds.left;
+  const candHeight = b.bounds.bottom - b.bounds.top;
+  if (
+    Math.abs(origWidth - candWidth) > origWidth * MAX_REF_SIZE_DRIFT_RATIO ||
+    Math.abs(origHeight - candHeight) > origHeight * MAX_REF_SIZE_DRIFT_RATIO
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isSamePreFocusedEditable(
+  prev: UiElement,
+  candidate: UiElement,
+  preTapElements: readonly UiElement[],
+  postTapElements: readonly UiElement[],
+  tappedTarget: UiElement,
+): boolean {
+  if (prev.class !== candidate.class) {
+    return false;
+  }
+  // R2-2(a): Same class + non-empty resourceId matches the pre-focused field at any position
+  // (keyboard open/close shifts y under adjustResize).
+  if (prev.resourceId.length > 0 && candidate.resourceId === prev.resourceId) {
+    return true;
+  }
+  if (areEditableElementsWithinGeometry(prev, candidate)) {
+    return true;
+  }
+  // A keyboard resize can move the old field. For identical anonymous fields require
+  // both positions to remain distinct and a unique field under the tap in both trees.
+  if (prev.resourceId.length === 0 && candidate.resourceId.length === 0) {
+    if (prev.text === candidate.text && prev.contentDesc === candidate.contentDesc) {
+      if (prev.text || prev.contentDesc) return true;
+      const underTap = (el: UiElement) =>
+        el.editable && el.bounds.left <= tappedTarget.center.x && tappedTarget.center.x < el.bounds.right &&
+        el.bounds.top <= tappedTarget.center.y && tappedTarget.center.y < el.bounds.bottom;
+      const before = preTapElements.filter(underTap);
+      const after = postTapElements.filter(underTap);
+      const original = before[0];
+      const oldFields = postTapElements.filter(el => el.editable && areEditableElementsWithinGeometry(prev, el));
+      return !(
+        before.length === 1 && original && !original.focused && !original.text && !original.contentDesc &&
+        areEditableElementsWithinGeometry(original, candidate) &&
+        after.length === 1 && after[0] === candidate &&
+        oldFields.length === 1 && !oldFields[0]!.focused &&
+        postTapElements.filter(el => el.editable && el.focused).length === 1
+      );
+    }
+    const preNoIdCount = preTapElements.filter(
+      (el) => el.editable && el.class === prev.class && el.resourceId.length === 0,
+    ).length;
+    const postNoIdCount = postTapElements.filter(
+      (el) => el.editable && el.class === candidate.class && el.resourceId.length === 0,
+    ).length;
+    if (preNoIdCount === 1 && postNoIdCount === 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function findValidFocusedEditable(
+  postTapElements: readonly UiElement[],
+  tappedTarget: UiElement,
+  preTapElements: readonly UiElement[],
+  preTapFocusedEditables: readonly UiElement[],
+): UiElement | null {
+  const focusedEditables = postTapElements.filter((el) => el.editable && el.focused);
+  if (focusedEditables.length === 0) {
+    return null;
+  }
+  if (tappedTarget.editable) {
+    // R2-1: Accept a unique class+resourceId editable field at any position so keyboard
+    // adjustResize (e.g. y=2250 -> y=1400) does not trigger false focus failures.
+    if (hasUniqueClassAndResourceId(preTapElements, tappedTarget)) {
+      const byId = focusedEditables.filter(
+        (el) =>
+          el.class === tappedTarget.class &&
+          el.resourceId === tappedTarget.resourceId &&
+          hasUniqueClassAndResourceId(postTapElements, el),
+      );
+      if (byId.length === 1) {
+        return byId[0]!;
+      }
+      if (byId.length > 1) {
+        return null;
+      }
+    }
+    return (
+      focusedEditables.find((el) => areEditableElementsWithinGeometry(tappedTarget, el)) ?? null
+    );
+  }
+  // When tapping a non-editable trigger (e.g. fake search bar or field label),
+  // require a genuinely new focused editable field rather than an already-focused sibling.
+  return (
+    focusedEditables.find(
+      (el) =>
+        !preTapFocusedEditables.some((prev) =>
+          isSamePreFocusedEditable(prev, el, preTapElements, postTapElements, tappedTarget),
+        ),
+    ) ?? null
+  );
+}
+
+export function isCompatibleRefTarget(
+  original: UiElement,
+  candidate: UiElement,
+): boolean {
+  if (
+    original.class !== candidate.class ||
+    original.resourceId !== candidate.resourceId ||
+    original.editable !== candidate.editable ||
+    original.clickable !== candidate.clickable
+  ) {
+    return false;
+  }
+
+  if (original.enabled && !candidate.enabled) {
+    return false;
+  }
+
+  if (!original.editable) {
+    if (original.text !== candidate.text || original.contentDesc !== candidate.contentDesc) {
+      return false;
+    }
+  }
+
+  if (
+    Math.abs(original.center.x - candidate.center.x) > MAX_REF_CENTER_DRIFT_PX ||
+    Math.abs(original.center.y - candidate.center.y) > MAX_REF_CENTER_DRIFT_PX
+  ) {
+    return false;
+  }
+
+  const origWidth = original.bounds.right - original.bounds.left;
+  const origHeight = original.bounds.bottom - original.bounds.top;
+  const candWidth = candidate.bounds.right - candidate.bounds.left;
+  const candHeight = candidate.bounds.bottom - candidate.bounds.top;
+  const maxWidthDrift = origWidth * MAX_REF_SIZE_DRIFT_RATIO;
+  const maxHeightDrift = origHeight * MAX_REF_SIZE_DRIFT_RATIO;
+
+  if (
+    Math.abs(origWidth - candWidth) > maxWidthDrift ||
+    Math.abs(origHeight - candHeight) > maxHeightDrift
+  ) {
+    return false;
+  }
+
+  return true;
+}

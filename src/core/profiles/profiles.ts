@@ -1702,6 +1702,14 @@ function getMutationFailureDetail(
   }
 }
 
+function hasNonErrorStdoutLine(stdout: string): boolean {
+  const trimmed = stdout.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  return !ANDROID_FAILURE_LINE_RE.test(trimmed) && !ANDROID_EXCEPTION_TOKEN_RE.test(trimmed);
+}
+
 function hasPositiveMutationSignal(step: InternalPlannedStep, stdout: string): boolean {
   const target = escapeRegExp(step.change.target);
   switch (step.change.kind) {
@@ -1714,10 +1722,43 @@ function hasPositiveMutationSignal(step: InternalPlannedStep, stdout: string): b
       ).test(stdout);
     case "battery_whitelist":
       return new RegExp(`^\\s*Added:\\s*${target}\\s*$`, "im").test(stdout);
-    case "setting_put":
-    case "appop_set":
-    case "standby_bucket":
-      return false;
+    case "setting_put": {
+      // `settings put` is silent on standard AOSP success, so empty stdout or a
+      // recognized Android failure line does not prove mutation. Treat explicit
+      // confirmation lines or unrecognized non-error stdout as ambiguous so undo
+      // history is preserved on OEM wrappers or contradictory post-write exits.
+      const desired = escapeRegExp(step.change.desired);
+      return (
+        new RegExp(
+          `^\\s*(?:Success\\b|New value:\\s*${desired}\\s*$|Updated\\b|Inserted\\b)`,
+          "im",
+        ).test(stdout) || hasNonErrorStdoutLine(stdout)
+      );
+    }
+    case "appop_set": {
+      // `cmd appops set` is silent on standard AOSP success. Preserve undo history
+      // when stdout contains an explicit mode confirmation or unrecognized non-error
+      // output alongside a non-zero exit code.
+      const desired = escapeRegExp(step.change.desired);
+      return (
+        new RegExp(
+          `^\\s*(?:Success\\b|(?:New\\s+)?mode\\s*[:=]\\s*${desired}\\b)`,
+          "im",
+        ).test(stdout) || hasNonErrorStdoutLine(stdout)
+      );
+    }
+    case "standby_bucket": {
+      // `am set-standby-bucket` is silent on standard AOSP success. Preserve undo
+      // history when stdout confirms the bucket or contains unrecognized non-error
+      // output alongside a non-zero exit code.
+      const desired = escapeRegExp(step.change.desired);
+      return (
+        new RegExp(
+          `^\\s*(?:Success\\b|(?:Standby\\s+bucket\\s+set\\s+to|new\\s+standby\\s+bucket\\s*[:=])\\s*${desired}\\b)`,
+          "im",
+        ).test(stdout) || hasNonErrorStdoutLine(stdout)
+      );
+    }
   }
 }
 

@@ -7,7 +7,7 @@ import type {
   AdbNoneProtocolProcess,
   AdbShellProtocolProcess,
 } from "@yume-chan/adb";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import {
   TangoAdbTransport,
@@ -1470,6 +1470,29 @@ describe("compact noise reduction", () => {
 });
 
 describe("formatDeltaUiSnapshot", () => {
+  it("reports truncation on either side even with identical hashes", () => {
+    const full = makeSnapshot([row(1)]);
+    const partial = { ...full, truncated: true };
+    expect(formatDeltaUiSnapshot(partial, full).truncated).toBe(true);
+    expect(formatDeltaUiSnapshot(full, partial).truncated).toBe(true);
+  });
+
+  it("separates different classes at identical bounds and id", () => {
+    const delta = formatDeltaUiSnapshot(makeSnapshot([row(1)]), makeSnapshot([row(1, { class: "EditText" })]));
+    expect(delta.changed).toEqual([]);
+    expect(delta.removed).toEqual(["e1"]);
+    expect(delta.added).toEqual([expect.stringContaining("e1 EditText")]);
+  });
+
+  it("matches repeated labels by id then nearest center", () => {
+    const item = (i: number, resourceId = "a") => row(i, { text: "Open", resourceId });
+    const delta = formatDeltaUiSnapshot(makeSnapshot([item(0), item(9), item(10, "b")]),
+      makeSnapshot([item(10), item(1, "b")]));
+    expect(delta.removed).toEqual(["e1"]);
+    expect(delta.refShifts).toEqual(["e2..e3\u2192e1..e2"]);
+    expect(delta.changed).toHaveLength(2);
+  });
+
   const rows = Array.from({ length: 30 }, (_, i) => row(i));
 
   it("splits equal offsets at removed refs", () => {
@@ -1637,18 +1660,39 @@ describe("smart settle", () => {
     }
   });
 
-  it("retains unlabeled XML indicators alongside actionable content", () => {
+  it("keeps XML indicators out of refs and hash while retaining readiness", () => {
     const snapshot = parseUiHierarchyXml(`<hierarchy rotation="0">
       <node class="Button" clickable="true" bounds="[0,0][100,50]" />
       <node class="ProgressBar" resource-id="app:id/circular_progress" bounds="[0,50][100,70]" />
     </hierarchy>`);
-    expect(assessUiReadiness(snapshot).reason).toBe("loading_indicator");
+    const plain = parseUiHierarchyXml('<hierarchy rotation="0"><node class="Button" clickable="true" bounds="[0,0][100,50]" /></hierarchy>');
+    expect(snapshot.elements).toEqual(plain.elements);
+    expect(snapshot.stateHash).toBe(plain.stateHash);
+    expect(assessUiReadiness(snapshot).ready).toBe(true);
+    const passive = parseUiHierarchyXml('<hierarchy rotation="0"><node class="ProgressBar" bounds="[0,0][100,50]" /></hierarchy>');
+    expect(passive.elements).toEqual([]);
+    expect(assessUiReadiness(passive).reason).toBe("loading_indicator");
+  });
+
+  it("does not let scroll containers or disabled controls mask progress", () => {
+    const scroll = makeElement({ class: "ScrollView", scrollable: true });
+    const bar = makeElement({ class: "ProgressBar" });
+    expect(assess(scroll, bar, makeElement({ clickable: true, enabled: false })).reason).toBe("loading_indicator");
+    expect(assess(scroll, bar, makeElement({ editable: true })).ready).toBe(true);
+  });
+
+  it("accepts static alerts and actionable dialogs", () => {
+    const message = makeElement({ resourceId: "android:id/message", text: "Unavailable" });
+    expect(assess(message).ready).toBe(true);
+    expect(assess(makeElement({ resourceId: "android:id/alertTitle", text: "Warning" }), message).ready).toBe(true);
+    expect(assess(button, makeElement({ text: "Please wait" })).ready).toBe(true);
   });
 
   it.each(["ProgressIndicator", "Skeleton", "Shimmer", "Loading", "Loader", "Indeterminate"])(
     "recognizes %s by class or id", (name) => {
-      expect(assess(button, makeElement({ class: name })).reason).toBe("loading_indicator");
-      expect(assess(button, makeElement({ resourceId: name.toLowerCase() })).reason).toBe("loading_indicator");
+      expect(assess(button, makeElement({ class: name })).ready).toBe(true);
+      expect(assess(makeElement({ class: name })).reason).toBe("loading_indicator");
+      expect(assess(makeElement({ resourceId: name.toLowerCase() })).reason).toBe("loading_indicator");
     },
   );
 
@@ -1666,7 +1710,7 @@ describe("smart settle", () => {
     expect(assess(makeElement(), makeElement(), makeElement({ class: "ProgressBar" })).reason)
       .toBe("loading_indicator");
     for (const resourceId of ["loadingOverlay", "card_skeleton", "shimmer-row", "circular_progress", "indeterminate"]) {
-      expect(assess(button, makeElement({ class: "ProgressBar", resourceId })).reason).toBe("loading_indicator");
+      expect(assess(makeElement({ class: "ProgressBar", resourceId })).reason).toBe("loading_indicator");
     }
   });
 
@@ -1681,7 +1725,7 @@ describe("smart settle", () => {
   it("matches standalone loading messages on sparse or passive screens", () => {
     for (const text of ["Carregando...", " loading ", "Aguarde", "Please  wait", "buscando", "Searching",
       "Conectando", "connecting", "Inicializando", "Initializing"]) {
-      expect(assess(button, makeElement({ contentDesc: text })).reason).toBe("loading_text");
+      expect(assess(makeElement({ contentDesc: text })).reason).toBe("loading_text");
     }
     const loading = makeElement({ text: "Loading..." });
     expect(assess(loading, loading, loading, loading).reason).toBe("loading_text");
@@ -1710,9 +1754,9 @@ describe("smart settle", () => {
     const waitSettle = vi.fn(async () => ({ ...frame(), op: "wait_settle" }));
     const captureTree = vi.fn(async () => ({ ...frame(), op: "tree" }));
     const sleep = vi.fn(async (_ms: number) => undefined);
-    const run = (settleTimeoutMs = 1500, waitForReady?: boolean) =>
+    const run = (settleTimeoutMs = 1500, waitForReady?: boolean, maxNodes = 200) =>
       captureSettledUiSnapshotInQueue(transport, "PIX-001", {
-        settleTimeoutMs, ...(waitForReady === undefined ? {} : { waitForReady }), sleep, guardOptions: { mode: "strict" },
+        settleTimeoutMs, maxNodes, ...(waitForReady === undefined ? {} : { waitForReady }), sleep, guardOptions: { mode: "strict" },
         uiDaemonManager: { waitSettle, captureTree, isAvailable: async () => !polling } as unknown as
           import("../../src/core/ui/ui-daemon.js").UiDaemonManager,
       });
@@ -1720,11 +1764,19 @@ describe("smart settle", () => {
   }
 
   it.each([true, false])("waits through stable splash and spinner, polling=%s", async (polling) => {
-    const { run, sleep, captureTree } = setup([[node], [node], [ready, spinner], [ready, spinner], [ready]], polling);
+    const { run, sleep, captureTree } = setup([[node], [node], [spinner], [spinner], [ready]], polling);
     const result = await run();
     expect(result.snapshot.elements.map(el => el.class)).toEqual(["Button"]);
     expect(sleep).toHaveBeenCalledTimes(5);
     expect(captureTree).toHaveBeenCalledTimes(polling ? 6 : 5);
+  });
+
+  it("drops decorative daemon nodes before assigning refs and applying the cap", async () => {
+    const { run, sleep } = setup([[spinner, ready]]);
+    const result = await run(500, true, 1);
+    expect(result.snapshot.elements.map(el => [el.ref, el.class])).toEqual([["e1", "Button"]]);
+    expect(result.snapshot.truncated).toBe(false);
+    expect(sleep).not.toHaveBeenCalled();
   });
 
   it("returns immediately for a ready daemon tree and supports opting out", async () => {
@@ -1739,16 +1791,28 @@ describe("smart settle", () => {
   });
 
   it("subtracts time spent inside the daemon before polling", async () => {
-    const { run, sleep, waitSettle } = setup([[node]]);
+    const { run, sleep, waitSettle, captureTree } = setup([[node]]);
     waitSettle.mockResolvedValueOnce({ op: "wait_settle", ok: true, nodes: [node], totalNodes: 1, rotation: 0, elapsedMs: 450 });
     await run(500);
-    expect(sleep.mock.calls).toEqual([[50]]);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(captureTree).not.toHaveBeenCalled();
   });
 
-  it("caps the final delay and returns the last valid tree", async () => {
-    const { run, sleep } = setup([[], [node]]);
+  it("rechecks access when the final sleep overruns and a sensitive app opens", async () => {
+    let now = 1000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    onTestFinished(() => { clock.mockRestore(); });
+    const { run, sleep, captureTree } = setup([[node]], false, 3);
+    sleep.mockImplementationOnce(async () => { now += 175; });
+    await expect(run(175)).rejects.toMatchObject({ code: "POLICY_BLOCKED" });
+    expect(sleep.mock.calls).toEqual([[120]]);
+    expect(captureTree).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("returns the last guarded tree, polling=%s", async (polling) => {
+    const { run, sleep } = setup([[], [node]], polling);
     expect((await run(175)).snapshot.elements[0]?.text).toBe("Welcome");
-    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([120, 55]);
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual(polling ? [120, 55] : [120]);
   });
 
   it("propagates a blocked retry post-flight without another capture", async () => {
@@ -1760,12 +1824,16 @@ describe("smart settle", () => {
 });
 
 describe("daemon wait_settle confirmation", () => {
-  it.each(["stable", "cross", "blocked", "drift", "offline"])("handles %s after Activity change", async (scenario) => {
+  it.each(["stable", "cross", "blocked", "drift", "offline", "expired", "timedOut", "late", "slowGuard"])("handles %s after Activity change", async (scenario) => {
+    let now = 1000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    onTestFinished(() => { clock.mockRestore(); });
     let read = 0;
     const { transport, shellSpy } = makeUiMockTransport({
       shellHandler(cmd) {
         const activity = cmd.includes("activities");
         if (activity) read++;
+        if (scenario === "slowGuard" && activity && read === 3) now += 300;
         let stdout = activity ? SAFE_ACTIVITIES_DUMP : SAFE_WINDOWS_DUMP;
         if (read > 1) stdout = stdout.replaceAll("MainActivity", "SearchActivity");
         if (scenario === "cross" && read > 1) stdout = stdout.replaceAll("com.example.notes", "com.other.app");
@@ -1779,22 +1847,32 @@ describe("daemon wait_settle confirmation", () => {
     ], totalNodes: 1 };
     const captureTree = vi.fn(async () => {
       if (scenario === "offline") throw new Error("daemon offline");
-      return { ...tree, op: "tree" };
+      now += scenario === "late" ? 50 : 10;
+      return { ...tree, op: "tree", nodes: tree.nodes.map(node => ({ ...node, text: "Search" })) };
     });
-    const manager = { captureTree, waitSettle: async () => ({ ...tree, op: "wait_settle" }) };
+    const skip = ["cross", "expired", "timedOut"].includes(scenario);
+    const manager = { captureTree, waitSettle: async () => ({
+      ...tree, op: "wait_settle", elapsedMs: scenario === "expired" ? 500 : 450, timedOut: scenario === "timedOut",
+    }) };
     const result = captureSettledUiSnapshotInQueue(transport, "PIX-001", {
-      settleTimeoutMs: 1, timeoutMs: 4000, guardOptions: { mode: "strict", timeoutMs: 3000 },
+      settleTimeoutMs: 500, timeoutMs: 4000, guardOptions: { mode: "strict", timeoutMs: 3000 },
       uiDaemonManager: manager as unknown as import("../../src/core/ui/ui-daemon.js").UiDaemonManager,
     });
     if (scenario === "blocked") await expect(result).rejects.toMatchObject({ code: "POLICY_BLOCKED" });
     else await expect(result).resolves.toMatchObject({
-      usedDaemonWaitSettle: true, contextChangedDuringCapture: scenario !== "stable",
+      usedDaemonWaitSettle: true, contextChangedDuringCapture: scenario !== "stable" && scenario !== "slowGuard",
     });
-    if (scenario !== "cross") {
-      expect(captureTree).toHaveBeenCalledWith(transport, "PIX-001", expect.objectContaining({ timeoutMs: 4000 }));
+    if (scenario === "slowGuard") {
+      const confirmed = await result;
+      expect(confirmed.snapshot.elements[0]?.text).toBe("Search");
+      expect(confirmed.windowContext?.currentFocusWindows).toContainEqual(expect.stringContaining("SearchActivity"));
     }
-    expect(read).toBe(scenario === "cross" || scenario === "offline" ? 2 : 3);
-    for (const [, , opts] of shellSpy.mock.calls) expect(opts.timeoutMs).toBe(3000);
-    expect(captureTree).toHaveBeenCalledTimes(scenario === "cross" ? 0 : 1);
+    if (!skip) {
+      expect(captureTree).toHaveBeenCalledWith(transport, "PIX-001", expect.objectContaining({ timeoutMs: 50 }));
+    }
+    expect(read).toBe(skip || scenario === "offline" || scenario === "late" ? 2 : 3);
+    expect(shellSpy.mock.calls.map(([, , opts]) => opts.timeoutMs))
+      .toEqual(read === 3 ? [3000, 3000, 3000] : [3000, 3000]);
+    expect(captureTree).toHaveBeenCalledTimes(skip ? 0 : 1);
   });
 });

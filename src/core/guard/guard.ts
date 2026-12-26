@@ -2049,7 +2049,7 @@ export async function checkUiAccess(
   try {
     result = await transport.shell(serial, command, {
       allowConcurrent: true,
-      maxOutputBytes: 4 * 1024 * 1024,
+      maxOutputBytes: 8 * 1024 * 1024,
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     });
   } catch (error) {
@@ -2059,32 +2059,106 @@ export async function checkUiAccess(
 
   // Require unique marker prefixes even inside window titles, and only accept exact zero statuses.
   const stdout = result.stdout.replaceAll("\r\n", "\n");
+  const actFirst = stdout.indexOf(act);
+  const actLast = stdout.lastIndexOf(act);
+  const winFirst = stdout.indexOf(win);
+  const winLast = stdout.lastIndexOf(win);
   const actEnd = "\n" + act + "=0__\n";
   const winEnd = "\n" + win + "=0__\n";
   const a = stdout.indexOf(actEnd);
   const w = stdout.indexOf(winEnd);
-  if (
-    result.truncated || (result.exitCode !== null && result.exitCode !== 0) || a < 0 || w < a + actEnd.length ||
-    stdout.indexOf(act) !== stdout.lastIndexOf(act) ||
-    stdout.indexOf(win) !== stdout.lastIndexOf(win) ||
-    stdout.slice(w + winEnd.length).trim() !== ""
-  ) {
-    return failed("Incomplete or invalid dumpsys activity/window response (fail-closed).");
+  const extractMarkerCode = (marker: string): { found: boolean; code: string | null } => {
+    const needle = "\n" + marker + "=";
+    const start = stdout.indexOf(needle);
+    if (start < 0) {
+      return { found: false, code: null };
+    }
+    const valStart = start + needle.length;
+    const end = stdout.indexOf("__\n", valStart);
+    if (end < 0) {
+      return { found: true, code: null };
+    }
+    return { found: true, code: stdout.slice(valStart, end) };
+  };
+  const actInfo = extractMarkerCode(act);
+  const winInfo = extractMarkerCode(win);
+  const hasNonZeroCode = (info: { found: boolean; code: string | null }): info is { found: true; code: string } =>
+    info.found && info.code !== null && /^\d+$/.test(info.code) && info.code !== "0";
+
+  if (actFirst >= 0 && actFirst !== actLast) {
+    return failed(
+      "Invalid dumpsys activity activities response: duplicate framing marker (fail-closed).",
+    );
+  }
+  if (winFirst >= 0 && winFirst !== winLast) {
+    return failed(
+      "Invalid dumpsys window windows response: duplicate framing marker (fail-closed).",
+    );
+  }
+  if (result.truncated) {
+    if (a < 0 && hasNonZeroCode(actInfo)) {
+      return failed(
+        `Failed to read complete activity state from dumpsys activity activities (exit code ${actInfo.code}; output truncated, fail-closed).`,
+      );
+    }
+    if (a >= 0 && w < 0 && hasNonZeroCode(winInfo)) {
+      return failed(
+        `Failed to read complete window state from dumpsys window windows (exit code ${winInfo.code}; output truncated, fail-closed).`,
+      );
+    }
+    const subcommand =
+      a < 0
+        ? "dumpsys activity activities"
+        : w < 0
+          ? "dumpsys window windows"
+          : "dumpsys activity activities / dumpsys window windows";
+    return failed(
+      `Failed to read complete state from ${subcommand}: output truncated (fail-closed).`,
+    );
+  }
+  if (a < 0) {
+    const detail = hasNonZeroCode(actInfo)
+      ? `exit code ${actInfo.code}`
+      : "missing or invalid framing marker";
+    return failed(
+      `Failed to read complete activity state from dumpsys activity activities (${detail}, fail-closed).`,
+    );
+  }
+  if (w < 0) {
+    const detail = hasNonZeroCode(winInfo)
+      ? `exit code ${winInfo.code}`
+      : "missing or invalid framing marker";
+    return failed(
+      `Failed to read complete window state from dumpsys window windows (${detail}, fail-closed).`,
+    );
+  }
+  if (w < a + actEnd.length) {
+    return failed(
+      "Invalid dumpsys activity activities / dumpsys window windows response: out-of-order framing markers (fail-closed).",
+    );
+  }
+  if (stdout.slice(w + winEnd.length).trim() !== "") {
+    return failed(
+      "Invalid dumpsys window windows response: unexpected trailing output after framing marker (fail-closed).",
+    );
+  }
+  if (result.exitCode !== null && result.exitCode !== 0) {
+    return failed(
+      `Failed to execute dumpsys activity activities / dumpsys window windows (exit code ${result.exitCode}, fail-closed).`,
+    );
   }
   const parsedActivities = parseActivitiesDump(stdout.slice(0, a));
   const parsedWindows = parseWindowsDump(stdout.slice(a + actEnd.length, w));
 
 
   if (!parsedActivities.recognized || !parsedWindows.recognized) {
-    return {
-      allowed: false,
-      mode: "strict",
-      reason: "DUMP_PARSE_FAILED",
-      message:
-        "Could not parse dumpsys activity/window output in strict mode (fail-closed).",
-      matchedPackages: [],
-      visiblePackages: [],
-    };
+    const missing =
+      !parsedActivities.recognized && !parsedWindows.recognized
+        ? "dumpsys activity activities and dumpsys window windows"
+        : !parsedActivities.recognized
+          ? "dumpsys activity activities"
+          : "dumpsys window windows";
+    return failed(`Could not parse ${missing} output in strict mode (fail-closed).`);
   }
 
   const visiblePackageSet = new Set<string>([
