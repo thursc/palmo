@@ -28,15 +28,20 @@ Palmo runs locally on your workstation or host with zero telemetry or cloud serv
    - All storage operations are strictly confined to Android shared user storage (`/sdcard` or `/storage/emulated/0`, canonicalized to `/sdcard`), rejecting empty paths, NUL/control characters, backslashes, dot-segment traversal (`.` / `..`), non-`/sdcard` paths, and mutations targeting `/sdcard` itself or `/sdcard/.palmo-trash`.
    - Palmo never runs permanent deletion (`rm -rf`) on user storage; `storage trash` moves items into `/sdcard/.palmo-trash/<historyId>/<index>_<name>` with `dryRun: true` by default and incremental pre-mutation `HistoryStore` persistence, while `undo` restores items in reverse order without overwriting existing files and removes only emptied `/sdcard/.palmo-trash/<historyId>` folders via `rmdir`.
    - Refuses symlinks (direct or ancestor) and destination overwrites on both mutations and `undo`, and never reads file contents during `analyze` or `list`.
-   - In `strict` mode (default), blocks `trash` and `move` on `/sdcard/DCIM` (including `DCIM/Camera`), `/sdcard/Android/data`, `/sdcard/Android/obb`, WhatsApp `Databases`/`Backups`, and any ancestor directory containing them, with host-side `PALMO_FORCE_STRICT=1` enforcement rejecting `open` mode (`FORCE_STRICT_ENFORCED` / `POLICY_BLOCKED`).
+   - In `strict` mode (default), blocks `trash` and `move` on `/sdcard/DCIM` (including `DCIM/Camera`), `/sdcard/Android/data`, `/sdcard/Android/obb`, WhatsApp `Databases`/`Backups`, and any ancestor directory containing them. Protected-path, quarantine, and overlap checks compare Unicode-folded keys (NFD, casefold, default-ignorable code points removed) so alternate spellings cannot bypass them, with host-side `PALMO_FORCE_STRICT=1` enforcement rejecting `open` mode (`FORCE_STRICT_ENFORCED` / `POLICY_BLOCKED`).
 5. **Input hygiene & supply-chain integrity:**
    - Validates Android package names, `settings` namespaces/keys, and `http://`/`https://`-only URLs (`open-url` blocks `tel:`, `sms:`, `ussd:`, and `intent://`).
    - Applies strict POSIX escaping to ADB shell arguments.
    - `palmo scrcpy sync` downloads `scrcpy-server-v3.3.4` strictly over `https://` with a streaming size limit, pinned SHA-256 verification before writing, and atomic file replacement.
+6. **Optional resident UI daemon (`palmo-ui-daemon.dex`):**
+   - Built locally from `android-helper/` sources; Palmo never downloads it. It is pushed to `/data/local/tmp/palmo-ui-daemon.dex` and runs via `app_process` with ADB shell permissions.
+   - Before use, the local file must be a non-empty regular file of at most 4 MiB, opened with `O_NOFOLLOW` where the platform provides it (not on Windows). The auto-detected cache path also rejects symlinks.
+   - SHA-256 is enforced against `PALMO_UI_DAEMON_SHA256` when set, otherwise against the `palmo-ui-daemon.dex.sha256` sidecar when present. Without either, no checksum is pinned, so set the variable on hosts where `PALMO_DATA_DIR` may be writable by others. The sidecar only detects corruption or partial replacement, not an attacker who can rewrite both files.
+   - Password node text and content descriptions are redacted on-device and again in Node.js. A missing or failing daemon falls back to `uiautomator dump`; `strict` pre-flight and post-flight checks still apply.
 
 ### Local Data Hygiene
 
-Local caches (`uad_lists.json`, `scrcpy-server-v3.3.4`) and undo history are stored in `PALMO_DATA_DIR` outside the repository. Never commit `profiles/local/`, device serials, screenshots, or raw device dumps.
+Local caches (`uad_lists.json`, `scrcpy-server-v3.3.4`, `palmo-ui-daemon.dex`) and undo history are stored in `PALMO_DATA_DIR` outside the repository. Never commit `profiles/local/`, device serials, screenshots, or raw device dumps.
 
 ---
 

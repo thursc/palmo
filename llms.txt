@@ -5,10 +5,12 @@
 ## Core Facts
 
 - Runtime: Node.js `>= 24` LTS (Strict ESM TypeScript), `oxlint`, `vitest`.
-- Transport: local ADB (`127.0.0.1:5037`, USB or Wi-Fi) with multi-device serial pinning (`--device <serial>` / MCP `device`, per-session `PALMO_DEVICE` default, fail-closed `AMBIGUOUS_DEVICE` with models) + optional verified `scrcpy-server` v3.3.4 (`palmo scrcpy sync`) for `< 50 ms` warm UI input + optional resident `palmo-ui-daemon.dex` v3 (`app_process` + `UiAutomation` + `wait_settle`) + optional `ffmpeg` for `scrcpy` screenshot decoding.
+- Transport: local ADB (`127.0.0.1:5037`, USB or Wi-Fi) with multi-device serial pinning (`--device <serial>` / MCP `device`, per-session `PALMO_DEVICE` default, fail-closed `AMBIGUOUS_DEVICE` with models) + optional verified `scrcpy-server` v3.3.4 (`palmo scrcpy sync`) for warm UI input (typically `< 50 ms`) + optional resident `palmo-ui-daemon.dex` v3 (`app_process` + `UiAutomation` + `wait_settle`) + optional `ffmpeg` for `scrcpy` screenshot decoding.
 - MCP server: `palmo mcp` (`stdio`-only, 10 tools): `device_list`, `device_info`, `device_diag`, `app_manage` (supports fuzzy `launch` `query` + `thenSnapshot: true` + parallel warm-up), `debloat`, `profile_apply`, `storage_manage`, `undo`, `ui_snapshot` (supports `compact`, `full`, and `sinceStateHash`/`delta: true`), `ui_act` (supports `tapText`, `typeInto`, `scrollToText`, `tapAndWaitChange`, `waitForText` and `waitSettle` in one batch).
 - Security defaults: fail-closed `strict` UI guard (blocks sensitive banking/2FA apps, `FLAG_SECURE`, lockscreen, expanded notification shade, `KEYCODE_NOTIFICATION`; host-lockable via `PALMO_FORCE_STRICT=1`), anti-bootloop OEM protection (`policies/oem-protected.yaml`), `--dry-run` default and pre-mutation reversible `undo` history, `/sdcard`-only storage quarantine (`.palmo-trash/<id>/`, zero `rm -rf`), and `http(s)`-only `open-url`.
 - With one device, omit `device` and skip `device_list`. Start with `app_manage({ action: "launch", query: "<app>", thenSnapshot: true })`. Smart auto-settle filters splash/loading screens for up to 5 s on launch and 2.5 s after navigation, taps or submit with `ui_act` and `thenSnapshot: true`. Avoid fixed waits. Set `settleTimeoutMs: 0` to opt out.
+- Sequential ADB commands reuse a persistent shell (`PALMO_PERSISTENT_SHELL=off` disables). `undo` also restores Doze `batteryWhitelist` entries.
+- CLI parity: `palmo launch --query <app> --then-snapshot`; `palmo snap` / `palmo act` support delta, format and size options.
 - Fast defaults: compact `< 4 KB` MCP UI snapshots (`e1..eN` + `stateHash`), short-TTL guard-verified snapshot cache, parallel read-only ADB queries, and hybrid `MediaStore` + `dumpsys diskstats` + `du` storage analysis (`< 8 KB` MCP cap).
 
 ## Documentation
@@ -18,8 +20,8 @@
 - [skills/palmo/SKILL.md](https://github.com/thursc/palmo/blob/main/skills/palmo/SKILL.md): Portable 3-tier agent skill for any MCP-capable harness
 - [SECURITY.md](https://github.com/thursc/palmo/blob/main/SECURITY.md): Threat model, `strict` guard, `PALMO_FORCE_STRICT=1`, HTTPS exceptions, and vulnerability disclosure
 - [docs/architecture.md](https://github.com/thursc/palmo/blob/main/docs/architecture.md): Module boundaries, ADB/scrcpy transport, privacy guard, storage sandbox, and MCP contract
-- [docs/realtime-architecture.md](https://github.com/thursc/palmo/blob/main/docs/realtime-architecture.md): Real-time phone-use architecture (Phases 1-5), resident `UiDaemon` DEX v3, and opt-in streaming decoder
-- [android-helper/README.md](https://github.com/thursc/palmo/blob/main/android-helper/README.md): Protocol v3 and reproducible local build for `palmo-ui-daemon.dex`
+- [docs/realtime-architecture.md](https://github.com/thursc/palmo/blob/main/docs/realtime-architecture.md): Real-time phone-use architecture (Phases 1-5), resident `UiDaemon` DEX v3, smart settle and persistent shell
+- [android-helper/README.md](https://github.com/thursc/palmo/blob/main/android-helper/README.md): Protocol v3 and reproducible local build (Windows, Linux, macOS) for `palmo-ui-daemon.dex`
 - [docs/linux-server-24x7.md](https://github.com/thursc/palmo/blob/main/docs/linux-server-24x7.md): Dedicated 24/7 Linux host setup with `systemd` and user/network isolation
 - [AGENTS.md](https://github.com/thursc/palmo/blob/main/AGENTS.md): Contributor guidelines, mock-only test sandbox, and MIT license hygiene
 

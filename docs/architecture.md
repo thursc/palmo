@@ -1,6 +1,6 @@
 # Architecture
 
-Palmo is structured as a thin-adapter TypeScript application (Node.js `>= 24` LTS, Strict ESM) with all domain logic isolated under `src/core/`.
+Palmo is structured as a thin-adapter TypeScript application (Node.js `>= 24` LTS, Strict ESM) with all domain logic isolated under `src/core/`. This document describes `v0.5.0`.
 
 ## Layer Overview
 
@@ -12,7 +12,7 @@ src/
 │   ├── version.ts            # Package version shared by the CLI and MCP adapters
 │   ├── adb/
 │   │   ├── escape.ts         # Package/key/URL validation and POSIX shell escaping
-│   │   └── transport.ts      # AdbTransport, TangoAdbTransport (:5037), SerialQueue
+│   │   └── transport.ts      # AdbTransport, TangoAdbTransport (:5037), persistent shell, SerialQueue
 │   ├── guard/
 │   │   └── guard.ts          # Fail-closed strict/open UI guard, UiWindowContext, OEM protection
 │   ├── history/
@@ -31,7 +31,10 @@ src/
 │       ├── snapshot.ts       # XML UI pruner, compact formatter, UiSnapshotCache & TOCTOU guard
 │       ├── scrcpy.ts         # Optional scrcpy v3 fast-path, pinned SHA-256 sync, ffmpeg decoder
 │       ├── screenshot.ts     # On-demand PNG capture (scrcpy+ffmpeg or screencap) + native zlib resize
-│       └── actions.ts        # Batched UI actions, cache reuse, same-package transitions & ref checks
+│       ├── ui-daemon.ts      # Optional resident UiDaemon client & session manager
+│       ├── daemon/           # DEX verification, NDJSON client, sessions, tree mapping
+│       ├── actions.ts        # Batched UI actions, cache reuse, same-package transitions & ref checks
+│       └── actions/          # UI action submodules
 ├── cli/
 │   └── index.ts              # Thin CLI adapter ("palmo")
 └── mcp/
@@ -48,6 +51,7 @@ Static policy lists live in `policies/` (`sensitive-apps.yaml` and `oem-protecte
 - **Protocol:** `TangoAdbTransport` uses `@yume-chan/adb` and `@yume-chan/adb-server-node-tcp` (MIT) to talk over TCP to the official local Google ADB server (`127.0.0.1:5037`). This eliminates repeated `adb` process spawns and works identically on Windows, Linux, and macOS without native compilation.
 - **Bootstrap:** if `127.0.0.1:5037` is not running, Palmo attempts to start `PALMO_ADB_PATH` (or `adb` on `PATH`) and returns a structured `PalmoError` if unavailable.
 - **Device targeting:** `resolveDevice` resolves target serials with deterministic precedence — explicit `requestedSerial` (`--device` / MCP `device`) > trimmed non-empty `PALMO_DEVICE` > sole connected device — failing closed with `AMBIGUOUS_DEVICE` (listing each device's serial, state, and `model=` when available) when multiple devices are connected without a target. Discovery (`listEnrichedDevices` / `device_list`) always ignores `PALMO_DEVICE`, while `undoHistory` honors `PALMO_DEVICE` and rejects mismatched records with `DEVICE_MISMATCH`.
+- **Persistent shell:** sequential commands reuse one `shell,v2,raw` channel, each run in a subshell framed by unique stdout/stderr markers. Timeout, truncation, or loss of sync closes the channel and fails that command; nothing is replayed automatically after sending. Concurrent reads and `shellBinary` use isolated sessions. `PALMO_PERSISTENT_SHELL=off` disables reuse.
 - **Concurrency & Bounds:** mutating operations targeting the same device serial are serialized through an in-process `SerialQueue` (while explicit read-only/cleanup `allowConcurrent: true` calls—such as parallel `dumpsys` checks, `analyzeStorage` probes/scans, and post-flight temp XML `rm -f`—can overlap between sequential barriers on a coalesced ADB session). Shell invocations enforce timeouts and bounded output (`maxOutputBytes`). Binary streams (`screencap`) use `shellBinary` to avoid CRLF corruption, and APK installation transfers via ADB sync with temporary file cleanup in `finally`.
 - **Validation & Escaping:** `src/core/adb/escape.ts` enforces strict package name, `settings` namespace/key, and `http://`/`https://` URL validation (rejecting `tel:`, `sms:`, `ussd:`, and `intent://`) and applies POSIX single-quote escaping (`escapePosixArg`, `buildShellCommand`) to all shell arguments.
 

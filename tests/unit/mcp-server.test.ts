@@ -597,8 +597,10 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       const listed = await client.listTools();
       const names = listed.tools.map((tool) => tool.name);
 
+      expect(Buffer.byteLength(JSON.stringify(listed.tools))).toBeLessThan(15_000);
       expect(listed.tools).toHaveLength(10);
       expect(names).toEqual([...EXPECTED_SPEC_TOOL_NAMES]);
+      expect(listed.tools.find(tool => tool.name === "undo")?.description).toContain("batteryWhitelist (Doze)");
       const launch = listed.tools.find(tool => tool.name === "app_manage");
       const act = listed.tools.find(tool => tool.name === "ui_act");
       const inspect = listed.tools.find(tool => tool.name === "ui_snapshot");

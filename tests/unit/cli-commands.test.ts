@@ -1,3 +1,4 @@
+import * as uiSnapshot from "../../src/core/ui/snapshot.js";
 import { withGuardDumps } from "../helpers/guard-mock.js";
 import { createHash } from "node:crypto";
 import {
@@ -1149,6 +1150,85 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
     expect(helpRes.stdout).toContain("--actions <json|->");
     expect(helpRes.stdout).toContain("--actions-file <path>");
     expect(helpRes.stdout).toContain("--query");
+    for (const flag of ["--since-state-hash", "--delta", "--format", "--max-nodes", "--max-dimension", "PALMO_PERSISTENT_SHELL"]) {
+      expect(helpRes.stdout).toContain(flag);
+    }
+  });
+
+  function snapshotDeps() {
+    const transport: AdbTransport = {
+      listDevices: vi.fn(async () => [{ serial: "UI-001", state: "device" as const }]),
+      getDeviceProps: vi.fn(async () => ({})),
+      shell: vi.fn(withGuardDumps(async cmd => {
+        let stdout = "";
+        if (cmd.includes("dumpsys activity activities")) stdout = SAFE_ACTIVITIES;
+        if (cmd.includes("dumpsys window windows")) stdout = SAFE_WINDOWS;
+        if (cmd.includes("'cat'")) stdout = SAMPLE_UI_XML;
+        if (cmd.includes("'list' 'packages'")) stdout = "package:/data/app/notes/base.apk=com.example.notes\n";
+        if (cmd.includes("resolve-activity")) stdout = "com.example.notes/.MainActivity\n";
+        if (cmd.includes("'am' 'start'")) stdout = "Starting: Intent { }\n";
+        return { stdout, stderr: "", exitCode: 0, truncated: false };
+      })),
+      shellBinary: vi.fn(async () => ({
+        stdout: makePng(20, 40), stderr: "", exitCode: 0, truncated: false,
+      })),
+      enqueue: vi.fn(async (_serial, task) => task()),
+      close: vi.fn(async () => undefined),
+    };
+    return {
+      createTransport: () => transport, dataDir: createTempDataDir(), env: {},
+      snapshotCache: new uiSnapshot.UiSnapshotCache(),
+    };
+  }
+
+  it("resolves launch queries and settles on the launched package with strict privacy", async () => {
+    const capture = vi.spyOn(uiSnapshot, "captureSettledUiSnapshot");
+    try {
+      const deps = snapshotDeps();
+      const query = await runCli(["launch", "--query", "notes", "--then-snapshot", "--settle-timeout-ms=0", "--json"], deps);
+      expect(query.exitCode, query.stderr).toBe(0);
+      expect(JSON.parse(query.stdout)).toMatchObject({
+        packageName: "com.example.notes", matchedQuery: "notes",
+        snapshot: { format: "compact", serial: "UI-001", elementCount: 2 },
+      });
+      const byPackage = await runCli(["launch", "com.example.notes", "--then-snapshot"], deps);
+      expect(byPackage.exitCode, byPackage.stderr).toBe(0);
+      expect(byPackage.stdout).toContain("Snapshot: UI-001");
+      expect(capture.mock.calls.map(call => call[2]?.settleTimeoutMs)).toEqual([0, 5000]);
+      expect(capture.mock.calls[0]?.[2]).toMatchObject({
+        expectedPackage: "com.example.notes", guardOptions: { mode: "strict" },
+      });
+    } finally {
+      capture.mockRestore();
+    }
+  });
+
+  it("limits snap and act trees, formats full/compact and compares cached hashes", async () => {
+    const deps = snapshotDeps();
+    const full = await runCli(["snap", "--max-nodes", "1", "--format=full"], deps);
+    expect(full.exitCode, full.stderr).toBe(0);
+    const base = JSON.parse(full.stdout);
+    expect(base).toMatchObject({ elementCount: 1, elements: [{ ref: "e1" }] });
+    const diff = await runCli(["snap", "--max-nodes=1", "--delta", "--since-state-hash", base.stateHash], deps);
+    expect(JSON.parse(diff.stdout)).toMatchObject({ format: "delta", baseStateHash: base.stateHash });
+    const act = ["act", "--actions", '[{"type":"waitSettle","timeoutMs":0}]', "--then-snapshot", "--max-nodes=1"];
+    const changed = await runCli([...act, "--format", "delta", "--since-state-hash=" + base.stateHash], deps);
+    expect(changed.exitCode, changed.stderr).toBe(0);
+    expect(JSON.parse(changed.stdout).snapshot).toMatchObject({
+      format: "delta", baseStateHash: base.stateHash, totalElements: 1,
+    });
+    const compact = await runCli([...act, "--format=compact"], deps);
+    expect(JSON.parse(compact.stdout).snapshot).toMatchObject({ format: "compact", elementCount: 1 });
+    const miss = await runCli(["snap", "--since-state-hash", base.stateHash], snapshotDeps());
+    expect(JSON.parse(miss.stdout)).toMatchObject({ format: "compact", deltaFallback: "cache_miss" });
+  });
+
+  it("limits screenshot dimensions without upscaling", async () => {
+    for (const [flag, width, height] of [[["--max-dimension", "10"], 5, 10], [["--max-dimension=16384"], 20, 40]] as const) {
+      const shot = await runCli(["screenshot", ...flag, "--json"], snapshotDeps());
+      expect(shot.exitCode, shot.stderr).toBe(0);
+      expect(JSON.parse(shot.stdout)).toMatchObject({ width, height });
+    }
   });
 
   it("runs palmo snap, screenshot (--out and --json base64), and act (--expected-hash --then-snapshot) with strict/open/lock flags", async () => {
@@ -1446,6 +1526,25 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
       ["act", "--actions", "[]", "--json"],
       ["act", "--actions", '[{"type":"tap"}]', "--json"],
       ["snap", "--mode", "invalid", "--json"],
+      ["launch", "com.example.notes", "--query=notes", "--json"],
+      ["launch", "--query=", "--json"],
+      ["launch", "--query=notes", "--settle-timeout-ms=1", "--json"],
+      ["launch", "--query=notes", "--then-snapshot", "--settle-timeout-ms=10001", "--json"],
+      ["launch", "com.example.notes", "--then-snapshot", "--settle-timeout-ms=1", "--settle-timeout-ms=2", "--json"],
+      ["snap", "--format=xml", "--json"],
+      ["snap", "--format=delta", "--json"],
+      ["snap", "--delta", "--json"],
+      ["snap", "--since-state-hash=", "--json"],
+      ["snap", "--since-state-hash=abc", "--format=full", "--json"],
+      ["snap", "--max-dimension=1", "--json"],
+      ["act", "--actions", '[{"type":"waitSettle"}]', "--max-dimension=1", "--json"],
+      ["act", "--actions", '[{"type":"waitSettle"}]', "--format=compact", "--json"],
+      ["screenshot", "--max-nodes=2", "--json"],
+      ["screenshot", "--max-dimension=16385", "--json"],
+      ...["0", "1.5", "abc", "-1", "9007199254740992"].flatMap(value => [
+        ["screenshot", "--max-dimension=" + value, "--json"],
+        ["snap", "--max-nodes=" + value, "--json"],
+      ]),
       ["snap", "--out", "a.png", "--json"],
       ["snap", "--actions", "[]", "--json"],
       ["info", "--mode", "open", "--json"],

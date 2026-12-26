@@ -1,6 +1,6 @@
 # Real-Time Phone Use Architecture
 
-This document records the Phase 1 latency and reliability improvements delivered in `feat/realtime-phone-use`, alongside the Phase 2 roadmap for sub-50 ms UI tree reads and persistent video decoding without APK installation or root.
+This document records the Phase 1 latency and reliability improvements delivered in `feat/realtime-phone-use`, and the later phases that added a resident UI daemon and faster phone use without APK installation or root.
 
 ## Phase 1 (Delivered)
 
@@ -24,20 +24,17 @@ This document records the Phase 1 latency and reliability improvements delivered
 
 ## Phase 2 (Delivered & Verified on Android 17 / SDK 37)
 
-To move beyond the structural floor of `uiautomator dump` + `cat` + `rm` (~1–3 s per snapshot) and per-frame `ffmpeg` process spawns, Phase 2 delivers the minimal on-device daemon pattern popularized by [`hridaya423/phonedriver`](https://github.com/hridaya423/phonedriver) — with **no APK install** and **no root** — plus a persistent `open`-mode H.264 decoder:
+To move beyond the structural floor of `uiautomator dump` + `cat` + `rm` (~1–3 s per snapshot) and per-frame `ffmpeg` process spawns, Phase 2 delivers the minimal on-device daemon pattern popularized by [`hridaya423/phonedriver`](https://github.com/hridaya423/phonedriver) — with **no APK install** and **no root**:
 
 ```text
 Palmo MCP/CLI (Node.js)
   │
-  ├── ADB shell / sync ────────────► app_process (minimal pinned DEX in /data/local/tmp/palmo-ui-daemon.dex)
-  │                                    ├── Resident UiAutomation
-  │                                    │     • FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES
-  │                                    │     • Runtime-probed clearCache() before reads
-  │                                    │     • Password text redaction on-device & in Node.js
-  │                                    └── NDJSON over stdin/stdout (clean exit on EOF/quit)
-  │
-  └── scrcpy v3 video stream ───────► Persistent H.264 decoder (open mode only)
-                                       (strict mode: fresh frame + pre/post guard before one-shot decode)
+  └── ADB shell / sync ────────────► app_process (minimal pinned DEX in /data/local/tmp/palmo-ui-daemon.dex)
+                                       ├── Resident UiAutomation
+                                       │     • FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES
+                                       │     • Runtime-probed clearCache() before reads
+                                       │     • Password text redaction on-device & in Node.js
+                                       └── NDJSON over stdin/stdout (clean exit on EOF/quit)
 ```
 
 ### Delivered Components
@@ -50,12 +47,6 @@ Palmo MCP/CLI (Node.js)
    - Resolves `PALMO_UI_DAEMON` (`auto` default, `on`, `off`), `PALMO_UI_DAEMON_PATH`, and optional/pinned SHA-256 verification (`PALMO_UI_DAEMON_SHA256` or `.sha256` sidecar).
    - Idempotently pushes `/data/local/tmp/palmo-ui-daemon.dex` (checks remote `sha256sum` first, invalidates cached SHA on spawn/handshake failure), keeps one warm session per serial with automatic idle release (`DEFAULT_UI_DAEMON_IDLE_TIMEOUT_MS = 30_000`, `.unref()`), converts nodes into the exact `UiSnapshot` / `e1..eN` / `stateHash` schema with post-filter `maxNodes` + faithful `truncated` propagation and defense-in-depth `password` redaction (`text` and `contentDesc`), and enforces strict timeouts + EOF/kill teardown.
    - Integrated into `captureUiSnapshot`, `runUiActions`, CLI (`snap`/`act`), and MCP (`ui_snapshot`/`ui_act`) with transparent fallback to `uiautomator dump` on missing/corrupt/failing daemon — while keeping `strict` pre-flight and post-flight `assertUiAllowed` checks inviolable (never falling back on `POLICY_BLOCKED`).
-3. **Persistent H.264 Decoder (`src/core/ui/video-decoder.ts`, `src/core/ui/scrcpy.ts`):**
-   - `PngStreamFramer` parses exact PNG chunk lengths and zero-length `IEND` boundaries with strict `maxBufferBytes` limits.
-   - `PersistentH264Decoder` is **disabled by default** (opt-in via `PALMO_PERSISTENT_DECODER=on` or `persistentDecoder: true`) until live `scrcpy` + `ffmpeg` pipe flushing is verified, because real `ffmpeg` on an open raw H.264 pipe may buffer packets instead of emitting PNGs immediately.
-   - When explicitly enabled in `open` mode, sends SPS/PPS once and incremental P-frame packets thereafter, counts `expectedFrames` so only the newest PNG resolves (no stale frame leakage), recreates the decoder on SPS/PPS `configVersion` change (rotation), guards packet-count advancement against mid-decode keyframe/config races, caps the persistent attempt sub-budget (`min(1_500 ms, 40% of remaining)`) so one-shot `decodeVideoBufferToPngWithFfmpeg` fallback always receives real time, and shuts down cleanly (`SIGTERM` → `SIGKILL`).
-   - **Strict mode lock:** never instantiated or invoked when `requireFresh`, `!retainIdleFrames`, or `beforeDecode` is active.
-
 ### Windows ~5 s CLI Latency Diagnosis (Empirical)
 
 Measurements against a live Android 17 (SDK 37) device with Platform Tools `37.0.1-15733141` on Windows showed **no IPv6/handle bug in `TangoAdbTransport` or `src/cli/`**:
@@ -90,7 +81,20 @@ To build and install `palmo-ui-daemon.dex` locally (JDK 17+ and Android SDK `pla
 powershell -NoProfile -ExecutionPolicy Bypass -File android-helper\build-dex.ps1
 ```
 
+On Linux and macOS:
+
+```bash
+bash android-helper/build-dex.sh
+```
+
 ## Phase 5 (v0.5.0 — Real-Time Feel)
+
+### Removals and cleanup
+
+- The experimental persistent H.264 decoder from Phase 2 (`src/core/ui/video-decoder.ts`, `PALMO_PERSISTENT_DECODER`) was removed. It was opt-in and was never validated against a live `scrcpy` + `ffmpeg` pipe. `scrcpy` screenshots use one-shot decoding.
+- The UI daemon client (`ui-daemon.ts`) and UI actions (`actions.ts`) were split into submodules without changing their public signatures.
+- `android-helper/build-dex.sh` builds the DEX on Linux and macOS, alongside `build-dex.ps1` on Windows. The npm package ships `android-helper/` sources and scripts, never a built DEX.
+- The MCP `tools/list` payload was trimmed from 19,599 to 14,042 bytes, and the CLI gained matching `launch`, `snap` and `act` options.
 
 ### Smart settle
 

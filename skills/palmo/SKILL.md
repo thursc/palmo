@@ -83,6 +83,7 @@ Without MCP active, the exact same workflows run directly from the CLI with stru
 palmo devices --json
 palmo diag --device <serial> --json
 palmo apps --device <serial> --user --query maps --json
+palmo launch --device <serial> --query maps --then-snapshot --json
 palmo debloat --device <serial> --dry-run --json
 palmo storage analyze --device <serial> --json
 palmo snap --device <serial> --compact --json
