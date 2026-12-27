@@ -12,7 +12,8 @@ src/
 │   ├── version.ts            # Package version shared by the CLI and MCP adapters
 │   ├── adb/
 │   │   ├── escape.ts         # Package/key/URL validation and POSIX shell escaping
-│   │   └── transport.ts      # AdbTransport, TangoAdbTransport (:5037), persistent shell, SerialQueue
+│   │   ├── transport.ts      # Public facade for AdbTransport, TangoAdbTransport (:5037) & SerialQueue
+│   │   └── transport/        # Persistent shell, binary shell, streams, server bootstrap, sync & sessions
 │   ├── guard/
 │   │   ├── guard.ts          # Public facade for fail-closed strict/open UI guard & OEM protection
 │   │   └── *.ts              # Policies, dumpsys parsers, window context, transitions, command privacy
@@ -28,12 +29,15 @@ src/
 │   │   ├── apps.ts           # listApps (--user 0, query), compact list, install/launch/stop/openUrl
 │   │   └── debloat.ts        # Safe UAD-ng debloat planner/executor with anti-bootloop & undo
 │   ├── profiles/
-│   │   └── profiles.ts       # Strict YAML ProfileSchema, loadProfile, applyProfile, verifyProfile
+│   │   ├── profiles.ts       # Public facade for YAML ProfileSchema, loadProfile, applyProfile & verifyProfile
+│   │   └── *.ts              # Schema, loader, state probes, planners, transactional apply & verify
 │   ├── storage/
-│   │   └── storage.ts        # Sandboxed /sdcard analysis, listing, reversible trash & move
+│   │   ├── storage.ts        # Public facade for sandboxed /sdcard analysis, listing, trash & move
+│   │   └── *.ts              # Path policy, MediaStore/diskstats/du analyzers, parsers & mutations
 │   └── ui/
 │       ├── action-contract.ts # Shared CLI <-> MCP UI limits and snapshot/delta validation rules
-│       ├── snapshot.ts       # XML UI pruner, compact formatter, UiSnapshotCache & TOCTOU guard
+│       ├── snapshot.ts       # Public facade for UI snapshots, compact/delta formatters & cache
+│       ├── snapshot/         # XML parser, readiness, cache, compact/delta, capture & settle submodules
 │       ├── scrcpy.ts         # Public facade for optional scrcpy v3 fast-path & pinned SHA-256 sync
 │       ├── scrcpy/           # Protocol, display, keycodes, ffmpeg, download, sync, session & manager
 │       ├── screenshot.ts     # On-demand PNG capture (scrcpy+ffmpeg or screencap) + native zlib resize
