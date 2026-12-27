@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-26
+
+### Added
+- **Focused-field `typeInto` for single-turn search batches:** `typeInto` in `ui_act` now accepts omitting both `ref` and `textMatch` to type directly into the single live `editable && enabled && focused` element (fail-closed: `ELEMENT_NOT_FOUND` / `target_disappeared` on `0` focused fields, `UI_ACTION_FAILED` on `>1`), allowing `[tapText("Search"), waitSettle, typeInto({ text: "...", submit: true })]` to complete in 1 turn.
+
+### Changed
+- **Faster `strict` guard on idle persistent shell (`src/core/adb/transport/`, `src/core/guard/`):** `checkUiAccess` reuses an idle `PersistentShell` via a synchronous `#busyShells` mutex with automatic one-shot fallback (zero deadlock inside `SerialQueue` `enqueue`, preserving `PALMO_PERSISTENT_SHELL=off`, 64-bit nonce framing, and the `8 MiB` cap).
+- **Event-driven `scrollToText` settle (`src/core/ui/actions/taps.ts`, `src/core/ui/snapshot/`):** uses `UiDaemon` `wait_settle` (`quietMs: 120`, `settleTimeoutMs <= 600`, `waitForReady: false`) when available, returning early only on confirmed daemon stability with transparent fallback to the stability loop.
+- **Cold-start setup/ping budget separation (`src/core/ui/daemon/manager.ts`, `adb-session.ts`):** separates finite initial `.dex` push + `app_process` spawn budget (`10 s` default) from the `ping` RPC timeout, preventing false `UI_DAEMON_TIMEOUT` on cold ADB wakeups (verified on Samsung Galaxy S21 FE / Android 16).
+- **Full codebase modularization & code hygiene (`brianbell-x/codehygiene --pack behavioral --check` clean, zero behavior changes):** split all 8 remaining large files (`src/cli/index.ts`, `src/core/ui/scrcpy.ts`, `src/core/guard/guard.ts`, `src/mcp/server.ts`, `src/core/adb/transport.ts`, `src/core/storage/storage.ts`, `src/core/profiles/profiles.ts`, `src/core/ui/snapshot.ts`) into cohesive submodules behind stable public facades (`10` MCP tools intact, `tools/list` = `14,366 bytes`, `842/842` unit tests green).
+- **Live dual-device verification (blind 3-app cold-start, `Helium high`, `0` errors, `0` screenshots):**
+  - **POCO X7 Pro (Android 17 / HyperOS 4):** `102.10 s` / `20` calls (`v0.4.0`) → `68.81 s` / `12` calls (`v0.6.1`) → **`63.00 s` / `10` calls (`v0.7.0`, `-38.3%` time & `-50%` calls vs `v0.4.0`)**.
+  - **Galaxy S21 FE (Android 16 / One UI 8.0):** `104.97 s` / `16` calls (`v0.6.1`) → **`88.06 s` / `12` calls (`v0.7.0`, `-16.1%` time & `-25%` calls; warm `UiDaemon` tree `45–55 ms`)**.
+
 ## [0.6.1] - 2026-12-26
 
 ### Added
@@ -166,7 +180,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Android 16/17 compatibility for activity/window focus metadata parsing, Toybox `du` per-directory sizing, OEM `settings list` keys, `appops` `Default` mode, and benign `am start` warnings.
 - Automatic fallback to standard ADB when `scrcpy` startup fails under `--driver auto`.
 
-[Unreleased]: https://github.com/thursc/palmo/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/thursc/palmo/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/thursc/palmo/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/thursc/palmo/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/thursc/palmo/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/thursc/palmo/compare/v0.5.0...v0.5.1

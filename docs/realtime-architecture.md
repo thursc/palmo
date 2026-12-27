@@ -106,7 +106,7 @@ The ten MCP tools guide single-device clients directly to `app_manage({ action: 
 
 ### Persistent shell
 
-`TangoAdbTransport` reuses a `shell,v2,raw` channel for sequential commands. Each command runs in a subshell with unique markers on stdout and stderr. Timeout, truncation or loss of synchronization closes the channel and fails the command. The transport never retries automatically after sending. Concurrent guard reads and `shellBinary` retain isolated sessions. Set `PALMO_PERSISTENT_SHELL=off` to disable reuse.
+`TangoAdbTransport` reuses a `shell,v2,raw` channel for sequential commands (and idle persistent shells for `strict` guard reads via a synchronous `#busyShells` mutex with automatic one-shot fallback, preventing deadlocks inside `SerialQueue`). Each command runs in a subshell with unique markers on stdout and stderr. Timeout, truncation or loss of synchronization closes the channel and fails the command. The transport never retries automatically after sending. Busy concurrent reads and `shellBinary` retain isolated sessions. Set `PALMO_PERSISTENT_SHELL=off` to disable reuse.
 
 ### Guarded compound actions
 
@@ -120,9 +120,15 @@ CLI and MCP share the same action limits and snapshot validation. Use `palmo sna
 
 UiDaemon uses prefetch on API 33+, clips bounds, selects relevant windows (caching verified SystemUI bar IDs to skip redundant `getRoot()` IPCs), and exposes `errorText`, `paneTitle` and `heading` when available. `wait_settle` and `assessUiReadiness` treat multi-wrapper empty splash screens and textless skeletons as not ready yet, `app_manage(launch)` confirms guarded `expectedPackage` transitions into `snapshotCache`, and trailing `waitSettle`/`tapAndWaitChange` captures are reused directly for `thenSnapshot: true`. A stale `ref` can recover only with a unique compatible match. On `details.reason` of `target_disappeared`, `target_shifted` or `target_occupied`, capture a fresh tree and reassess the target before acting.
 
-### Live Blind 3-App Cold-Start Progression (POCO X7 Pro, Android 17, `Helium high`)
+### Live Blind 3-App Cold-Start Progression (`Helium high`)
 
+**POCO X7 Pro (Android 17 / HyperOS 4):**
 - `v0.4.0`: `102.10 s` · `20` tool calls
 - `v0.5.0`: `98.85 s` · `14` tool calls
 - `v0.6.0`: `86.61 s` · `17` tool calls
-- **`v0.6.1`:** **`68.81 s`** · **`12` tool calls** · **`0` errors** · **`0` screenshots** (`-32.6%` vs `v0.4.0`)
+- `v0.6.1`: `68.81 s` · `12` tool calls · `0` errors · `0` screenshots
+- **`v0.7.0`:** **`63.00 s`** · **`10` tool calls** · **`0` errors** · **`0` screenshots** (`-38.3%` time & `-50%` calls vs `v0.4.0`)
+
+**Samsung Galaxy S21 FE (Android 16 / One UI 8.0):**
+- `v0.6.1`: `104.97 s` · `16` tool calls
+- **`v0.7.0`:** **`88.06 s`** · **`12` tool calls** · **`0` errors** · **`0` screenshots** (`-16.1%` time & `-25%` calls vs `v0.6.1`; warm `UiDaemon` tree `45–55 ms`)
