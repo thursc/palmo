@@ -1578,6 +1578,8 @@ export interface CaptureSettledUiSnapshotOptions extends CaptureUiSnapshotOption
 export interface SettledUiSnapshotWithContext extends UiSnapshotWithContext {
   readonly settleAbortedByError: boolean;
   readonly usedDaemonWaitSettle: boolean;
+  /** Only a confirmed, non-timeout daemon response establishes event-driven stability. */
+  readonly daemonSettled?: boolean;
 }
 
 function doesWindowContextMatchPackage(
@@ -1703,11 +1705,13 @@ export async function captureSettledUiSnapshotInQueue(
           contextChangedDuringCapture: boolean;
           settleAbortedByError: boolean;
           usedDaemonWaitSettle: boolean;
+          daemonSettled: boolean;
         } = {
           snapshot,
           contextChangedDuringCapture,
           settleAbortedByError: false,
           usedDaemonWaitSettle: true,
+          daemonSettled: daemonSettle.settled === true && daemonSettle.timedOut !== true,
         };
         if (windowContext !== undefined) {
           result.windowContext = windowContext;

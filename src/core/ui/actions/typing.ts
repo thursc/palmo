@@ -19,7 +19,7 @@ import { resolveUiDaemonMode } from "../ui-daemon.js";
 import { type UiAction } from "./types.js";
 import { INPUT_FAILURE_RE, buildInputTextCommand, assertInputCommandSucceeded } from "./input.js";
 import {
-  findUiTextMatches, findValidFocusedEditable, isCompatibleRefTarget, resolveFocusedEditable,
+  findUiTextMatches, findValidFocusedEditable, resolveFocusedEditable,
   type TargetFailureDetails,
 } from "./targeting.js";
 import { type BatchContext } from "./context.js";
@@ -364,7 +364,7 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
     return { target, focusedEditable };
   };
 
-  const readFocusedField = async (i: number): Promise<UiElement> => {
+  const readFocusedField = async (i: number, previous?: UiElement): Promise<UiElement> => {
     const { snapshot } = await captureLiveSemanticSnapshot(i, "typeInto");
     if (!state.hasMutated && expectedStateHash !== undefined &&
         (snapshot.stateHash !== expectedStateHash || snapshot.rotation !== state.initialSnapshot?.rotation)) {
@@ -374,7 +374,7 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
         retryable: true,
       });
     }
-    return resolveFocusedEditable(snapshot.elements, i);
+    return resolveFocusedEditable(snapshot.elements, i, previous);
   };
 
   const typeInto = async (i: number, action: Extract<UiAction, { type: "typeInto" }>): Promise<void> => {
@@ -388,11 +388,7 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
       ({ target, focusedEditable } = await focusTarget(i, action));
     }
 
-    if (action.clearFirst === true) {
-      await clearFocusedField(i, focusedEditable);
-      state.mutated();
-    }
-
+    // Resolve cold connections and any auto fallback before destructive input.
     await ensureGuardFresh(i, "typeInto", action.ref, true);
     const textResult = await acquireScrcpySession(i, "typeInto", {
       allowSamePackageTransition: true,
@@ -400,16 +396,15 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
     if (textResult.reconnected) {
       await ensureGuardFresh(i, "typeInto", action.ref, true);
       if (useFocus) {
-        const current = await readFocusedField(i);
-        if (!isCompatibleRefTarget(target, current)) {
-          throw new PalmoError({
-            code: "STALE_UI_STATE",
-            message: `Focused field changed during scrcpy reconnect in step ${i + 1} (typeInto).`,
-            retryable: true,
-          });
-        }
-        target = current;
+        target = await readFocusedField(i, target);
+        focusedEditable = target;
       }
+    }
+
+    if (action.clearFirst === true) {
+      await clearFocusedField(i, focusedEditable);
+      state.mutated();
+      await ensureGuardFresh(i, "typeInto", action.ref, true);
     }
 
     let stepCommand: string;

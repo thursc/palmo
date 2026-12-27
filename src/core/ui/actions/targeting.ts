@@ -250,8 +250,17 @@ function isSamePreFocusedEditable(
   return false;
 }
 
-export function resolveFocusedEditable(elements: readonly UiElement[], stepIndex: number): UiElement {
+export function resolveFocusedEditable(
+  elements: readonly UiElement[], stepIndex: number, previous?: UiElement,
+): UiElement {
   const focused = elements.filter(el => el.editable && el.enabled && el.focused);
+  if (previous && (focused.length !== 1 || !isCompatibleRefTarget(previous, focused[0]!))) {
+    throw new PalmoError({
+      code: "STALE_UI_STATE",
+      message: `Focused field changed during scrcpy reconnect in step ${stepIndex + 1} (typeInto).`,
+      retryable: true,
+    });
+  }
   if (focused.length === 0) {
     throw new PalmoError({
       code: "ELEMENT_NOT_FOUND",

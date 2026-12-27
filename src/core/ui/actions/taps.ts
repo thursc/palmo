@@ -25,16 +25,16 @@ export function createTaps(ctx: BatchContext, guards: Guards, driver: Driver, se
       const settled = await captureSettledUiSnapshotInQueue(ctx.transport, ctx.device.serial, {
         ...ctx.snapshotOpts,
         quietMs: 120,
-        settleTimeoutMs: Math.min(options.timeoutMs ?? 600, 600),
+        settleTimeoutMs: Math.max(1, Math.floor(Math.min(options.timeoutMs ?? 600, 600))),
         waitForReady: false,
         ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
       });
       acceptSemanticCapture(settled, i, action.type);
-      if (settled.usedDaemonWaitSettle && !settled.settleAbortedByError) {
+      if (settled.usedDaemonWaitSettle && !settled.settleAbortedByError && settled.daemonSettled === true) {
         state.guardFresh = true;
         return settled;
       }
-      // Generic polling can time out with a moving target. Verify its bounds below.
+      // A timeout, disabled events or generic polling can leave the target in motion.
     }
     let previous: UiSnapshotWithContext | undefined;
     let previousSignature: string | undefined;

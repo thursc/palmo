@@ -4292,6 +4292,61 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
     expect(state.reads).toBe(3);
   });
 
+  it.each(["auto", "scrcpy"] as const)("resolves a cold %s connection failure before clearing focus", async driver => {
+    const { transport, inputs } = makeDevice(SEARCH);
+    const sessionFactory = vi.fn(async () => {
+      throw new PalmoError({ code: "SCRCPY_SESSION_ERROR", message: "connection failed", retryable: true });
+    });
+    const scrcpyManager = new ScrcpySessionManager({ dataDir: createTempDataDir(), env: {}, sessionFactory });
+    onTestFinished(() => scrcpyManager.closeAll());
+    const run = runUiActions(transport, "PIX-001", {
+      actions: [{ type: "typeInto", text: "ABC", clearFirst: true }], driver, scrcpyManager,
+    });
+    if (driver === "auto") {
+      await expect(run).resolves.toMatchObject({ driver: "adb" });
+      expect(inputs).toEqual([
+        "'input' 'keycombination' 'KEYCODE_CTRL_LEFT' 'KEYCODE_A'",
+        "'input' 'keyevent' 'KEYCODE_DEL'", "'input' 'text' 'ABC'",
+      ]);
+    } else {
+      await expect(run).rejects.toMatchObject({ code: "SCRCPY_SESSION_ERROR" });
+      expect(inputs).toEqual([]);
+    }
+    expect(sessionFactory).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["changed", SEARCH_XML.replace("id/query", "id/other")],
+    ["lost", SEARCH_XML.replace('focused="true"', 'focused="false"')],
+    ["ambiguous", SEARCH_XML.replace("</hierarchy>", '<node class="android.widget.EditText" bounds="[10,300][500,400]" focused="true" editable="true" enabled="true" /></hierarchy>')],
+    ["unchanged", SEARCH_XML],
+  ])("revalidates %s focus before clearing and redacts typing errors", async (scenario, xml) => {
+    const { transport, inputs, state } = makeDevice(SEARCH);
+    const type = vi.fn(async (text: string) => { throw new Error(text); });
+    const scrcpyManager = new ScrcpySessionManager({
+      dataDir: createTempDataDir(), env: {},
+      sessionFactory: async () => {
+        state.screen = { ...SEARCH, xml };
+        return { serial: "PIX-001", isOpen: true, tap: noSleep, swipe: noSleep, key: noSleep, close: noSleep, type };
+      },
+    });
+    onTestFinished(() => scrcpyManager.closeAll());
+    const run = runUiActions(transport, "PIX-001", {
+      actions: [{ type: "typeInto", text: "private-password", clearFirst: true }],
+      driver: "scrcpy", scrcpyManager,
+    });
+    if (scenario === "unchanged") {
+      await expect(run).rejects.toMatchObject({
+        code: "SCRCPY_SESSION_ERROR", message: expect.not.stringContaining("private-password"),
+      });
+      expect(type).toHaveBeenCalledOnce();
+    } else {
+      await expect(run).rejects.toMatchObject({ code: "STALE_UI_STATE" });
+      expect(inputs).toEqual([]);
+      expect(type).not.toHaveBeenCalled();
+    }
+  });
+
   it("reuses waitSettle for focused typing and permits navigation after submit", async () => {
     const { transport, inputs, state } = makeDevice(HOME, {
       onInput: cmd => cmd.includes("'ENTER'") ? OTHER_APP : SEARCH,
@@ -5312,7 +5367,7 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
       ],
     });
 
-  it.each([300, 1500])("uses a single event-driven capture after a swipe (timeout %i)", async timeoutMs => {
+  it.each([300, 300.5, 1500])("uses a single event-driven capture after a swipe (timeout %s)", async timeoutMs => {
     const waitSettle = vi.fn(settledHome);
     const captureTree = vi.fn(async () => { throw new Error("initial XML fallback"); });
     const uiDaemonManager = { isAvailable: async () => true, waitSettle, captureTree } as unknown as UiDaemonManager;
@@ -5323,13 +5378,35 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
       uiDaemonManager, timeoutMs, sleep,
     });
     expect(waitSettle).toHaveBeenCalledExactlyOnceWith(transport, "PIX-001", {
-      timeoutMs: Math.min(timeoutMs, 600), quietMs: 120, includeInvisible: false,
-      rpcTimeoutMs: Math.min(timeoutMs, 600) + 2000,
+      timeoutMs: Math.floor(Math.min(timeoutMs, 600)), quietMs: 120, includeInvisible: false,
+      rpcTimeoutMs: Math.floor(Math.min(timeoutMs, 600)) + 2000,
     });
     expect(captureTree).toHaveBeenCalledTimes(1);
     expect(state.reads).toBe(1);
     expect(inputs[1]).toBe("'input' 'tap' '520' '560'");
     expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { timedOut: true, settled: true, eventsEnabled: true },
+    { timedOut: false, settled: false, eventsEnabled: false },
+  ])("never taps a moving target after an unconfirmed settle %j", async flags => {
+    const { transport, inputs, state } = makeDevice(RESULTS);
+    const waitSettle = vi.fn(async () => ({ ...await settledHome(), ...flags }));
+    const uiDaemonManager = {
+      isAvailable: async () => true, waitSettle,
+      captureTree: async () => { throw new Error("use XML"); },
+    } as unknown as UiDaemonManager;
+    let y = 500;
+    await expect(runUiActions(transport, "PIX-001", {
+      actions: [{ type: "scrollToText", text: "Busca", tapOnFound: true }],
+      uiDaemonManager, timeoutMs: 300, sleep: async () => {
+        y -= 50;
+        state.screen = { ...HOME, xml: HOME_XML.replace("500]", y + "]").replace("620]", (y + 120) + "]") };
+      },
+    })).rejects.toMatchObject({ code: "STALE_UI_STATE", details: { reason: "target_shifted" } });
+    expect(waitSettle).toHaveBeenCalledOnce();
+    expect(inputs).toEqual([expect.stringContaining("'swipe'")]);
   });
 
   it("rejects a package switch during event-driven scroll before tapping", async () => {
