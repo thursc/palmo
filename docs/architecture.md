@@ -14,11 +14,15 @@ src/
 │   │   ├── escape.ts         # Package/key/URL validation and POSIX shell escaping
 │   │   └── transport.ts      # AdbTransport, TangoAdbTransport (:5037), persistent shell, SerialQueue
 │   ├── guard/
-│   │   └── guard.ts          # Fail-closed strict/open UI guard, UiWindowContext, OEM protection
+│   │   ├── guard.ts          # Public facade for fail-closed strict/open UI guard & OEM protection
+│   │   └── *.ts              # Policies, dumpsys parsers, window context, transitions, command privacy
 │   ├── history/
 │   │   └── history.ts        # HistoryStore (PALMO_DATA_DIR/history/<id>.json) & reverse undo
 │   ├── diag/
-│   │   └── diagnostics.ts    # Enriched device listing, info, and structured diagnostics
+│   │   ├── diagnostics.ts    # Enriched device listing, info, and structured diagnostics
+│   │   └── doctor.ts         # Local readiness checks (Node, ADB, devices, scrcpy, UiDaemon SHA-256)
+│   ├── mcp-install/
+│   │   └── installer.ts      # Safe atomic MCP config preview/installer (Antigravity, Claude, Codex, Cursor)
 │   ├── apps/
 │   │   ├── uad.ts            # External UAD-ng catalog sync/load (zod-validated, outside Git)
 │   │   ├── apps.ts           # listApps (--user 0, query), compact list, install/launch/stop/openUrl
@@ -28,18 +32,23 @@ src/
 │   ├── storage/
 │   │   └── storage.ts        # Sandboxed /sdcard analysis, listing, reversible trash & move
 │   └── ui/
+│       ├── action-contract.ts # Shared CLI <-> MCP UI limits and snapshot/delta validation rules
 │       ├── snapshot.ts       # XML UI pruner, compact formatter, UiSnapshotCache & TOCTOU guard
-│       ├── scrcpy.ts         # Optional scrcpy v3 fast-path, pinned SHA-256 sync, ffmpeg decoder
+│       ├── scrcpy.ts         # Public facade for optional scrcpy v3 fast-path & pinned SHA-256 sync
+│       ├── scrcpy/           # Protocol, display, keycodes, ffmpeg, download, sync, session & manager
 │       ├── screenshot.ts     # On-demand PNG capture (scrcpy+ffmpeg or screencap) + native zlib resize
-│       ├── ui-daemon.ts      # Optional resident UiDaemon client & session manager
+│       ├── ui-daemon.ts      # Optional resident UiDaemon client & session manager facade
 │       ├── daemon/           # DEX verification, NDJSON client, sessions, tree mapping
-│       ├── actions.ts        # Batched UI actions, cache reuse, same-package transitions & ref checks
-│       └── actions/          # UI action submodules
+│       ├── actions.ts        # Public facade for batched UI actions
+│       └── actions/          # UI action submodules (targeting, self-healing, taps, typing, scroll, waits)
 ├── cli/
-│   └── index.ts              # Thin CLI adapter ("palmo")
+│   ├── index.ts              # Thin CLI entrypoint ("palmo")
+│   └── *.ts                  # Args, help, validation, formatters, and command handlers
 └── mcp/
-    ├── server.ts             # Thin MCP server registering exactly 10 tools
-    └── index.ts              # stdio-only entrypoint ("palmo mcp")
+    ├── server.ts             # Thin MCP server facade registering exactly 10 tools
+    ├── index.ts              # stdio-only entrypoint ("palmo mcp")
+    ├── schemas/              # Zod input schemas shared across the 10 MCP tools
+    └── tools/                # Per-domain MCP tool handlers (device, apps, debloat/profiles, storage, undo, ui)
 ```
 
 Static policy lists live in `policies/` (`sensitive-apps.yaml` and `oem-protected.yaml`). Example device profiles live in `profiles/examples/`, while personal profiles belong in `profiles/local/` (gitignored).
