@@ -1,3 +1,4 @@
+import { PalmoError } from "../../types.js";
 import { type UiBounds, type UiElement, type UiPoint, type UiSnapshot } from "../snapshot.js";
 import { type UiAction } from "./types.js";
 
@@ -247,6 +248,26 @@ function isSamePreFocusedEditable(
     }
   }
   return false;
+}
+
+export function resolveFocusedEditable(elements: readonly UiElement[], stepIndex: number): UiElement {
+  const focused = elements.filter(el => el.editable && el.enabled && el.focused);
+  if (focused.length === 0) {
+    throw new PalmoError({
+      code: "ELEMENT_NOT_FOUND",
+      message: `No enabled editable field has focus in step ${stepIndex + 1} (typeInto).`,
+      retryable: true,
+      details: { reason: "target_disappeared", stepIndex, actionType: "typeInto" } satisfies TargetFailureDetails,
+    });
+  }
+  if (focused.length > 1) {
+    throw new PalmoError({
+      code: "UI_ACTION_FAILED",
+      message: `Multiple enabled editable fields have focus in step ${stepIndex + 1} (typeInto).`,
+      retryable: true,
+    });
+  }
+  return focused[0]!;
 }
 
 export function findValidFocusedEditable(

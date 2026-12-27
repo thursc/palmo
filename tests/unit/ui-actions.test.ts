@@ -3444,7 +3444,8 @@ describe("semantic UI actions: tapText, typeInto, waitForText & daemon wait_sett
     expect(
       UiActionSchema.safeParse({ type: "typeInto", text: "pizza", ref: "e1", textMatch: "Buscar" }).success,
     ).toBe(false);
-    expect(UiActionSchema.safeParse({ type: "typeInto", text: "pizza" }).success).toBe(false);
+    expect(UiActionSchema.safeParse({ type: "typeInto", text: "pizza" }).success).toBe(true);
+    expect(UiActionSchema.safeParse({ type: "typeInto", text: "pizza", exact: false }).success).toBe(false);
     expect(
       UiActionSchema.safeParse({ type: "typeInto", text: "pizza", ref: "e1", exact: true }).success,
     ).toBe(false);
@@ -4270,6 +4271,78 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
   }
 
   const noSleep = async (): Promise<void> => undefined;
+
+  it("types into the unique focused field without another tap and settles after submit", async () => {
+    const { transport, inputs, state } = makeDevice(SEARCH, {
+      onInput: cmd => cmd.includes("'ENTER'") ? RESULTS : undefined,
+    });
+    const result = await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "typeInto", text: "ABC", clearFirst: true, submit: true }],
+      thenSnapshot: true, sleep: noSleep,
+    });
+    expect(inputs).toEqual([
+      "'input' 'keycombination' 'KEYCODE_CTRL_LEFT' 'KEYCODE_A'",
+      "'input' 'keyevent' 'KEYCODE_DEL'",
+      "'input' 'text' 'ABC'",
+      "'input' 'keyevent' 'ENTER'",
+    ]);
+    expect(result.steps).toEqual([{ index: 0, type: "typeInto", ref: "e1",
+      command: "'input' 'text' <redacted>+'input' 'keyevent' 'ENTER'" }]);
+    expect(result.snapshot?.elements[0]?.text).toBe("Resultado Big Mac");
+    expect(state.reads).toBe(3);
+  });
+
+  it("reuses waitSettle for focused typing and permits navigation after submit", async () => {
+    const { transport, inputs, state } = makeDevice(HOME, {
+      onInput: cmd => cmd.includes("'ENTER'") ? OTHER_APP : SEARCH,
+    });
+    await runUiActions(transport, "PIX-001", {
+      actions: [
+        { type: "tapText", text: "Busca" }, { type: "waitSettle" },
+        { type: "typeInto", text: "lo-fi hip hop", submit: true }, { type: "waitSettle" },
+      ], sleep: noSleep,
+    });
+    expect(inputs).toEqual(["'input' 'tap' '520' '560'", "'input' 'text' 'lo-fi%ship%shop'", "'input' 'keyevent' 'ENTER'"]);
+    expect(state.reads).toBe(5); // One tapText read and two samples per waitSettle.
+  });
+
+  it.each([
+    [SEARCH_XML.replace('focused="true"', 'focused="false"'), "ELEMENT_NOT_FOUND"],
+    [SEARCH_XML.replace('enabled="true"', 'enabled="false"'), "ELEMENT_NOT_FOUND"],
+    [SEARCH_XML.replace("</hierarchy>", '<node class="android.widget.EditText" bounds="[10,300][500,400]" focused="true" editable="true" enabled="true" /></hierarchy>'), "UI_ACTION_FAILED"],
+  ])("blocks focused typing before any input on %s", async (xml, code) => {
+    const { transport, inputs } = makeDevice({ ...SEARCH, xml });
+    await expect(runUiActions(transport, "PIX-001", {
+      actions: [{ type: "typeInto", text: "ABC", clearFirst: true, submit: true }],
+    })).rejects.toMatchObject({
+      code, retryable: true,
+      ...(code === "ELEMENT_NOT_FOUND" ? { details: {
+        reason: "target_disappeared", stepIndex: 0, actionType: "typeInto",
+      } } : {}),
+    });
+    expect(inputs).toEqual([]);
+  });
+
+  it.each([
+    ["package", OTHER_APP], ["rotation", withRotation(SEARCH, 1)],
+  ] as const)("blocks focused typing on %s drift during capture", async (_name, next) => {
+    const { transport, inputs } = makeDevice(withRotation(SEARCH, 0), { onCat: () => next });
+    await expect(runUiActions(transport, "PIX-001", {
+      actions: [{ type: "typeInto", text: "ABC", clearFirst: true }],
+    })).rejects.toMatchObject({ code: "STALE_UI_STATE" });
+    expect(inputs).toEqual([]);
+  });
+
+  it("rejects focused typing if the pinned tree changes before input", async () => {
+    const { transport, inputs } = makeDevice(SEARCH, {
+      onCat: () => ({ ...SEARCH, xml: SEARCH_XML.replace("Buscar itens", "Changed") }),
+    });
+    await expect(runUiActions(transport, "PIX-001", {
+      expectedStateHash: parseUiHierarchyXml(SEARCH_XML).stateHash,
+      actions: [{ type: "typeInto", text: "ABC" }],
+    })).rejects.toMatchObject({ code: "STALE_UI_STATE" });
+    expect(inputs).toEqual([]);
+  });
 
   it("accepts guarded semantic navigation across packages and retires initial refs", async () => {
     const actions = [{ type: "tapText", text: "Busca" }, { type: "waitSettle" }] as const;
@@ -5210,8 +5283,7 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
     expect(inputs).toEqual([]);
   });
 
-  it("passes settle parameters to UiDaemon and reuses its capture for the next semantic step", async () => {
-    const waitSettle = vi.fn(async () => ({
+  const settledHome = async () => ({
       ok: true as const,
       op: "wait_settle" as const,
       package: "com.example.notes",
@@ -5238,7 +5310,65 @@ describe("waitSettle and same-package semantic batches (Phase 4)", () => {
           checked: false,
         },
       ],
-    }));
+    });
+
+  it.each([300, 1500])("uses a single event-driven capture after a swipe (timeout %i)", async timeoutMs => {
+    const waitSettle = vi.fn(settledHome);
+    const captureTree = vi.fn(async () => { throw new Error("initial XML fallback"); });
+    const uiDaemonManager = { isAvailable: async () => true, waitSettle, captureTree } as unknown as UiDaemonManager;
+    const { transport, inputs, state } = makeDevice(RESULTS);
+    const sleep = vi.fn(noSleep);
+    await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "scrollToText", text: "Busca", tapOnFound: true, maxSwipes: 1 }],
+      uiDaemonManager, timeoutMs, sleep,
+    });
+    expect(waitSettle).toHaveBeenCalledExactlyOnceWith(transport, "PIX-001", {
+      timeoutMs: Math.min(timeoutMs, 600), quietMs: 120, includeInvisible: false,
+      rpcTimeoutMs: Math.min(timeoutMs, 600) + 2000,
+    });
+    expect(captureTree).toHaveBeenCalledTimes(1);
+    expect(state.reads).toBe(1);
+    expect(inputs[1]).toBe("'input' 'tap' '520' '560'");
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it("rejects a package switch during event-driven scroll before tapping", async () => {
+    const { transport, inputs, state } = makeDevice(RESULTS);
+    const uiDaemonManager = {
+      isAvailable: async () => true,
+      captureTree: async () => { throw new Error("initial XML fallback"); },
+      waitSettle: async () => {
+        state.screen = OTHER_APP;
+        return settledHome();
+      },
+    } as unknown as UiDaemonManager;
+    await expect(runUiActions(transport, "PIX-001", {
+      actions: [{ type: "scrollToText", text: "Busca", tapOnFound: true }],
+      uiDaemonManager, sleep: noSleep,
+    })).rejects.toMatchObject({ code: "STALE_UI_STATE" });
+    expect(inputs).toEqual([expect.stringContaining("'swipe'")]);
+  });
+
+  it.each(["off", "unavailable", "failed"])("preserves scroll polling when daemon is %s", async mode => {
+    const waitSettle = vi.fn(async () => { throw new Error("daemon disconnected"); });
+    const uiDaemonManager = {
+      isAvailable: async () => mode !== "unavailable", waitSettle,
+      captureTree: async () => { throw new Error("use XML"); },
+    } as unknown as UiDaemonManager;
+    const { transport, inputs } = makeDevice(RESULTS, { onInput: () => HOME });
+    const sleep = vi.fn(async (_ms: number) => undefined);
+    await runUiActions(transport, "PIX-001", {
+      actions: [{ type: "scrollToText", text: "Busca", tapOnFound: true }],
+      uiDaemonManager, uiDaemonMode: mode === "off" ? "off" : "auto", sleep,
+    });
+    expect(waitSettle).toHaveBeenCalledTimes(mode === "failed" ? 1 : 0);
+    expect(sleep.mock.calls.slice(-2)).toEqual([[120], [120]]);
+    if (mode !== "failed") expect(sleep).toHaveBeenCalledTimes(2);
+    expect(inputs[1]).toBe("'input' 'tap' '520' '560'");
+  });
+
+  it("passes settle parameters to UiDaemon and reuses its capture for the next semantic step", async () => {
+    const waitSettle = vi.fn(settledHome);
     const captureTree = vi.fn(async () => {
       throw new Error("the settled capture should be reused");
     });

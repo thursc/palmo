@@ -1,5 +1,6 @@
 import { PalmoError } from "../../types.js";
-import { type UiBounds, type UiSnapshotWithContext } from "../snapshot.js";
+import { captureSettledUiSnapshotInQueue, type UiBounds, type UiSnapshotWithContext } from "../snapshot.js";
+import { resolveUiDaemonMode } from "../ui-daemon.js";
 import { type UiAction } from "./types.js";
 import { findUiTextMatches, type TargetFailureDetails } from "./targeting.js";
 import { type BatchContext } from "./context.js";
@@ -12,11 +13,29 @@ export function createTaps(ctx: BatchContext, guards: Guards, driver: Driver, se
   const { options, expectedStateHash, accessOptions, sleepImpl, state } = ctx;
   const { ensureGuardFresh, ensurePreMutationHashUnchanged, resolveRefElement, assertTapTargetNotOccupied } = guards;
   const { acquireScrcpySession, sendTap, sendSwipe } = driver;
-  const { captureLiveSemanticSnapshot, waitForTapChange } = semantic;
+  const { acceptSemanticCapture, captureLiveSemanticSnapshot, waitForTapChange } = semantic;
 
   const captureStableScroll = async (
     i: number, action: Extract<UiAction, { type: "scrollToText" }>,
   ): Promise<UiSnapshotWithContext> => {
+    const manager = options.uiDaemonManager;
+    const env = options.env ?? options.guardOptions?.env;
+    if (manager && resolveUiDaemonMode(env, options.uiDaemonMode) !== "off" &&
+        (typeof manager.isAvailable !== "function" || await manager.isAvailable(env))) {
+      const settled = await captureSettledUiSnapshotInQueue(ctx.transport, ctx.device.serial, {
+        ...ctx.snapshotOpts,
+        quietMs: 120,
+        settleTimeoutMs: Math.min(options.timeoutMs ?? 600, 600),
+        waitForReady: false,
+        ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
+      });
+      acceptSemanticCapture(settled, i, action.type);
+      if (settled.usedDaemonWaitSettle && !settled.settleAbortedByError) {
+        state.guardFresh = true;
+        return settled;
+      }
+      // Generic polling can time out with a moving target. Verify its bounds below.
+    }
     let previous: UiSnapshotWithContext | undefined;
     let previousSignature: string | undefined;
     let previousBounds: UiBounds | undefined;

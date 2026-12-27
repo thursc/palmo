@@ -197,17 +197,10 @@ const TypeIntoActionSchema = z
       });
       return;
     }
-    if (!hasRef && !hasTextMatch) {
+    if (!hasTextMatch && val.exact !== undefined) {
       ctx.addIssue({
         code: "custom",
-        message: 'Action "typeInto" requires either "ref" or "textMatch".',
-      });
-      return;
-    }
-    if (hasRef && val.exact !== undefined) {
-      ctx.addIssue({
-        code: "custom",
-        message: 'Action "typeInto" cannot specify "exact" when targeting by "ref".',
+        message: 'Action "typeInto" requires "textMatch" when specifying "exact".',
       });
     }
   });

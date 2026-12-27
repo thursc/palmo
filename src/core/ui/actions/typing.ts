@@ -18,7 +18,10 @@ import {
 import { resolveUiDaemonMode } from "../ui-daemon.js";
 import { type UiAction } from "./types.js";
 import { INPUT_FAILURE_RE, buildInputTextCommand, assertInputCommandSucceeded } from "./input.js";
-import { findUiTextMatches, findValidFocusedEditable, type TargetFailureDetails } from "./targeting.js";
+import {
+  findUiTextMatches, findValidFocusedEditable, isCompatibleRefTarget, resolveFocusedEditable,
+  type TargetFailureDetails,
+} from "./targeting.js";
 import { type BatchContext } from "./context.js";
 import { type Guards } from "./guards.js";
 import { type Driver } from "./driver.js";
@@ -259,7 +262,7 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
     return "+" + enterCmd;
   };
 
-  const typeInto = async (i: number, action: Extract<UiAction, { type: "typeInto" }>): Promise<void> => {
+  const focusTarget = async (i: number, action: Extract<UiAction, { type: "typeInto" }>) => {
     let target: UiElement;
     let preTapElements: readonly UiElement[] = [];
     let preTapFocusedEditables: readonly UiElement[] = [];
@@ -358,9 +361,36 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
       });
     }
 
+    return { target, focusedEditable };
+  };
+
+  const readFocusedField = async (i: number): Promise<UiElement> => {
+    const { snapshot } = await captureLiveSemanticSnapshot(i, "typeInto");
+    if (!state.hasMutated && expectedStateHash !== undefined &&
+        (snapshot.stateHash !== expectedStateHash || snapshot.rotation !== state.initialSnapshot?.rotation)) {
+      throw new PalmoError({
+        code: "STALE_UI_STATE",
+        message: `UI state changed before typing in step ${i + 1} (typeInto).`,
+        retryable: true,
+      });
+    }
+    return resolveFocusedEditable(snapshot.elements, i);
+  };
+
+  const typeInto = async (i: number, action: Extract<UiAction, { type: "typeInto" }>): Promise<void> => {
+    const useFocus = action.ref === undefined && action.textMatch === undefined;
+    let target: UiElement;
+    let focusedEditable: UiElement;
+    if (useFocus) {
+      target = await readFocusedField(i);
+      focusedEditable = target;
+    } else {
+      ({ target, focusedEditable } = await focusTarget(i, action));
+    }
+
     if (action.clearFirst === true) {
       await clearFocusedField(i, focusedEditable);
-      state.guardFresh = false;
+      state.mutated();
     }
 
     await ensureGuardFresh(i, "typeInto", action.ref, true);
@@ -369,6 +399,17 @@ export function createTyping(ctx: BatchContext, guards: Guards, driver: Driver, 
     });
     if (textResult.reconnected) {
       await ensureGuardFresh(i, "typeInto", action.ref, true);
+      if (useFocus) {
+        const current = await readFocusedField(i);
+        if (!isCompatibleRefTarget(target, current)) {
+          throw new PalmoError({
+            code: "STALE_UI_STATE",
+            message: `Focused field changed during scrcpy reconnect in step ${i + 1} (typeInto).`,
+            retryable: true,
+          });
+        }
+        target = current;
+      }
     }
 
     let stepCommand: string;
