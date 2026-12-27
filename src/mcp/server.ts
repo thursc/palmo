@@ -1618,7 +1618,7 @@ export function createPalmoMcpServer(deps: PalmoMcpServerDeps = {}): McpServer {
   registerPalmoTool({
     name: "ui_act",
     description:
-      "Batch UI actions. Avoid fixed waits; thenSnapshot=true uses auto-settle after navigation, taps or submit.",
+      "Batch UI actions. Avoid fixed waits; thenSnapshot=true uses auto-settle after navigation, taps or submit. typeInto without ref/textMatch types into the sole focused editable field, so tapText -> waitSettle -> typeInto fits one call.",
     schema: UiActInputSchema,
     annotations: {
       readOnlyHint: false,

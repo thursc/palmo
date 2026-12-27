@@ -612,6 +612,7 @@ describe("Palmo MCP server (stdio tools contract)", () => {
       });
       expect(act?.description).toMatch(/avoid fixed wait/i);
       expect(act?.description).toContain("auto-settle");
+      expect(act?.description).toMatch(/typeInto without ref\/textMatch.*focused editable.*tapText -> waitSettle -> typeInto/);
       expect(act?.inputSchema.properties).toMatchObject({
         actions: { description: expect.stringMatching(/tap, type \(opt submit\), swipe, key \(HOME\/BACK\/ENTER\), wait, .*scrollToText.*tapAndWaitChange/) },
         settleTimeoutMs: { description: expect.stringMatching(/auto-settle.*0 to skip/) },
@@ -2464,6 +2465,7 @@ describe("Portable skills/palmo/SKILL.md", () => {
     expect(content).toContain("dry-run");
     expect(content).toContain("POLICY_BLOCKED");
     expect(content).toContain("STALE_UI_STATE");
+    expect(content).toContain('{ type: "tapText", text: "Search" }, { type: "waitSettle" }, { type: "typeInto", text: "bakery", submit: true }');
     expect(content).toContain("AMBIGUOUS_DEVICE");
     expect(content).toContain("PALMO_DEVICE");
     expect(content).toContain("adb kill-server");
