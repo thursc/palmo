@@ -2107,7 +2107,7 @@ describe("UiWindowContext and IME detection", () => {
     }
     expect(shellSpy).toHaveBeenCalledTimes(2);
     for (const [, cmd, opts] of shellSpy.mock.calls) {
-      expect(opts).toEqual({ timeoutMs: 777, maxOutputBytes: 8 * 1024 * 1024, allowConcurrent: true });
+      expect(opts).toEqual({ timeoutMs: 777, maxOutputBytes: 8 * 1024 * 1024, allowConcurrent: true, preferPersistent: true });
       expect(cmd).toMatch(/^dumpsys activity activities; printf '\\n__PALMO_ACT_RC_([a-f0-9]{16})=%d__\\n' "\$\?"; dumpsys window windows; printf '\\n__PALMO_WIN_RC_\1=%d__\\n' "\$\?"$/);
     }
     expect(shellSpy.mock.calls[0]?.[1]).not.toEqual(shellSpy.mock.calls[1]?.[1]);

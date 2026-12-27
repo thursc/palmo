@@ -74,30 +74,67 @@ export async function startDaemonSession(
   sessionFactory: UiDaemonManagerOptions["sessionFactory"],
 ): Promise<UiDaemonSession> {
   const { transport, serial, remotePath } = options;
+  const controller = new AbortController();
+  const { signal } = controller;
   let adb: AdbSessionLike | undefined;
-  if (upload) {
-    const args = [transport, serial, upload.path, upload.sha256, remotePath, pushTimeoutMs] as const;
-    if (pushDex) {
-      await pushDex(...args);
-    } else {
+  const closeAdb = async () => {
+    const connection = adb;
+    adb = undefined;
+    if (connection) await settleWithinTimeout(() => connection.close(), CLOSE_TIMEOUT_MS);
+  };
+
+  const setup = async (): Promise<UiDaemonSession> => {
+    if (upload && pushDex) {
+      await pushDex(transport, serial, upload.path, upload.sha256, remotePath, pushTimeoutMs);
+      signal.throwIfAborted();
+    }
+    if (upload && !pushDex) {
       adb = await transport.openAdbSession?.(serial, { timeoutMs: pushTimeoutMs });
-      try {
-        await defaultPushDex(adb, ...args);
-      } catch (error) {
-        if (adb) await settleWithinTimeout(() => adb!.close(), CLOSE_TIMEOUT_MS);
-        throw error;
-      }
+      signal.throwIfAborted();
+      await defaultPushDex(adb, transport, serial, upload.path, upload.sha256, remotePath, pushTimeoutMs, signal);
+      signal.throwIfAborted();
       // A custom factory owns its connection. Some mocks only expose sync.
       const subprocess = adb?.subprocess;
       const protocol = subprocess?.shellProtocol?.isSupported
         ? subprocess.shellProtocol : subprocess?.noneProtocol;
       if (adb && (sessionFactory || typeof protocol?.spawn !== "function")) {
-        await settleWithinTimeout(() => adb!.close(), CLOSE_TIMEOUT_MS);
-        adb = undefined;
+        await closeAdb();
+        signal.throwIfAborted();
       }
     }
+    if (sessionFactory) return sessionFactory(options);
+    if (!adb) {
+      adb = await transport.openAdbSession?.(serial, { timeoutMs: pushTimeoutMs });
+      signal.throwIfAborted();
+    }
+    if (!adb) {
+      throw new PalmoError({
+        code: "UI_DAEMON_UNAVAILABLE",
+        message: "ADB transport does not support spawning persistent UI daemon sessions.",
+        retryable: false,
+      });
+    }
+    return defaultCreateDaemonSession(options, adb, signal);
+  };
+
+  // One deadline covers the whole setup, including providers that ignore abort.
+  const pending = setup();
+  try {
+    return await withTimeout(pending, pushTimeoutMs, () => {
+      const error = new PalmoError({
+        code: "UI_DAEMON_TIMEOUT",
+        message: `UI daemon setup timed out after ${pushTimeoutMs}ms.`,
+        retryable: true,
+      });
+      controller.abort(error);
+      // A late factory result owns its process. A late open still owns only ADB.
+      void pending.then(session => settleWithinTimeout(() => session.close(), CLOSE_TIMEOUT_MS), closeAdb);
+      return error;
+    });
+  } catch (error) {
+    await closeAdb();
+    throw error;
   }
-  return sessionFactory ? sessionFactory(options) : defaultCreateDaemonSession(options, adb);
 }
 
 async function defaultPushDex(
@@ -108,6 +145,7 @@ async function defaultPushDex(
   sha256: string,
   remotePath: string,
   timeoutMs: number,
+  signal: AbortSignal,
 ): Promise<void> {
   let fileHandle: FileHandle | null = null;
   let sync:
@@ -141,6 +179,7 @@ async function defaultPushDex(
       message: `Checking UI daemon DEX timed out after ${checkTimeout}ms.`,
       retryable: true,
     })).catch(() => null);
+    signal.throwIfAborted();
     if (
       checkRes !== null &&
       (checkRes.exitCode === 0 || checkRes.exitCode === undefined) &&
@@ -156,18 +195,11 @@ async function defaultPushDex(
         retryable: false,
       });
     }
+    // Acquire sync before opening the file. A late sync is disposed in finally.
+    sync = await adb.sync();
+    signal.throwIfAborted();
     fileHandle = await open(localPath, "r");
-    sync = await withTimeout(
-      adb.sync(),
-      timeoutMs,
-      () =>
-        new PalmoError({
-          code: "UI_DAEMON_TIMEOUT",
-          message: `Opening ADB sync timed out after ${timeoutMs}ms while pushing UI daemon DEX.`,
-          retryable: true,
-        }),
-    );
-
+    signal.throwIfAborted();
     const readable = new ReadableStream<Uint8Array>({
       async pull(controller) {
         const handle = fileHandle;
@@ -189,20 +221,21 @@ async function defaultPushDex(
       },
     });
 
-    await withTimeout(
-      sync.write({
-        filename: remotePath,
-        file: readable as unknown as AdbSyncWriteOptions["file"],
-        permission: 0o644,
-      }),
-      timeoutMs,
-      () =>
-        new PalmoError({
-          code: "UI_DAEMON_TIMEOUT",
-          message: `Uploading UI daemon DEX timed out after ${timeoutMs}ms.`,
-          retryable: true,
+    const cancelled = Promise.withResolvers<never>();
+    const onAbort = () => cancelled.reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      await Promise.race([
+        sync.write({
+          filename: remotePath,
+          file: readable as unknown as AdbSyncWriteOptions["file"],
+          permission: 0o644,
         }),
-    );
+        cancelled.promise,
+      ]);
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
   } finally {
     await closeFile();
     if (sync !== undefined) {
@@ -213,54 +246,25 @@ async function defaultPushDex(
 
 async function defaultCreateDaemonSession(
   options: UiDaemonSessionFactoryOptions,
-  existing: AdbSessionLike | undefined,
+  adb: AdbSessionLike,
+  signal: AbortSignal,
 ): Promise<UiDaemonSession> {
-  if (typeof options.transport.openAdbSession !== "function") {
-    throw new PalmoError({
-      code: "UI_DAEMON_UNAVAILABLE",
-      message: "ADB transport does not support spawning persistent UI daemon sessions.",
-      retryable: false,
-    });
-  }
-
-  const adb = existing ?? await options.transport.openAdbSession(options.serial, {
-    timeoutMs: options.timeoutMs,
-  });
-
   try {
-    const abortController = new AbortController();
-    const timer = setTimeout(() => {
-      abortController.abort(new Error("UI daemon spawn timed out"));
-    }, options.timeoutMs);
-    timer.unref();
-
-    let proc: UiDaemonProcessLike;
-    try {
-      const shellProtocol = adb.subprocess.shellProtocol;
-      if (shellProtocol?.isSupported) {
-        const spawned = await shellProtocol.spawn(
-          [options.command],
-          abortController.signal,
-        );
-        proc = adaptAdbSubprocess(adb, spawned);
-      } else {
-        const spawned = await adb.subprocess.noneProtocol.spawn(
-          [options.command],
-          abortController.signal,
-        );
-        proc = adaptAdbSubprocess(adb, spawned);
-      }
-    } finally {
-      clearTimeout(timer);
+    const shell = adb.subprocess.shellProtocol;
+    const spawned = shell?.isSupported
+      ? await shell.spawn([options.command], signal)
+      : await adb.subprocess.noneProtocol.spawn([options.command], signal);
+    if (signal.aborted) {
+      await settleWithinTimeout(() => spawned.kill(), CLOSE_TIMEOUT_MS);
+      signal.throwIfAborted();
     }
-
+    const proc = adaptAdbSubprocess(adb, spawned);
     return new UiDaemonSession({
       serial: options.serial,
       process: proc,
       defaultTimeoutMs: options.timeoutMs,
     });
   } catch (error) {
-    await settleWithinTimeout(() => adb.close(), CLOSE_TIMEOUT_MS);
     if (error instanceof PalmoError) {
       throw error;
     }

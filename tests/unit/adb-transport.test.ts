@@ -18,6 +18,9 @@ import {
 } from "../../src/core/adb/transport.js";
 import { PalmoError } from "../../src/core/types.js";
 
+import { checkUiAccess } from "../../src/core/guard/guard.js";
+import { mockGuardShell } from "../helpers/guard-mock.js";
+
 const encoder = new TextEncoder();
 
 function makeChunkStream(
@@ -448,12 +451,27 @@ type ShellReply = {
   sync: string;
 };
 
+async function guardOutput(script: string) {
+  const result = await mockGuardShell(script, (cmd) => ({
+    stdout: cmd.includes("activities")
+      ? "ACTIVITY MANAGER ACTIVITIES\n  mResumedActivity: ActivityRecord{abc u0 com.example.notes/.Main t1}\n  KeyguardController:\n    mKeyguardShowing=false\n"
+      : "WINDOW MANAGER WINDOWS\n  Window #0 Window{abc u0 com.example.notes/.Main}:\n" +
+        "    mOwnerUid=10123 package=com.example.notes\n    mViewVisibility=0x0 mHasSurface=true isOnScreen=true isVisible=true\n" +
+        "    mAttrs={(0,0)(fillxfill) fl=0x81810100}\n  mCurrentFocus=Window{abc u0 com.example.notes/.Main}\n",
+    stderr: "", exitCode: 0, truncated: false,
+  }));
+  return result.stdout;
+}
+
 function fakePersistent(first?: (reply: ShellReply) => void | Promise<void>, env?: NodeJS.ProcessEnv) {
   const scripts: string[] = [];
   const kill = vi.fn();
   const disconnected = Promise.withResolvers<void>();
   const spawn = vi.fn(async (command: string | readonly string[]) => {
-    if (command[0] !== "sh") return makeShellProcess({ stdout: makeChunkStream(["isolated"]) });
+    if (command[0] !== "sh") {
+      const cmd = typeof command === "string" ? command : command.join(" ");
+      return makeShellProcess({ stdout: makeChunkStream([cmd.includes("__PALMO_ACT_RC_") ? await guardOutput(cmd) : "isolated"]) });
+    }
     let out!: ShellReply["out"];
     let err!: ShellReply["err"];
     const stdout = new ReadableStream<Uint8Array>({ start(c) { out = c; } });
@@ -467,6 +485,12 @@ function fakePersistent(first?: (reply: ShellReply) => void | Promise<void>, env
         const end = "\n__PALMO_END_" + nonce + "=17__\n";
         const sync = "\n__PALMO_ERR_" + nonce + "__\n";
         if (first && scripts.length === 1) return first({ out, err, end, sync });
+        if (script.includes("__PALMO_ACT_RC_")) {
+          return guardOutput(script).then((output) => {
+            out.enqueue(encoder.encode(output + end.replace("=17", "=0")));
+            err.enqueue(encoder.encode(sync));
+          });
+        }
         for (const byte of encoder.encode("ol\u00e1\n" + end)) out.enqueue(Uint8Array.of(byte));
         for (const byte of encoder.encode("warn" + sync)) err.enqueue(Uint8Array.of(byte));
       },
@@ -488,6 +512,65 @@ function fakePersistent(first?: (reply: ShellReply) => void | Promise<void>, env
 }
 
 describe("persistent shell", () => {
+  it("reuses one persistent shell for nested pre- and post-flight strict guards", async () => {
+    const { transport, spawn, scripts } = fakePersistent();
+    try {
+      const results = await transport.enqueue("S", async () => [
+        await checkUiAccess(transport, "S", { mode: "strict" }),
+        await checkUiAccess(transport, "S", { mode: "strict" }),
+      ]);
+      expect(results).toMatchObject([{ allowed: true }, { allowed: true }]);
+      expect(spawn).toHaveBeenCalledOnce();
+      expect(scripts).toHaveLength(2);
+    } finally {
+      await transport.close();
+    }
+  });
+
+  it("isolates overlapping strict guards while the persistent shell is opening or busy", async () => {
+    const { transport, spawn, scripts } = fakePersistent();
+    try {
+      const check = () => checkUiAccess(transport, "S", { mode: "strict" });
+      await transport.enqueue("S", async () => {
+        for (let i = 0; i < 2; i++) {
+          expect(await Promise.all([check(), check()])).toMatchObject([{ allowed: true }, { allowed: true }]);
+        }
+      });
+      expect(scripts).toHaveLength(2);
+      expect(spawn).toHaveBeenCalledTimes(3);
+      expect(spawn.mock.calls.filter(([cmd]) => cmd[0] === "sh")).toHaveLength(1);
+    } finally {
+      await transport.close();
+    }
+  });
+
+  it.each(["off", "spawn failure"])("runs strict guard one-shot on %s", async (mode) => {
+    const { transport, spawn, scripts } = fakePersistent(undefined, mode === "off" ? { PALMO_PERSISTENT_SHELL: "off" } : {});
+    if (mode !== "off") spawn.mockRejectedValueOnce(new Error("no stdin"));
+    try {
+      const access = await checkUiAccess(transport, "S", { mode: "strict" });
+      expect(access.allowed, access.message).toBe(true);
+      expect(spawn).toHaveBeenCalledTimes(mode === "off" ? 1 : 2);
+      expect(scripts).toHaveLength(0);
+    } finally {
+      await transport.close();
+    }
+  });
+
+  it.each(["timeout", "truncation"])("closes the guard channel without replay on %s", async (fault) => {
+    const { transport, kill, spawn } = fakePersistent(({ out }) => {
+      if (fault === "truncation") out.enqueue(new Uint8Array(8 * 1024 * 1024 + 256));
+    });
+    try {
+      expect(await checkUiAccess(transport, "S", { mode: "strict", timeoutMs: fault === "timeout" ? 40 : 2000 }))
+        .toMatchObject({ allowed: false, reason: "DUMP_PARSE_FAILED" });
+      expect(kill).toHaveBeenCalledOnce();
+      expect(spawn).toHaveBeenCalledOnce();
+    } finally {
+      await transport.close();
+    }
+  });
+
   beforeEach(() => { vi.stubEnv("PALMO_PERSISTENT_SHELL", undefined); });
   afterEach(() => { vi.unstubAllEnvs(); });
 

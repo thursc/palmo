@@ -755,6 +755,81 @@ describe("UiDaemonManager warmUp", () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
+  it.each(["success", "setup timeout", "ping timeout"])("bounds setup independently of ping (%s)", async (scenario) => {
+    const dataDir = createTempDir();
+    writeFakeDex(dataDir);
+    const started = Promise.withResolvers<void>();
+    const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+    const fake = createFakeDaemonProcess(async (req, emit) => {
+      if (req.op !== "ping" || scenario === "ping timeout") return;
+      await delay(90);
+      emit(JSON.stringify({ ok: true, op: "ping", id: req.id }) + "\n");
+    });
+    const session = new UiDaemonSession({ serial: "mock", process: fake.proc });
+    const ping = vi.spyOn(session, "ping");
+    const manager = new UiDaemonManager({
+      dataDir, pushTimeoutMs: 500, defaultTimeoutMs: 100,
+      pushDex: async () => { started.resolve(); await delay(400); },
+      sessionFactory: async () => {
+        await delay(scenario === "setup timeout" ? 150 : 80);
+        return session;
+      },
+    });
+    vi.useFakeTimers();
+    try {
+      const pending = manager.getSession(makeMockTransport().transport, "mock");
+      const checked = scenario === "success" ? expect(pending).resolves.toBe(session)
+        : expect(pending).rejects.toMatchObject({ code: "UI_DAEMON_TIMEOUT" });
+      await started.promise;
+      await vi.advanceTimersByTimeAsync(600);
+      await checked;
+      if (scenario === "setup timeout") expect(ping).not.toHaveBeenCalled();
+      else expect(ping).toHaveBeenCalledWith(100);
+      if (scenario !== "success") {
+        expect(fake.killSpy).toHaveBeenCalledOnce();
+        expect(fake.closeAdbSpy).toHaveBeenCalledOnce();
+      }
+    } finally {
+      vi.useRealTimers();
+      await manager.closeAll();
+      await session.close();
+    }
+  });
+
+  it("aborts a stalled spawn, closes ADB and kills a process returned after timeout", async () => {
+    const dataDir = createTempDir();
+    writeFakeDex(dataDir);
+    const started = Promise.withResolvers<AbortSignal>();
+    const late = Promise.withResolvers<{ kill: typeof kill }>();
+    const kill = vi.fn();
+    const close = vi.fn();
+    const openAdbSession = async () => ({
+      close,
+      subprocess: { noneProtocol: { spawn: (_cmd: string[], signal: AbortSignal) => {
+        started.resolve(signal);
+        return late.promise;
+      } } },
+    } as unknown as AdbSessionLike);
+    const manager = new UiDaemonManager({ dataDir, pushTimeoutMs: 500, pushDex: vi.fn() });
+    vi.useFakeTimers();
+    try {
+      const pending = manager.getSession({ ...makeMockTransport().transport, openAdbSession }, "mock");
+      const checked = expect(pending).rejects.toMatchObject({ code: "UI_DAEMON_TIMEOUT" });
+      const signal = await started.promise;
+      await vi.advanceTimersByTimeAsync(500);
+      await checked;
+      expect(signal.aborted).toBe(true);
+      expect(close).toHaveBeenCalledOnce();
+      late.resolve({ kill });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(kill).toHaveBeenCalledOnce();
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+      await manager.closeAll();
+    }
+  });
+
   function createSession(): UiDaemonSession {
     const fake = createFakeDaemonProcess((req, emit) => {
       emit(JSON.stringify({ ok: true, op: "ping", id: req.id, sdkInt: 37, elapsedMs: 1 }) + "\n");
@@ -822,7 +897,7 @@ describe("UiDaemonManager warmUp", () => {
   const stub = { ...empty, totalNodes: 1, nodes: [root] };
   const ready = { ...stub, textNodes: 1, nodes: [{ ...root, text: "Notes", bounds: [0, 0, 100, 80] as const }] };
 
-  function setupCapture() {
+  function setupCapture(pushMs = 0) {
     const dataDir = createTempDir();
     writeFakeDex(dataDir);
     const { transport } = makeMockTransport();
@@ -830,10 +905,25 @@ describe("UiDaemonManager warmUp", () => {
     const tree = vi.spyOn(session, "tree").mockResolvedValue(empty);
     vi.useFakeTimers({ toFake: ["performance"] });
     const sleep = vi.fn(async (ms: number) => { vi.advanceTimersByTime(ms); });
-    const manager = new UiDaemonManager({ dataDir, sessionFactory: async () => session, pushDex: vi.fn(), sleep });
+    const manager = new UiDaemonManager({
+      dataDir, sessionFactory: async () => session, sleep,
+      pushDex: async () => { vi.advanceTimersByTime(pushMs); },
+    });
     return { session, tree, sleep, manager, capture: (timeoutMs = 1000) =>
       manager.captureTree(transport, "MOCK-001", { timeoutMs, maxNodes: 20 }) };
   }
+
+  it("keeps the first tree retry budget after a long upload", async () => {
+    const { tree, manager, capture } = setupCapture(1500);
+    try {
+      tree.mockResolvedValueOnce(stub).mockResolvedValueOnce(ready);
+      expect(await capture()).toEqual(ready);
+      expect(tree).toHaveBeenNthCalledWith(2, { timeoutMs: 850, maxNodes: 20 });
+    } finally {
+      vi.useRealTimers();
+      await manager.closeAll();
+    }
+  });
 
   it("retries a cold Android 17 stub with the remaining tree budget", async () => {
     const { tree, sleep, manager, capture } = setupCapture();

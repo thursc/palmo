@@ -49,6 +49,8 @@ export interface ShellExecOptions {
   readonly timeoutMs?: number;
   readonly maxOutputBytes?: number;
   readonly allowConcurrent?: boolean;
+  /** Concurrent reads may borrow the persistent channel only while idle. */
+  readonly preferPersistent?: boolean;
 }
 
 export interface ShellExecResult {
@@ -1031,6 +1033,7 @@ export class TangoAdbTransport implements AdbTransport {
   readonly #startServer: (adbBin: string, timeoutMs: number) => Promise<void>;
   readonly #persistentShell: boolean;
   readonly #shells = new Map<AdbSessionLike, PersistentShell>();
+  readonly #busyShells = new WeakSet<AdbSessionLike>();
   readonly #queue = new SerialQueue();
   readonly #adbSessions = new Map<string, AdbSessionLike>();
   readonly #pendingSessions = new Map<string, PendingAdbSession>();
@@ -1169,7 +1172,8 @@ export class TangoAdbTransport implements AdbTransport {
     command: string | readonly string[],
     options: ShellExecOptions = {},
   ): Promise<ShellExecResult> {
-    return this.#shell(serial, command, options, this.#persistentShell && !options.allowConcurrent);
+    const persistent = this.#persistentShell && (!options.allowConcurrent || options.preferPersistent === true);
+    return this.#shell(serial, command, options, persistent);
   }
 
   async #shell(
@@ -1747,10 +1751,16 @@ export class TangoAdbTransport implements AdbTransport {
 
       const shellProtocol = adb.subprocess.shellProtocol;
       if (shellProtocol?.isSupported) {
-        if (persistent) {
-          const channel = await this.#openShell(serial, adb, shellProtocol, abortController.signal);
-          const result = await channel?.run(commandString, maxOutputBytes, abortController.signal);
-          if (result) return result;
+        if (persistent && !this.#busyShells.has(adb)) {
+          // Reserve before the first await, including cold channel creation.
+          this.#busyShells.add(adb);
+          try {
+            const channel = await this.#openShell(serial, adb, shellProtocol, abortController.signal);
+            const result = await channel?.run(commandString, maxOutputBytes, abortController.signal);
+            if (result) return result;
+          } finally {
+            this.#busyShells.delete(adb);
+          }
           this.#assertActiveSession(serial, adb);
           abortController.signal.throwIfAborted();
         }

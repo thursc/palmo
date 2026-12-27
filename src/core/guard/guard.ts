@@ -2065,7 +2065,9 @@ export async function checkUiAccess(
   let result: ShellExecResult;
   try {
     result = await transport.shell(serial, command, {
+      // Allow XML cleanup to overlap without sharing an in-flight shell frame.
       allowConcurrent: true,
+      preferPersistent: true,
       maxOutputBytes: 8 * 1024 * 1024,
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     });

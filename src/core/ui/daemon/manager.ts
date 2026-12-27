@@ -97,6 +97,13 @@ export class UiDaemonManager {
     }
     this.#defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_UI_DAEMON_TIMEOUT_MS;
     this.#pushTimeoutMs = options.pushTimeoutMs ?? DEFAULT_UI_DAEMON_PUSH_TIMEOUT_MS;
+    if (!Number.isFinite(this.#pushTimeoutMs) || this.#pushTimeoutMs <= 0) {
+      throw new PalmoError({
+        code: "INVALID_ARGUMENTS",
+        message: `Invalid UI daemon pushTimeoutMs: ${String(this.#pushTimeoutMs)}.`,
+        retryable: false,
+      });
+    }
     const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_UI_DAEMON_IDLE_TIMEOUT_MS;
     if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 0) {
       throw new PalmoError({
@@ -225,7 +232,7 @@ export class UiDaemonManager {
           session = await startDaemonSession(
             { transport, serial, remotePath: UI_DAEMON_REMOTE_PATH, command: buildUiDaemonCommand(), timeoutMs },
             upload ? verified : undefined,
-            Math.max(timeoutMs, this.#pushTimeoutMs),
+            this.#pushTimeoutMs,
             this.#pushDex,
             this.#sessionFactory,
           );
@@ -237,6 +244,7 @@ export class UiDaemonManager {
         }
 
         try {
+          // Start the RPC timer only after upload and spawn have completed.
           await session.ping(timeoutMs);
         } catch (error) {
           // If handshake fails (e.g. remote DEX deleted or corrupted), force re-push.
@@ -281,13 +289,13 @@ export class UiDaemonManager {
       readonly env?: NodeJS.ProcessEnv;
     } = {},
   ): Promise<UiDaemonTreeResponse> {
-    const deadline = performance.now() + (options.timeoutMs ?? this.#defaultTimeoutMs);
     const session = await this.getSession(transport, serial, {
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       ...(options.env !== undefined ? { env: options.env } : {}),
     });
 
     try {
+      const deadline = performance.now() + (options.timeoutMs ?? this.#defaultTimeoutMs);
       const treeOpts: {
         includeInvisible?: boolean;
         maxNodes?: number;
